@@ -65,7 +65,7 @@ async fn fixture() -> crate::testing::Env {
     tokio::time::advance(Duration::from_secs(180)).await;
     let meta = BTreeMap::from([("p50".to_string(), "1800".to_string()), ("p80".to_string(), "3000".to_string())]);
     env.vigil
-        .hold_add(&wid("h1"), HoldItemRequest { work: "none".into(), label: Some("delegate".into()), expect_s: Some(3600), cap: Some(CapClass::Review), meta, ..Default::default() })
+        .hold_add(&wid("h1"), HoldItemRequest { work: "none".into(), label: Some("delegate".into()), expect_s: Some(3600), cap: Some(CapClass::Review), meta })
         .await
         .unwrap();
     env.vigil.hold(HoldRequest { id: Some("h2".into()), work: vec!["qex:d".into()], label: Some("d".into()), ..Default::default() }).await.unwrap();
@@ -270,7 +270,9 @@ fn every_text_field_of_the_snapshot_is_escaped_in_the_page() {
     // catches: one field forgotten in the escape (the likeliest bug: a new card).
     let page = board_html::render(&hostile_board());
     assert!(!page.contains("<img"), "a raw tag reached the page");
-    assert_eq!(page.matches("&lt;img src=x onerror=alert(1)&gt;").count() >= 8, true, "{}", page.matches("&lt;img").count());
+    // nine places: budget id, triggered message, reset reason, cap error (header note),
+    // unavailable entry, reminder id, message and period, reminders error
+    assert_eq!(page.matches("&lt;img src=x onerror=alert(1)&gt;").count(), 9);
     assert_eq!(page.matches("<script").count(), 1);
 }
 
@@ -602,12 +604,12 @@ async fn due_reminders_are_listed_and_not_consumed() {
 #[test]
 fn capped_states_report_each_class_apart() {
     // why: CapStatus is per hold; BoardCaps keeps the largest of each class, so
-    //      one hold at 1 work and another at 1 review show 1/1 and 1/1, not 2.
-    //      A pure construction check of the documented rule on the types.
+    //      one hold at 1 work, another at 1 work and 1 review show work 1 (not 2)
+    //      and review 1. A pure construction check of the documented rule.
     // proves: CLAIM(board-snapshot)
     // catches: summing instead of maximum.
     let a = CapStatus { work: 1, work_limit: 1, review: 0, review_limit: 1 };
-    let b = CapStatus { work: 0, work_limit: 1, review: 1, review_limit: 1 };
+    let b = CapStatus { work: 1, work_limit: 1, review: 1, review_limit: 1 };
     let caps = crate::board::caps_of(&[Some(a), Some(b), None], &crate::cap::CapLimits::default(), None);
     assert_eq!((caps.work, caps.review, caps.work_limit, caps.review_limit), (1, 1, 1, 1));
 }
