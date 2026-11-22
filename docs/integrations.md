@@ -141,6 +141,11 @@ extract = { name = "pct", json = "pct_left", resets = "resets", unit = "%" }
 A reset that cannot be read never breaks the advisory: the board shows `reset
 unknown: <reason>` and the advice entry carries `resets_error`.
 
+Older `vigil` builds reject these keys and mark the advisory broken, so agents
+running an old `vigil mcp` lose that budget's advice until they restart. Add
+`resets`, `unit` and `window` to `advisories.toml` only once every running
+`vigil` (MCP servers included) is a build that knows them.
+
 Boat's daily launches (starts) are their own budget. `boat billing status
 --json` gives `limits.starts.day` (`limit`, `used`, `remaining`) and no reset
 time for the day window, so the advisory names the window instead of inventing

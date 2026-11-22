@@ -105,6 +105,9 @@ pub fn headline(at: Timestamp) -> String {
 /// the date once it is a week or more away (a reset already past reads as soon).
 pub fn reset_label(resets_at: Timestamp, now: Timestamp) -> String {
     let ahead = resets_at.secs_since(now);
+    if ahead <= 0 {
+        return "resets soon".to_string();
+    }
     let local = denver(resets_at);
     let shown = if ahead < 86_400 {
         local.format("%H:%M %Z")

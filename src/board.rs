@@ -184,7 +184,7 @@ fn board_advice(entry: Advice, advisories: Option<&AdvisorySet>) -> BoardAdvice 
     let percent = entry.kind == AdviceKind::Advice
         && advisory.is_some_and(|advisory| {
             let extract = &advisory.spec().extract;
-            extract.unit.as_deref() == Some("%") || extract.of.is_some() || extract.scale == Some(100.0)
+            extract.unit.as_deref() == Some("%") || extract.scale == Some(100.0)
         });
     BoardAdvice { entry, triggered, percent }
 }
