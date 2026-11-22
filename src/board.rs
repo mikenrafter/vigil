@@ -23,11 +23,14 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::advisory_eval::Advice;
-use crate::cap::{CapClass, CapSource, CapStatus};
+use crate::advisory_store::{AdvisorySet, Entry};
+use crate::advisory_eval::{Advice, AdviceKind};
+use crate::cap::{CapClass, CapLimits, CapSource, CapStatus};
 use crate::clock::Timestamp;
-use crate::engine::Vigil;
+use crate::engine::{expired_if_overdue, Vigil};
+use crate::items::HoldItem;
 use crate::reminder::ReminderNotice;
+use crate::watch::{FireRule, Input, WatchFile, WatchStatus};
 
 /// An item stored with `meta` keys `p50` / `p80` carries the estimate's
 /// percentiles in whole seconds; the page draws the dashed ghost to `p80`.
@@ -47,6 +50,9 @@ pub struct Board {
     pub reminders: Vec<ReminderNotice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reminders_error: Option<String>,
+    /// Set when the watches directory could not be read; `holds` is then empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holds_error: Option<String>,
 }
 
 /// A live watch. `kind` is `hold` for a hold made by `vigil hold`; the others
@@ -136,12 +142,130 @@ impl Vigil {
     /// store is listed without pruning, expiry is judged in memory, and the
     /// advice and reminders come from the same report as `vigil advice`.
     pub async fn board(&self) -> Board {
-        unimplemented!("board snapshot")
+        let now = self.clock.now();
+        let (limits, caps_error) = match self.cap_limits() {
+            Ok(limits) => (limits, None),
+            Err(error) => (CapLimits::default(), Some(error.to_string())),
+        };
+        let (watches, holds_error) = match self.store.list() {
+            Ok(watches) => (watches, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        let holds: Vec<BoardHold> = watches
+            .into_iter()
+            .map(|watch| expired_if_overdue(watch, now))
+            .filter(|watch| watch.status == WatchStatus::Pending)
+            .map(|watch| board_hold(&watch, now, &limits))
+            .collect();
+        let per_hold: Vec<Option<CapStatus>> = holds.iter().map(|hold| hold.cap.clone()).collect();
+        let caps = caps_of(&per_hold, &limits, caps_error);
+        // CLAIM(board-advice) ↳ one report, the one `vigil advice` prints
+        let report = self.advice_report().await.unwrap_or_else(|_| serde_json::json!({}));
+        let entries: Vec<Advice> = serde_json::from_value(report["advice"].clone()).unwrap_or_default();
+        let advisories = self.advisory_store().ok().and_then(|store| store.load().ok());
+        let advice = entries.into_iter().map(|entry| board_advice(entry, advisories.as_ref())).collect();
+        let reminders: Vec<ReminderNotice> = serde_json::from_value(report["reminders"].clone()).unwrap_or_default();
+        let reminders_error = report["reminders_error"].as_str().map(str::to_string);
+        Board { generated_at: now, holds, caps, advice, reminders, reminders_error, holds_error }
     }
 }
 
+fn board_advice(entry: Advice, advisories: Option<&AdvisorySet>) -> BoardAdvice {
+    let advisory = advisories.and_then(|set| {
+        set.entries.iter().find_map(|candidate| match candidate {
+            Entry::Ready(advisory) if advisory.id().as_str() == entry.id => Some(advisory),
+            _ => None,
+        })
+    });
+    let triggered = match (advisory, entry.kind, entry.value) {
+        (Some(advisory), AdviceKind::Advice, Some(value)) => Some(advisory.judge(value).condition_true),
+        _ => None,
+    };
+    let percent = entry.kind == AdviceKind::Advice
+        && advisory.is_some_and(|advisory| {
+            let extract = &advisory.spec().extract;
+            extract.unit.as_deref() == Some("%") || extract.of.is_some() || extract.scale == Some(100.0)
+        });
+    BoardAdvice { entry, triggered, percent }
+}
+
+fn board_hold(watch: &WatchFile, now: Timestamp, limits: &CapLimits) -> BoardHold {
+    let items: &[HoldItem] = watch.items.as_deref().unwrap_or_default();
+    BoardHold {
+        id: watch.spec.id.to_string(),
+        kind: match watch.spec.fire {
+            FireRule::Hold => "hold",
+            FireRule::Change => "change",
+            FireRule::Condition => "condition",
+            FireRule::Judge { .. } => "judge",
+        }
+        .to_string(),
+        owner: if watch.spec.orchestrator { "orchestrator" } else { "agent" }.to_string(),
+        created_at: watch.created_at,
+        age_s: seconds_between(watch.created_at, now),
+        deadline_at: watch.deadline_at,
+        inputs: if watch.items.is_none() { watch.spec.inputs.iter().map(Input::label).collect() } else { Vec::new() },
+        items: items.iter().map(|item| board_item(watch, item, now)).collect(),
+        cap: watch.items.as_ref().map(|items| limits.status(items)),
+    }
+}
+
+fn board_item(watch: &WatchFile, item: &HoldItem, now: Timestamp) -> BoardItem {
+    let (for_kind, target) = match item.input {
+        None => ("none".to_string(), None),
+        Some(index) => match watch.spec.inputs.get(index) {
+            Some(input) => kind_and_target(input),
+            None => ("unknown".to_string(), None),
+        },
+    };
+    let elapsed_s = seconds_between(item.added_at, item.ended_at.unwrap_or(now));
+    let overdue_by_s = item.expect_s.filter(|expect| item.ended_at.is_none() && elapsed_s > *expect).map(|expect| elapsed_s - expect);
+    BoardItem {
+        label: item.label.clone(),
+        for_kind,
+        target,
+        state: if item.ended_at.is_some() { "ended" } else { "live" }.to_string(),
+        added_at: item.added_at,
+        ended_at: item.ended_at,
+        elapsed_s,
+        expect_s: item.expect_s,
+        overdue_by_s,
+        cap: item.cap,
+        meta: item.meta.clone(),
+        end_reading: item.end_reading.clone(),
+    }
+}
+
+/// The `--for` kind and target an input stands for (`Work::into_input`'s inverse).
+fn kind_and_target(input: &Input) -> (String, Option<String>) {
+    match input {
+        Input::Qex { job } => ("qex".into(), Some(job.clone())),
+        Input::Process { pid, .. } => ("pid".into(), Some(pid.to_string())),
+        Input::PathExists { path } => ("file".into(), Some(path.display().to_string())),
+        Input::Until { at } => ("until".into(), serde_json::to_value(at).ok().and_then(|text| text.as_str().map(str::to_string))),
+        Input::QexIdle { dir } => ("idle".into(), Some(dir.display().to_string())),
+        other => match other.label().split_once(':') {
+            Some((kind, target)) => (kind.to_string(), Some(target.to_string())),
+            None => (other.label(), None),
+        },
+    }
+}
+
+/// Whole seconds from `earlier` to `later`; a clock that moved back reads as 0.
+fn seconds_between(earlier: Timestamp, later: Timestamp) -> u64 {
+    later.secs_since(earlier).max(0) as u64
+}
+
 /// The caps block: the largest live count of each class in any one hold, beside the limits.
-pub fn caps_of(per_hold: &[Option<CapStatus>], limits: &crate::cap::CapLimits, error: Option<String>) -> BoardCaps {
-    let _ = (per_hold, limits, error);
-    unimplemented!("caps")
+pub fn caps_of(per_hold: &[Option<CapStatus>], limits: &CapLimits, error: Option<String>) -> BoardCaps {
+    let most = |count: fn(&CapStatus) -> usize| per_hold.iter().flatten().map(count).max().unwrap_or(0);
+    BoardCaps {
+        work: most(|status| status.work),
+        work_limit: limits.work.get(),
+        review: most(|status| status.review),
+        review_limit: limits.review.get(),
+        until: limits.until,
+        source: limits.source,
+        error,
+    }
 }

@@ -117,7 +117,8 @@ async fn the_board_lists_every_live_hold_with_its_items_and_caps() {
                     "cap": {"work": 0, "work_limit": 1, "review": 0, "review_limit": 1}
                 }
             ],
-            "caps": {"work": 1, "work_limit": 1, "review": 1, "review_limit": 1, "source": "default"}
+            "caps": {"work": 1, "work_limit": 1, "review": 1, "review_limit": 1, "source": "default"},
+            "advice": []
         })
     );
 }
@@ -256,6 +257,7 @@ fn hostile_board() -> Board {
         ],
         reminders: vec![ReminderNotice { id: format!("r{text}"), kind: ReminderKind::Due, message: format!("remind {text}"), checked_at: at, value: None, period: format!("p{text}") }],
         reminders_error: Some(format!("remind err {text}")),
+        holds_error: None,
     }
 }
 
@@ -472,6 +474,7 @@ fn budgets_show_a_bar_the_value_and_the_reset_and_mark_low_ones() {
         ],
         reminders: vec![],
         reminders_error: None,
+        holds_error: None,
     };
     let page = board_html::render(&board);
     assert!(page.contains("<span class=\"fill\" style=\"width:74%\"></span>"), "74% bar, normal colour");

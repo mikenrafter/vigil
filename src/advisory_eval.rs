@@ -113,8 +113,16 @@ async fn probe_within(advisory: &Advisory, reader: &dyn InputReader, deadline: O
             });
         }
     };
-    let outcome = match probe_body(advisory.probe(), &reading).and_then(|body| advisory.extract_value(&body)) {
-        Ok(value) => Outcome::Value { value, resets_at: None, resets_error: None },
+    let outcome = match probe_body(advisory.probe(), &reading).and_then(|body| advisory.extract_value(&body).map(|value| (value, body))) {
+        Ok((value, body)) => {
+            // CLAIM(advisory-resets) ↳ a reset that cannot be read is a note on the advice, never a failure
+            let (resets_at, resets_error) = match advisory.extract_resets(&body) {
+                None => (None, None),
+                Some(Ok(at)) => (Some(at), None),
+                Some(Err(reason)) => (None, Some(reason)),
+            };
+            Outcome::Value { value, resets_at, resets_error }
+        }
         Err(reason) => Outcome::Failed { reason },
     };
     ProbeResult::Finished(outcome)
@@ -144,7 +152,7 @@ async fn advise_one(
     };
     match record.outcome {
         // CLAIM(advisory-immediate) ↳ params, condition and messages are applied to the cached number now
-        Outcome::Value { value, resets_at, resets_error } => Advice { id: id.to_string(), kind: AdviceKind::Advice, message: advisory.judge(value).message, checked_at: record.fetched_at, value: Some(value), resets_at, resets_error, window: None, unit: None },
+        Outcome::Value { value, resets_at, resets_error } => Advice { id: id.to_string(), kind: AdviceKind::Advice, message: advisory.judge(value).message, checked_at: record.fetched_at, value: Some(value), resets_at, resets_error, window: advisory.spec().extract.window.clone(), unit: advisory.spec().extract.unit.clone() },
         Outcome::Failed { reason } => Advice::unavailable(id, &reason, record.fetched_at),
     }
 }

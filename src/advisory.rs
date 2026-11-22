@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::Timelike;
 use regex::Regex;
 use serde_json::Value;
 
@@ -472,7 +473,7 @@ impl Advisory {
             return Err(AdvisoryError::invalid("extract.window", "must be one line of 1 to 32 characters"));
         }
         if let Some(path) = &spec.extract.resets
-            && path.trim().split('.').any(str::is_empty)
+            && (path.contains('+') || path.trim().split('.').any(str::is_empty))
         {
             return Err(AdvisoryError::invalid("extract.resets", format!("must be one dotted path like a.b.0.c, got {path:?}")));
         }
@@ -544,8 +545,20 @@ impl Advisory {
     /// no `extract.resets`; otherwise the time, or why the path gave none.
     /// CLAIM(advisory-resets): a bad reset never fails the advisory [advisory tests].
     pub fn extract_resets(&self, probe_text: &str) -> Option<Result<Timestamp, String>> {
-        let _ = probe_text;
-        unimplemented!("resets extraction")
+        let path = self.spec.extract.resets.as_deref()?.trim();
+        Some((|| {
+            let root: Value = serde_json::from_str(probe_text).map_err(|error| format!("probe output is not JSON: {error}"))?;
+            match value_at(&root, path)? {
+                Value::String(text) => chrono::DateTime::parse_from_rfc3339(text.trim())
+                    .map(|time| Timestamp(time.with_timezone(&chrono::Utc).with_nanosecond(0).expect("zero nanoseconds is valid")))
+                    .map_err(|_| format!("{path} is {text:?}, not an RFC 3339 time")),
+                Value::Null => Err(format!("{path} is not text (found null)")),
+                Value::Bool(_) => Err(format!("{path} is not text (found a boolean)")),
+                Value::Number(_) => Err(format!("{path} is not text (found a number)")),
+                Value::Array(_) => Err(format!("{path} is not text (found an array)")),
+                Value::Object(_) => Err(format!("{path} is not text (found an object)")),
+            }
+        })())
     }
     /// Evaluate the condition and render the message for `value`.
     pub fn judge(&self, value: f64) -> Verdict {
