@@ -68,7 +68,7 @@ async fn fixture() -> crate::testing::Env {
         .hold_add(&wid("h1"), HoldItemRequest { work: "none".into(), label: Some("delegate".into()), expect_s: Some(3600), cap: Some(CapClass::Review), meta })
         .await
         .unwrap();
-    env.vigil.hold(HoldRequest { id: Some("h2".into()), work: vec!["qex:d".into()], label: Some("d".into()), ..Default::default() }).await.unwrap();
+    env.vigil.hold(HoldRequest { id: Some("h2".into()), work: vec!["qex:d".into()], label: Some("d".into()), cap: Some(CapClass::Work), ..Default::default() }).await.unwrap();
     tokio::time::advance(Duration::from_secs(600)).await;
     env
 }
@@ -112,9 +112,9 @@ async fn the_board_lists_every_live_hold_with_its_items_and_caps() {
                     "id": "h2", "kind": "hold", "owner": "orchestrator",
                     "created_at": "2026-10-29T14:08:11Z", "age_s": 600, "deadline_at": "2026-11-05T14:08:11Z",
                     "items": [
-                        {"label": "d", "for_kind": "qex", "target": "d", "state": "live", "added_at": "2026-10-29T14:08:11Z", "elapsed_s": 600}
+                        {"label": "d", "for_kind": "qex", "target": "d", "state": "live", "added_at": "2026-10-29T14:08:11Z", "elapsed_s": 600, "cap": "work"}
                     ],
-                    "cap": {"work": 0, "work_limit": 1, "review": 0, "review_limit": 1}
+                    "cap": {"work": 1, "work_limit": 1, "review": 0, "review_limit": 1}
                 }
             ],
             "caps": {"work": 1, "work_limit": 1, "review": 1, "review_limit": 1, "source": "default"},
@@ -133,6 +133,8 @@ async fn a_board_changes_nothing_in_the_state_root() {
     // catches: a board that ticks the holds, saves a watch back, or writes a
     //          cache or lock file into the root.
     let env = fixture().await;
+    // review S4: a pending notice, so "delivers no notice" has something to deliver.
+    env.vigil.notice_add(crate::notice::NoticeRequest { id: "board-ro".into(), message: "hello".into(), ..Default::default() }).unwrap();
     let before = tree(&env.root());
     assert!(!before.is_empty(), "the fixture wrote state");
     let first = env.vigil.board().await;
@@ -298,6 +300,8 @@ fn headlines_and_resets_are_in_mountain_time_with_utc_beside() {
     assert_eq!(reset_label(at("2026-11-22T06:52:00Z"), now), "resets Sat 23:52 MST");
     assert_eq!(reset_label(at("2026-11-28T06:51:59Z"), now), "resets Fri 23:51 MST");
     assert_eq!(reset_label(at("2026-11-28T06:52:00Z"), now), "resets Nov 27 23:52 MST");
+    // review S5: a reset already past must not read as a time later tonight.
+    assert_eq!(reset_label(at("2026-11-21T06:00:00Z"), now), "resets soon");
 }
 
 fn item(label: &str, added: u64, ended: Option<u64>, expect_s: Option<u64>, meta: &[(&str, &str)]) -> BoardItem {
@@ -553,11 +557,17 @@ extract = { name = "pct", json = "used", of = "total", scale = 100 }
 condition = "pct > 90"
 message_when_true = "Full {pct}"
 message_when_false = "Used {pct}"
+[advisories.ratio]
+probe = { kind = "cmd", argv = ["probe-cmd"] }
+extract = { name = "share", json = "used", of = "total" }
+condition = "share > 0.9"
+message_when_true = "Full {share}"
+message_when_false = "Used {share}"
 "#,
     );
     env.reader.set_text("cmd:probe-cmd", "exit=0\n{\"free\": 15, \"ends\": \"2026-11-22T09:00:00.000Z\", \"used\": 30, \"total\": 120}");
     let board = env.vigil.board().await;
-    assert_eq!(board.advice.len(), 2);
+    assert_eq!(board.advice.len(), 3);
     let mem = &board.advice[0];
     assert_eq!(
         (mem.entry.id.as_str(), mem.entry.message.as_str(), mem.entry.value, mem.entry.resets_at, mem.triggered, mem.percent),
@@ -565,12 +575,15 @@ message_when_false = "Used {pct}"
     );
     let usage = &board.advice[1];
     assert_eq!((usage.entry.id.as_str(), usage.entry.value, usage.triggered, usage.percent), ("use", Some(25.0), Some(false), true));
+    // review S1: `of` without `scale` yields a ratio (0.25), never a percent bar of 0.25%.
+    let ratio = &board.advice[2];
+    assert_eq!((ratio.entry.id.as_str(), ratio.entry.value, ratio.percent), ("ratio", Some(0.25), false));
     let report = env.vigil.advice_report().await.unwrap();
     for (index, shown) in board.advice.iter().enumerate() {
         assert_eq!(serde_json::to_value(&shown.entry).unwrap(), report["advice"][index], "entry {index} is the advice report's");
     }
     env.vigil.board().await;
-    assert_eq!(env.reader.started_count("cmd:probe-cmd"), 2, "one probe per advisory, then cached (2 advisories, 1 run each)");
+    assert_eq!(env.reader.started_count("cmd:probe-cmd"), 3, "one probe per advisory, then cached (3 advisories, 1 run each)");
 }
 
 #[tokio::test(start_paused = true)]
