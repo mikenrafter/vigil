@@ -45,11 +45,24 @@ pub struct Advice {
     /// The extracted number, for an `advice` entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<f64>,
+    /// When the budget behind `value` resets, if the advisory's `extract.resets`
+    /// path gave an RFC 3339 time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<Timestamp>,
+    /// Why a configured `extract.resets` gave no time; the advice itself is unaffected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_error: Option<String>,
+    /// The advisory's `extract.window`: what to show where a reset time would be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    /// The advisory's `extract.unit` (`%`, `h`, `starts`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
 }
 
 impl Advice {
     pub fn unavailable(id: &str, reason: &str, at: Timestamp) -> Advice {
-        Advice { id: id.to_string(), kind: AdviceKind::Unavailable, message: format!("advisory {id} unavailable: {reason}"), checked_at: at, value: None }
+        Advice { id: id.to_string(), kind: AdviceKind::Unavailable, message: format!("advisory {id} unavailable: {reason}"), checked_at: at, value: None, resets_at: None, resets_error: None, window: None, unit: None }
     }
 }
 
@@ -57,7 +70,14 @@ impl Advice {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum Outcome {
-    Value { value: f64 },
+    Value {
+        value: f64,
+        /// Absent in cache files written before `extract.resets` existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at: Option<Timestamp>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_error: Option<String>,
+    },
     Failed { reason: String },
 }
 
@@ -94,7 +114,7 @@ async fn probe_within(advisory: &Advisory, reader: &dyn InputReader, deadline: O
         }
     };
     let outcome = match probe_body(advisory.probe(), &reading).and_then(|body| advisory.extract_value(&body)) {
-        Ok(value) => Outcome::Value { value },
+        Ok(value) => Outcome::Value { value, resets_at: None, resets_error: None },
         Err(reason) => Outcome::Failed { reason },
     };
     ProbeResult::Finished(outcome)
@@ -124,7 +144,7 @@ async fn advise_one(
     };
     match record.outcome {
         // CLAIM(advisory-immediate) ↳ params, condition and messages are applied to the cached number now
-        Outcome::Value { value } => Advice { id: id.to_string(), kind: AdviceKind::Advice, message: advisory.judge(value).message, checked_at: record.fetched_at, value: Some(value) },
+        Outcome::Value { value, resets_at, resets_error } => Advice { id: id.to_string(), kind: AdviceKind::Advice, message: advisory.judge(value).message, checked_at: record.fetched_at, value: Some(value), resets_at, resets_error, window: None, unit: None },
         Outcome::Failed { reason } => Advice::unavailable(id, &reason, record.fetched_at),
     }
 }
@@ -174,7 +194,7 @@ mod tests {
     use super::*;
     use crate::advisory::{Advisory, AdvisoryId, AdvisorySpec};
     use crate::advisory_store::Entry;
-    use crate::testing::{spec_instant, ManualClock, ScriptedReader};
+    use crate::testing::{at, spec_instant, ManualClock, ScriptedReader};
     use serde_json::json;
 
     const PROBE_LABEL: &str = "cmd:probe-cmd";
@@ -229,7 +249,7 @@ mod tests {
         let rig = Rig::new();
         rig.probe_says(15);
         let advice = rig.advise(&set_of(&[("mem", spec(json!({})))])).await;
-        assert_eq!(advice, vec![Advice { id: "mem".into(), kind: AdviceKind::Advice, message: "Low: 15 (< 20)".into(), checked_at: spec_instant(), value: Some(15.0) }]);
+        assert_eq!(advice, vec![Advice { id: "mem".into(), kind: AdviceKind::Advice, message: "Low: 15 (< 20)".into(), checked_at: spec_instant(), value: Some(15.0), resets_at: None, resets_error: None, window: None, unit: None }]);
         rig.probe_says(20);
         let later = rig.advise(&set_of(&[("fresh", spec(json!({})))])).await;
         assert_eq!(later[0].message, "Plenty: 20 (>= 20)", "20 is not < 20");
@@ -493,5 +513,72 @@ mod tests {
             (1, 1, 1),
             "every uncached probe starts concurrently"
         );
+    }
+
+    fn probe_with_resets(ends: &str) -> String {
+        format!("exit=0\n{{\"free\": 15, \"ends\": {ends}}}")
+    }
+
+    #[tokio::test]
+    async fn resets_unit_and_window_ride_on_the_advice_entry() {
+        // why: the board draws "74%" and "resets 02:10 MST". The probe says free 15
+        //      and ends "2026-11-22T07:40:00.281623Z": the entry carries resets_at
+        //      2026-11-22T07:40:00Z, the spec's unit "%" and window text. They ride
+        //      the cache: a second evaluation at +99 s (cache_s 100) runs no probe
+        //      and still has them. The wire form shows them; an entry without them
+        //      (the existing test above) shows none of the keys.
+        // proves: CLAIM(advisory-resets), CLAIM(advisory-wire)
+        // catches: resets lost when the value is served from the cache; a probe per call.
+        let rig = Rig::new();
+        rig.reader.set_text(PROBE_LABEL, &probe_with_resets("\"2026-11-22T07:40:00.281623Z\""));
+        let set = set_of(&[("mem", spec(json!({"extract": {"name": "free", "json": "free", "resets": "ends", "unit": "%", "window": "5h window"}})))]);
+        let fresh = rig.advise(&set).await;
+        assert_eq!((fresh[0].resets_at, fresh[0].unit.as_deref(), fresh[0].window.as_deref(), fresh[0].resets_error.as_deref()), (Some(at("2026-11-22T07:40:00Z")), Some("%"), Some("5h window"), None));
+        rig.clock.advance_secs(99);
+        let cached = rig.advise(&set).await;
+        assert_eq!((rig.probes(), cached[0].resets_at), (1, Some(at("2026-11-22T07:40:00Z"))), "served from the cache with its reset");
+        let wire = serde_json::to_value(&fresh[0]).unwrap();
+        assert_eq!((wire["resets_at"].clone(), wire["unit"].clone(), wire["window"].clone()), (json!("2026-11-22T07:40:00Z"), json!("%"), json!("5h window")));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_or_absent_reset_leaves_the_advice_and_says_why() {
+        // why: CLAIM(advisory-resets): "soon" is not a time, and a missing path is not
+        //      one either: the advice is exactly what it would be without `resets`
+        //      (kind advice, value 15, same message), resets_at absent, and
+        //      resets_error names the problem for the board to show. With no
+        //      `extract.resets` configured there is neither a time nor an error.
+        // proves: CLAIM(advisory-resets)
+        // catches: an unavailable advisory because of a bad reset; an error invented
+        //          when none was asked for; the failure cached as a probe failure.
+        let rig = Rig::new();
+        rig.reader.set_text(PROBE_LABEL, &probe_with_resets("\"soon\""));
+        let configured = |path: &str| set_of(&[("mem", spec(json!({"cache_s": 0, "extract": {"name": "free", "json": "free", "resets": path}})))]);
+        let bad = rig.advise(&configured("ends")).await;
+        assert_eq!((bad[0].kind, bad[0].value, bad[0].message.as_str(), bad[0].resets_at), (AdviceKind::Advice, Some(15.0), "Low: 15 (< 20)", None));
+        assert!(bad[0].resets_error.as_deref().is_some_and(|reason| reason.contains("\"soon\"") && reason.contains("RFC 3339")), "{:?}", bad[0].resets_error);
+        let missing = rig.advise(&configured("nowhere")).await;
+        assert!(missing[0].resets_error.as_deref().is_some_and(|reason| reason.contains("nowhere not found")), "{:?}", missing[0].resets_error);
+        let none = rig.advise(&set_of(&[("mem", spec(json!({"cache_s": 0})))])).await;
+        assert_eq!((none[0].resets_at, none[0].resets_error.clone()), (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_cache_file_written_before_resets_existed_still_loads() {
+        // why: cache files on disk hold `{"state":"value","value":15.0}` without the
+        //      new keys; after the upgrade they must be served (no probe), with no reset.
+        //      Literal old bytes, fingerprint taken from the advisory itself.
+        // proves: CLAIM(advisory-cache)
+        // catches: new required keys in the cache record that throw old files away.
+        let rig = Rig::new();
+        let set = set_of(&[("mem", spec(json!({})))]);
+        let Entry::Ready(advisory) = &set.entries[0] else { panic!("ready") };
+        let cache = rig.dir.path().join("advisory-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let old = format!(r#"{{"fingerprint":"{}","fetched_at":"2026-10-29T14:03:11Z","outcome":{{"state":"value","value":15.0}}}}"#, advisory.fingerprint());
+        std::fs::write(cache.join("mem.json"), old).unwrap();
+        rig.probe_says(99);
+        let advice = rig.advise(&set).await;
+        assert_eq!((rig.probes(), advice[0].value, advice[0].resets_at), (0, Some(15.0), None));
     }
 }

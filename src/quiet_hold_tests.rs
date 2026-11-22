@@ -193,7 +193,7 @@ async fn brief_preserves_all_advice_instructions_and_unavailable_values() {
     let env = rig();
     env.vigil.hold(request_for(&[])).await.unwrap();
     let mut answer = wait(&env.vigil, "h").await;
-    answer.advice = Some(vec![Advice { id: "boat-budget".into(), kind: AdviceKind::Advice, message: "38% left.\nPrefer Boat.".into(), checked_at: answer.now, value: Some(38.0) }, Advice::unavailable("codex-weekly", "probe failed", answer.now)]);
+    answer.advice = Some(vec![Advice { id: "boat-budget".into(), kind: AdviceKind::Advice, message: "38% left.\nPrefer Boat.".into(), checked_at: answer.now, value: Some(38.0), resets_at: None, resets_error: None, window: None, unit: None }, Advice::unavailable("codex-weekly", "probe failed", answer.now)]);
     let brief = answer.brief();
     assert_eq!(brief.lines().count(), 2);
     assert!(brief.contains("boat-budget 38: 38% left. Prefer Boat."), "{brief}");

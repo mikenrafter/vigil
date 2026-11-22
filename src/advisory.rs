@@ -24,6 +24,7 @@ use serde_json::Value;
 
 use serde::{Deserialize, Serialize};
 
+use crate::clock::Timestamp;
 use crate::inputs::Reading;
 use crate::watch::Input;
 
@@ -112,6 +113,20 @@ pub struct ExtractSpec {
     /// A regular expression; the number is its first group, else the whole match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regex: Option<String>,
+    /// Optional dotted path into the probe's JSON whose text is an RFC 3339
+    /// time: when the budget the number measures resets, e.g.
+    /// `subscriptionCurrentPeriodEnd`. One path (no `+`); it never changes the
+    /// number, the condition or the messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets: Option<String>,
+    /// Text shown where a reset time would be, for a budget that has none
+    /// (e.g. `daily window`); at most 32 characters, one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    /// What the number is counted in, shown after it: `%` (also draws a bar on
+    /// the board), `h`, `starts`; at most 8 characters, one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
 }
 
 /// The advisory as written in the file and sent over MCP and the CLI.
@@ -229,7 +244,8 @@ fn sum_at(root: &Value, paths: &str) -> Result<f64, String> {
     paths.split('+').map(|path| number_at(root, path.trim())).sum()
 }
 
-fn number_at(root: &Value, path: &str) -> Result<f64, String> {
+/// The value at the dotted `path` (object keys, array indices).
+fn value_at<'a>(root: &'a Value, path: &str) -> Result<&'a Value, String> {
     let mut at = root;
     for segment in path.split('.') {
         let next = match at {
@@ -239,6 +255,11 @@ fn number_at(root: &Value, path: &str) -> Result<f64, String> {
         };
         at = next.ok_or_else(|| format!("{path} not found in the probe output"))?;
     }
+    Ok(at)
+}
+
+fn number_at(root: &Value, path: &str) -> Result<f64, String> {
+    let at = value_at(root, path)?;
     let number = match at {
         Value::Number(number) => number.as_f64(),
         Value::String(text) => text.trim().parse::<f64>().ok(),
@@ -440,6 +461,21 @@ impl Advisory {
             return Err(AdvisoryError::invalid("extract.name", format!("{name:?} must be letters, digits and _ (not starting with a digit), at most 32")));
         }
         let extract = Extract::compile(&spec.extract)?;
+        if let Some(unit) = &spec.extract.unit
+            && (unit.trim().is_empty() || unit.chars().count() > 8 || unit.chars().any(char::is_control))
+        {
+            return Err(AdvisoryError::invalid("extract.unit", "must be one line of 1 to 8 characters"));
+        }
+        if let Some(window) = &spec.extract.window
+            && (window.trim().is_empty() || window.chars().count() > 32 || window.chars().any(char::is_control))
+        {
+            return Err(AdvisoryError::invalid("extract.window", "must be one line of 1 to 32 characters"));
+        }
+        if let Some(path) = &spec.extract.resets
+            && path.trim().split('.').any(str::is_empty)
+        {
+            return Err(AdvisoryError::invalid("extract.resets", format!("must be one dotted path like a.b.0.c, got {path:?}")));
+        }
 
         if spec.params.len() > MAX_PARAMS {
             return Err(AdvisoryError::invalid("params", format!("at most {MAX_PARAMS} parameters")));
@@ -488,7 +524,12 @@ impl Advisory {
     /// Hash of what the cached probe result depends on: the probe and the
     /// extraction. Params, condition and messages are not part of it.
     pub fn fingerprint(&self) -> String {
-        let basis = serde_json::json!({"probe": self.spec.probe, "extract": {"json": self.spec.extract.json, "of": self.spec.extract.of, "scale": self.spec.extract.scale, "regex": self.spec.extract.regex}});
+        let mut basis = serde_json::json!({"probe": self.spec.probe, "extract": {"json": self.spec.extract.json, "of": self.spec.extract.of, "scale": self.spec.extract.scale, "regex": self.spec.extract.regex}});
+        // Only when set, so the fingerprint (and the cache) of an advisory
+        // without `resets` is what it was before the field existed.
+        if let Some(resets) = &self.spec.extract.resets {
+            basis["extract"]["resets"] = serde_json::json!(resets);
+        }
         crate::inputs::hash_hex(&basis.to_string())
     }
     /// The extracted number's name (`value` unless the spec names it).
@@ -498,6 +539,13 @@ impl Advisory {
     /// Take the number out of the probe's text; `Err` is the reason.
     pub fn extract_value(&self, probe_text: &str) -> Result<f64, String> {
         self.extract.apply(probe_text)
+    }
+    /// When the budget resets, from the probe's text: `None` when the spec has
+    /// no `extract.resets`; otherwise the time, or why the path gave none.
+    /// CLAIM(advisory-resets): a bad reset never fails the advisory [advisory tests].
+    pub fn extract_resets(&self, probe_text: &str) -> Option<Result<Timestamp, String>> {
+        let _ = probe_text;
+        unimplemented!("resets extraction")
     }
     /// Evaluate the condition and render the message for `value`.
     pub fn judge(&self, value: f64) -> Verdict {
@@ -599,6 +647,9 @@ pub fn default_boat_budget(boat: &str) -> (AdvisoryId, AdvisorySpec) {
             of: None,
             scale: None,
             regex: None,
+            resets: None,
+            window: None,
+            unit: None,
         },
         params: BTreeMap::from([("threshold".to_string(), 10.0)]),
         condition: "hours <= threshold".to_string(),
@@ -612,6 +663,7 @@ pub fn default_boat_budget(boat: &str) -> (AdvisoryId, AdvisorySpec) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::at;
     use serde_json::json;
 
     fn spec(value: serde_json::Value) -> AdvisorySpec {
@@ -1023,5 +1075,140 @@ mod tests {
         };
         assert_eq!(argv("/opt/bin/boat"), ["env", "BOAT_NO_UPDATE=1", "/opt/bin/boat", "limits", "--json"]);
         assert_eq!(argv("boat"), ["env", "BOAT_NO_UPDATE=1", "boat", "limits", "--json"]);
+    }
+
+    /// What the three live probes print (captured 2026-11-22, trimmed to the
+    /// fields near the reset): `usage-budget-probe`, `antigravity-budget-probe`
+    /// and `boat limits --json`.
+    const USAGE_PROBE: &str = r#"{"pct_left":61.0,"on_credits":false,"windows":[{"name":"5h","pct_left":61.0,"resets_at":"2026-11-22T07:40:00.281623Z"}],"name":"5h","resets_at":"2026-11-22T07:40:00.281623Z"}"#;
+    const ANTIGRAVITY_PROBE: &str = r#"{"pct_left": 0, "resets": "2026-11-22T07:49:45Z"}"#;
+
+    fn with_resets(extract: serde_json::Value) -> Advisory {
+        Advisory::new(id("r"), spec(json!({
+            "probe": {"kind": "cmd", "argv": ["x"]}, "extract": extract,
+            "condition": "value <= 10", "message_when_true": "t", "message_when_false": "f"
+        }))).unwrap()
+    }
+
+    #[test]
+    fn resets_are_read_from_the_three_live_probe_shapes() {
+        // why: the owner wants every budget's reset time. The three live probes name it
+        //      differently: usage-budget-probe `resets_at` (with microseconds),
+        //      antigravity-budget-probe `resets`, `boat limits --json`
+        //      `subscriptionCurrentPeriodEnd` (with .000Z). Each is RFC 3339; the
+        //      result is whole seconds (the wire drops sub-seconds, so does the value).
+        //      2026-11-22T07:40:00.281623Z -> 07:40:00Z; the others as printed.
+        // proves: CLAIM(advisory-resets)
+        // catches: sub-second residue that makes a cached and a fresh value differ,
+        //          a path read as a number, only the usage-probe shape working.
+        let usage = with_resets(json!({"json": "pct_left", "resets": "resets_at"}));
+        assert_eq!(usage.extract_resets(USAGE_PROBE), Some(Ok(at("2026-11-22T07:40:00Z"))));
+        assert_eq!(usage.extract_value(USAGE_PROBE), Ok(61.0), "the value is unaffected");
+        let antigravity = with_resets(json!({"json": "pct_left", "resets": "resets"}));
+        assert_eq!(antigravity.extract_resets(ANTIGRAVITY_PROBE), Some(Ok(at("2026-11-22T07:49:45Z"))));
+        let boat = with_resets(json!({"json": "planIncluded.vmHoursRemaining", "resets": "subscriptionCurrentPeriodEnd"}));
+        assert_eq!(boat.extract_resets(&boat_sample(0.0, 127.57).replace("\"planIncluded\"", "\"subscriptionCurrentPeriodEnd\":\"2026-12-11T05:35:10.000Z\",\"planIncluded\"")), Some(Ok(at("2026-12-11T05:35:10Z"))));
+        let nested = with_resets(json!({"json": "a", "resets": "w.0.at"}));
+        assert_eq!(nested.extract_resets(r#"{"a":1,"w":[{"at":"2026-01-02T03:04:05+02:00"}]}"#), Some(Ok(at("2026-01-02T01:04:05Z"))), "array index; an offset is normalised to UTC");
+    }
+
+    #[test]
+    fn an_advisory_without_resets_has_none_and_old_specs_still_load() {
+        // why: stored advisories predate the field: they must parse unchanged,
+        //      give no reset, and keep their fingerprint (so the probe cache
+        //      survives the upgrade); setting `resets` changes the fingerprint.
+        // proves: CLAIM(advisory-resets), CLAIM(advisory-cache)
+        // catches: a required field, `resets: null` in the wire form, a fingerprint
+        //          that moves for every old advisory.
+        let old = budget();
+        assert_eq!(old.spec().extract.resets, None);
+        assert_eq!(old.extract_resets(r#"{"plan":{"left":5,"total":10},"resets_at":"2026-11-22T07:40:00Z"}"#), None);
+        assert!(!serde_json::to_string(old.spec()).unwrap().contains("resets"), "absent in the wire form");
+        // The basis the fingerprint had before `resets` existed, built from the spec's own fields.
+        let extract = &old.spec().extract;
+        let before = json!({"probe": old.spec().probe, "extract": {"json": extract.json, "of": extract.of, "scale": extract.scale, "regex": extract.regex}});
+        let old_print = old.fingerprint();
+        assert_eq!(old_print, crate::inputs::hash_hex(&before.to_string()), "no resets: the fingerprint is the old one");
+        let derive = |key: &str, value: serde_json::Value| {
+            let mut changed = budget_json();
+            changed["extract"][key] = value;
+            Advisory::new(id("budget"), spec(changed)).unwrap().fingerprint()
+        };
+        assert_ne!(derive("resets", json!("resets_at")), old_print, "a new reset path re-probes");
+        assert_eq!(derive("window", json!("daily window")), old_print, "a label is not probed");
+        assert_eq!(derive("unit", json!("%")), old_print, "a unit is not probed");
+    }
+
+    #[test]
+    fn a_bad_reset_never_fails_the_advisory_and_says_why() {
+        // why: CLAIM(advisory-resets): the number is what matters; a path that is
+        //      missing, holds a number, or holds text that is not RFC 3339 gives an
+        //      `Err` reason for the board, while the value still extracts. Not JSON
+        //      at all too. Reasons name the path.
+        // proves: CLAIM(advisory-resets)
+        // catches: a reset error that makes extract_value fail, a silent None.
+        let advisory = with_resets(json!({"json": "v", "resets": "ends"}));
+        let reason = |text: &str| advisory.extract_resets(text).expect("configured").expect_err(text);
+        assert!(reason(r#"{"v":1}"#).contains("ends not found"));
+        assert!(reason(r#"{"v":1,"ends":17}"#).contains("ends is not text (found a number)"));
+        assert!(reason(r#"{"v":1,"ends":null}"#).contains("found null"));
+        assert!(reason(r#"{"v":1,"ends":"soon"}"#).contains("\"soon\", not an RFC 3339 time"));
+        assert!(reason("hello").contains("not JSON"));
+        assert_eq!(advisory.extract_value(r#"{"v":1,"ends":"soon"}"#), Ok(1.0));
+    }
+
+    #[test]
+    fn resets_window_and_unit_are_checked_when_written() {
+        // why: CLAIM(advisory-valid): `resets` is one dotted path (no `+`, no empty
+        //      segment); `window` and `unit` are short one-line text. Each refusal
+        //      names its field. Limits: window 32 chars ok / 33 not; unit 8 / 9.
+        // proves: CLAIM(advisory-valid)
+        // catches: a `+` sum accepted for a time, an unbounded label, control characters.
+        let base = || json!({"json": "v"});
+        let with = |key: &str, value: serde_json::Value| {
+            let mut extract = base();
+            extract[key] = value;
+            Advisory::new(id("x"), spec(json!({"probe": {"kind": "cmd", "argv": ["x"]}, "extract": extract, "condition": "value < 1", "message_when_true": "t", "message_when_false": "f"})))
+        };
+        for ok in [json!("ends"), json!("a.0.b")] {
+            assert!(with("resets", ok).is_ok());
+        }
+        for bad in [json!(""), json!("a..b"), json!("a."), json!("a+b")] {
+            let error = with("resets", bad.clone()).expect_err(&bad.to_string()).to_string();
+            assert!(error.contains("extract.resets"), "{bad}: {error}");
+        }
+        assert!(with("window", json!("daily window")).is_ok());
+        assert!(with("window", json!("w".repeat(32))).is_ok());
+        for bad in [json!(""), json!("w".repeat(33)), json!("a\nb")] {
+            assert!(with("window", bad.clone()).expect_err(&bad.to_string()).to_string().contains("extract.window"));
+        }
+        assert!(with("unit", json!("starts")).is_ok() && with("unit", json!("u".repeat(8))).is_ok());
+        for bad in [json!(""), json!("u".repeat(9)), json!("a\tb")] {
+            assert!(with("unit", bad.clone()).expect_err(&bad.to_string()).to_string().contains("extract.unit"));
+        }
+    }
+
+    #[test]
+    fn boat_billing_status_gives_the_launches_left_today() {
+        // why: the owner's reserve rule is on launches (starts) left today, which
+        //      `boat billing status --json` gives at limits.starts.day.remaining
+        //      (captured 2026-11-22: limit 200, used 184, remaining 16). The
+        //      example advisory `boat-starts` reads it with unit "starts" and says
+        //      "daily window" (Boat reports no reset for the day window).
+        // proves: CLAIM(advisory-resets)
+        // catches: reading `used` for `remaining`, a reset invented for the day window.
+        let advisory = Advisory::new(id("boat-starts"), spec(json!({
+            "probe": {"kind": "cmd", "argv": ["boat", "billing", "status", "--json"]},
+            "extract": {"name": "starts", "json": "limits.starts.day.remaining", "unit": "starts", "window": "daily window"},
+            "params": {"reserve": 50},
+            "condition": "starts <= reserve",
+            "message_when_true": "Boat has {starts} launches left today (reserve {reserve}): reuse sandboxes.",
+            "message_when_false": "Boat has {starts} launches left today."
+        }))).unwrap();
+        let status = r#"{"event":"billing.status","limits":{"starts":{"day":{"limit":200,"remaining":16,"used":184},"unlimited":false}}}"#;
+        assert_eq!(advisory.extract_value(status), Ok(16.0));
+        assert_eq!(advisory.extract_resets(status), None, "no reset is invented");
+        assert!(advisory.judge(16.0).condition_true);
+        assert_eq!(advisory.spec().extract.window.as_deref(), Some("daily window"));
     }
 }

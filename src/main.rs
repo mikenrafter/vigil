@@ -117,6 +117,20 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show all live state at once: every live hold and watch with its items
+    /// (state, age, expected time, overdue by), the cap counters, the advice and
+    /// the reminders due. Text by default, the JSON snapshot with --json, and
+    /// with --html PATH also one self-contained page whose embedded JSON is that
+    /// same snapshot. Read-only: it does not tick, prune, deliver notices or
+    /// consume reminders; the advice comes from the same path and caches as
+    /// `vigil advice`.
+    Board {
+        #[arg(long)]
+        json: bool,
+        /// Also write the page here (the only file written).
+        #[arg(long, value_name = "PATH")]
+        html: Option<PathBuf>,
+    },
     /// Program advisories: rules that tell agents what to do (SPEC "Advisories").
     Advisory {
         #[command(subcommand)]
@@ -399,7 +413,10 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
     let vigil = build_vigil(cli.root)?;
     // D4: finished watches are deleted 7 days after they finish, by any run.
     // Housekeeping must not turn a working command into a failing one.
-    let _ = vigil.prune_async().await;
+    // `board` is read-only (CLAIM(board-readonly)), so it skips the prune.
+    if !matches!(cli.command, Command::Board { .. }) {
+        let _ = vigil.prune_async().await;
+    }
     match cli.command {
         Command::Create { json } => {
             let raw = match json {
@@ -562,6 +579,18 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                 for entry in ["advice", "reminders"].iter().flat_map(|key| report[key].as_array().into_iter().flatten()) {
                     println!("{}: {}", entry["id"].as_str().unwrap_or("?"), entry["message"].as_str().unwrap_or(""));
                 }
+            }
+            Ok(0)
+        }
+        Command::Board { json, html } => {
+            let board = vigil.board().await;
+            if let Some(path) = &html {
+                vigil::board_html::write(path, &vigil::board_html::render(&board)).map_err(anyhow::Error::msg)?;
+            }
+            if json {
+                print_json(&board)?;
+            } else {
+                print!("{}", vigil::board_html::render_text(&board));
             }
             Ok(0)
         }

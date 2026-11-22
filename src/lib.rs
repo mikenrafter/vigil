@@ -16,6 +16,8 @@ pub mod advisory;
 pub mod advisory_eval;
 pub mod advisory_ops;
 pub mod advisory_store;
+pub mod board;
+pub mod board_html;
 pub mod attention;
 pub mod cache;
 pub mod cap;
@@ -65,6 +67,8 @@ pub use watch::{
 mod advisory_tests;
 #[cfg(test)]
 mod auto_interval_tests;
+#[cfg(test)]
+mod board_tests;
 #[cfg(test)]
 mod disk_full_tests;
 #[cfg(test)]
