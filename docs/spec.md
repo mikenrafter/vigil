@@ -257,7 +257,7 @@ Non-blocking reads and cancel. `watch_status` also reports judge reachability
   2h 10m; last call 55m ago`.
 - `advice` rides on every blocking return (with `cache` and `clock`) when
   advisories are on: a list of `{id, kind: "advice"|"unavailable", message,
-  checked_at, value?}`; see "Advisories". Absent when advisories are off or on
+  checked_at, value?, resets_at?, resets_error?, window?, unit?}`; see "Advisories". Absent when advisories are off or on
   status and cancel; `[]` when on with none configured.
 - An event with a `kind` key is not about an input: `attention` (with
   `reason` `overdue` | `stalled`) or `credit_state_changed` (`on_credits`,
@@ -1168,6 +1168,25 @@ message_when_false, cache_s}` under an id `[A-Za-z0-9_-]{1,64}`:
   and `scale = 100` (multiply last); or `regex = "..."` (group 1, else the whole
   match; at most 256 bytes). `name` (default `value`) is what the number is
   called in the condition and messages; `value` always works as an alias.
+  Four optional fields describe the budget the number measures and never change
+  the number, the condition or the messages (CLAIM(advisory-resets)):
+  `resets = "a.b"` is a dotted path (one path, no `+`) to a string in the
+  probe's JSON that is an RFC 3339 time, when the budget resets; the entry then
+  carries `resets_at` (UTC, whole seconds). A path that is missing, is not
+  text, or is not a time leaves `resets_at` out and puts the reason in
+  `resets_error`; the advice itself is unaffected. `window = "daily window"`
+  is text for a budget that has no reset time to read (at most 32 characters);
+  the board shows it where a reset time would be, and nothing invents one.
+  `unit` (at most 8 characters: `%`, `h`, `starts`) follows the number on the
+  board; `%` also draws a bar there. Examples with the three live probes:
+  `usage-budget-probe` prints `{"pct_left": 61.0, ..., "resets_at":
+  "2026-11-22T07:40:00.281623Z"}` (`resets = "resets_at"`),
+  `antigravity-budget-probe` prints `{"pct_left": 0, "resets":
+  "2026-11-22T07:49:45Z"}` (`resets = "resets"`), and `boat limits --json` has
+  `"subscriptionCurrentPeriodEnd": "2026-12-11T05:35:10.000Z"`
+  (`resets = "subscriptionCurrentPeriodEnd"`). Specs stored without these
+  fields load unchanged, and the cache key of an advisory without `resets` is
+  what it was before the field existed.
 - `params`: named finite numbers (at most 16; letters, digits, `_`; not a setting
   name; not the extract name).
 - `condition`: `<operand> <op> <operand>`, op one of `<= < >= > == !=`, an operand
@@ -1284,6 +1303,75 @@ what a caller can make vigil store or run.
 heavy Bash commands (cargo build/test, gradle, nix build, a test runner) and
 inject the lines as additional context; such a hook should fail open
 (`docs/integrations.md`).
+
+## Board
+
+`vigil board [--json] [--html PATH]` shows all live state at once: every live
+hold and watch with its items, the cap counters, the advice entries and the
+reminders due. Built 2026-11-22 (pilot). Proof: `src/board_tests.rs` (snapshot,
+page, geometry), `src/advisory*.rs` (resets), `tests/board_e2e.rs` (binary).
+
+**Why.** An agent or the operator had to run `status` per hold and `advice`
+beside it to see where things stand. One snapshot serves a person (a page an
+agent places in T3 Code's preview) and an agent (the same snapshot as JSON,
+inside the page). The contract is agentpace's: inline CSS, no network, no
+script but the data block, theme variables with fallbacks, `html` and `body`
+without background or side padding.
+
+**Snapshot (`Board`).** `{generated_at, holds[], caps, advice[], reminders?,
+reminders_error?, holds_error?}`.
+- `holds[]` are the pending watches (a watch past its deadline counts as
+  expired, in memory, as `status` does): `{id, kind: hold|change|condition|
+  judge, owner: orchestrator|agent, created_at, age_s, deadline_at, inputs?
+  (watches without items), items?, cap?}`. An item is `{label, for_kind: qex|
+  pid|file|until|idle|none, target?, state: live|ended, added_at, ended_at?,
+  elapsed_s, expect_s?, overdue_by_s?, cap?, meta?, end_reading?}`.
+  `overdue_by_s` is how far a live item is past `expect_s` (this is the display
+  rule; the quiet overdue note of the attention pass uses its own 1.5x /
+  +9 min rule). `for_kind: none` also covers a sensed item whose input was
+  retired once it ended. Item `meta` keys `p50` and `p80` are whole seconds:
+  the page draws the dashed ghost to `p80` when it is set.
+- `caps`: `{work, work_limit, review, review_limit, until?, source, error?}`;
+  `work` and `review` are the most live classed runs in any one hold, since
+  the cap admits per hold. Each hold with items also has its own `cap`.
+- `advice[]` are the `vigil advice` entries plus `triggered` (the advisory's
+  condition holds at the value: its warning is showing) and `percent` (the
+  value is a percent: `unit = "%"`, or the extraction divides or scales by
+  100). `reminders` are the due or unavailable ones in scope.
+
+**Read-only (CLAIM(board-readonly)).** The board lists the store without
+pruning (every other command prunes watches finished over 7 days ago; `board`
+skips that), takes no lock, ticks nothing, delivers no notice and claims no
+reminder event. Advice and reminders come from `advice_report`, the path and
+caches of `vigil advice` (CLAIM(board-advice)): a cold advisory probe cache is
+written exactly as `vigil advice` would write it, and that is the only write.
+A concurrent keepalive's atomic rename gives the board the old or the new
+watch file, never a torn one.
+
+**Outputs.** Text by default (headline, counts, caps, each hold with its
+items, triggered advice, reminders). `--json` prints the snapshot. `--html
+PATH` also writes the page and writes nothing else; with `--json` the page's
+data block holds exactly the printed snapshot (CLAIM(board-json-parity)),
+taken in the same run. Every `<` in the block is escaped as `\u003c`, and
+state text in markup is entity-escaped (CLAIM(board-escape),
+CLAIM(board-json-escape)).
+
+**The page.** Header card (headline in Mountain time with UTC beside it,
+figures, one line of what needs attention), a Budgets card (bar for a percent,
+value with its unit, the reset in Mountain time or the `window` text, low
+budgets in the warning colour, warnings listed), a card per hold (a rail where
+time runs down, one bar per item from added to ended or now, a dashed ghost to
+the expected end, a tick at the expected end of an overdue item, a "now" line;
+the scale is the larger of the hold's age and every live item's expected end;
+item cards' left border matches their bar; overdue in the warning colour), and
+the reminders due. About 6 rem remain below the last card for T3's mobile
+navigation. Geometry is computed in percent by `board_html::timeline`
+(CLAIM(board-geometry)).
+
+**Times (CLAIM(board-time)).** America/Denver first, UTC in parentheses in the
+headline. A reset shows the time (`resets 02:10 MST`), with the weekday from a
+day away (`resets Tue 15:00 MST`) and the date from a week away (`resets Dec
+10 22:35 MST`).
 
 ## Reminders (pilot)
 

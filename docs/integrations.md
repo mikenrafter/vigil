@@ -122,6 +122,43 @@ threshold = 10
 Change the threshold at runtime with `vigil advisory set boat-budget
 threshold=15`.
 
+**Reset time, units and the board.** `vigil board` draws every advisory as a
+budget row. Add `resets` (a dotted path to an RFC 3339 string in the probe's
+JSON), `unit` and, where the budget has no reset time to read, `window` to an
+advisory's `extract`. The three live probes name the reset differently:
+
+```toml
+# boat limits --json: "subscriptionCurrentPeriodEnd": "2026-12-11T05:35:10.000Z"
+extract = { name = "hours", json = "planIncluded.vmHoursRemaining+creditBalanceHours", resets = "subscriptionCurrentPeriodEnd", unit = "h" }
+
+# usage-budget-probe: {"pct_left": 61.0, ..., "resets_at": "2026-11-22T07:40:00.281623Z"}
+extract = { name = "pct", json = "pct_left", resets = "resets_at", unit = "%" }
+
+# antigravity-budget-probe: {"pct_left": 0, "resets": "2026-11-22T07:49:45Z"}
+extract = { name = "pct", json = "pct_left", resets = "resets", unit = "%" }
+```
+
+A reset that cannot be read never breaks the advisory: the board shows `reset
+unknown: <reason>` and the advice entry carries `resets_error`.
+
+Boat's daily launches (starts) are their own budget. `boat billing status
+--json` gives `limits.starts.day` (`limit`, `used`, `remaining`) and no reset
+time for the day window, so the advisory names the window instead of inventing
+one. The owner's reserve rule is 50 launches:
+
+```toml
+[advisories.boat-starts]
+probe = { kind = "cmd", argv = ["env", "BOAT_NO_UPDATE=1", "boat", "billing", "status", "--json"], timeout_s = 15 }
+extract = { name = "starts", json = "limits.starts.day.remaining", unit = "starts", window = "daily window" }
+condition = "starts <= reserve"
+message_when_true = "Boat has {starts} launches left today (at or below the reserve of {reserve}): reuse your sandbox, do not start new ones."
+message_when_false = "Boat has {starts} launches left today (above the reserve of {reserve})."
+cache_s = 600
+
+[advisories.boat-starts.params]
+reserve = 50
+```
+
 ## qex
 
 qex is a local job queue: https://github.com/stephenc/qex.

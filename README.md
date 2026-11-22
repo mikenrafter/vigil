@@ -84,6 +84,8 @@ vigil keepalive <hold_id>
 
 The result's `next` field says what to do: `call keepalive again`, `act on events`, or `watch ended; create a new watch if still needed`. When the work is done, `vigil cold <id>...` cancels the named watches and tells the agent to write a short summary and stop. With no IDs, the CLI cancels nothing; the MCP `cold` tool defaults to the watches that server process created.
 
+To see all live state at once, run `vigil board`: every live hold and watch with its items (state, age, expected time, overdue by), the cap counters, the advice and the reminders due. `--json` prints the snapshot; `--html PATH` also writes one self-contained page with the same JSON inside, for a person to read at a glance. It is read-only: it does not tick, prune or deliver anything.
+
 Agents need instructions to use this well. The [vigil skill](https://github.com/mikenrafter/mstack/blob/main/skills/vigil/SKILL.md) in mstack is the one I use.
 
 ## Judge
