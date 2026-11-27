@@ -1110,14 +1110,29 @@ from the working directory of the CLI or MCP server that admits the item.
 - The query takes one or more literal `key=value` pairs joined by `&`.
   Keys name top-level fields and must be nonempty. All pairs must match.
   Strings compare exactly. Decimal numbers and numeric strings of the same
-  value also match, so `slice=3` matches both `3` and `"3"`.
+  value also match, so `slice=3` matches both `3` and `"3"`. A decimal is
+  digits, an optional `.digits` and an optional `e[+-]digits`, with an optional
+  leading `-`: `"3."`, `"+3"` and `".5"` are not numbers. Only strings and
+  numbers match. Booleans, `null`, arrays and objects never match, so
+  `ok=true` matches the string `"true"` and not the literal `true`.
+  A trailing `\r` before the newline is not part of the line.
 - Each item takes its own baseline at admission. A missing file starts empty.
   Complete lines already present are history. An incomplete last line is
   eligible when its newline arrives.
 - Vigil stores the device, inode and byte offset. It verifies the consumed
   prefix when the file changes. After truncation, replacement, or a rewritten
-  prefix, it scans from the start and skips byte-identical matching lines from
-  the admission baseline. An identical line appended normally is eligible.
+  prefix, it scans from the start.
+- The admission baseline is the file identity (device and inode) plus the
+  exact bytes of the complete lines present at admission. It applies only while
+  the file still has that identity and begins with those bytes: a rescan then
+  starts after the baseline. It is dropped when the file is missing at a tick,
+  has another inode, is shorter than the baseline, or begins with different
+  bytes. Everything in such a file is news, so a fresh run that deletes,
+  truncates, rotates or atomically replaces the log and writes the same line
+  fires, even when that line is identical to one in the old history. A line
+  appended normally is eligible whether or not an identical line is already in
+  the baseline, including a second copy. A writer that must not match a
+  historical line gives its lines a unique field (a run id or timestamp).
 - Invalid JSON lines encountered after admission are skipped and counted in
   `items[].log_malformed_lines` in `vigil status` and MCP `watch_status`.
   Valid JSON values other than objects are ignored. A rescan counts malformed

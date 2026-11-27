@@ -181,7 +181,7 @@ nothing. The same check covers `vigil hold add`, the `hold` and `hold_add`
 tools, and `watch_create` with a `qex` or `qex_idle` input:
 
 ```text
-error: qex:abc123 needs qex, a local job queue, and `qex` is not on PATH: install it (https://github.com/stephenc/qex), or wait on the work another way (pid:N, file:PATH, until:RFC3339, none)
+error: qex:abc123 needs qex, a local job queue, and `qex` is not on PATH: install it (https://github.com/stephenc/qex), or wait on the work another way (pid:N, file:PATH, log:PATH?KEY=VALUE, until:RFC3339, none)
 ```
 
 The other items (`pid:N`, `file:PATH`, `until:RFC3339`, `none`) do not need

@@ -64,7 +64,8 @@ pub struct CreateArgs {
     /// work kinds {kind: qex, job}, {kind: qex_idle, dir}, {kind: path_exists,
     /// path} and {kind: until, at} each end by themselves, so `condition` and
     /// `hold` take them without a `want`; `hold` takes only these (and a
-    /// process with want = exited).
+    /// process with want = exited). A slice-log item, `log:PATH?KEY=VALUE`, is
+    /// a `for` spec of `hold` and `hold_add`, not an input kind.
     /// Typed as objects so clients do not send each input as a JSON string.
     #[schemars(with = "Vec<serde_json::Map<String, Value>>")]
     pub inputs: Vec<Value>,

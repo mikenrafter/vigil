@@ -21,6 +21,7 @@ impl Vigil {
                 Some(Input::Qex { .. }) => "qex",
                 Some(Input::QexIdle { .. }) => "idle",
                 Some(Input::Until { .. }) => "until",
+                Some(Input::Log { .. }) => "log",
                 None => "none",
                 Some(_) => "other",
             };
@@ -130,5 +131,23 @@ mod tests {
             assert_eq!(row["meta"]["escaped"], "a\nb\"c".repeat(4096));
             assert!(identities.insert((row["id"].as_u64().unwrap(), row["sequence"].as_u64().unwrap())));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_log_item_is_recorded_with_its_own_spec_kind() {
+        // why: the ledger names each item's kind; `log` must not fall into the catch-all.
+        // catches: a missing Input::Log arm (the row says "other").
+        let env = rig();
+        let dir = tempfile::tempdir().unwrap();
+        let spec = format!("log:{}?event=done", dir.path().join("slice.jsonl").display());
+        env.vigil.hold(HoldRequest { id: Some("h".into()), work: vec![spec], label: Some("slice".into()), ..Default::default() }).await.unwrap();
+        let mut watch = watch_file(&env.vigil, "h");
+        let item = &mut watch.items.as_mut().unwrap()[0];
+        item.ended_at = Some(at("2026-10-29T14:05:11Z"));
+        item.end_reading = Some("{\"event\":\"done\"}".into());
+        let batch = env.vigil.record_items(&mut watch, None);
+        assert_eq!(batch.rows.len(), 1);
+        assert_eq!(batch.rows[0]["spec_kind"], "log");
+        assert_eq!(batch.rows[0]["outcome"], "released");
     }
 }

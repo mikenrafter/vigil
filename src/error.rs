@@ -65,7 +65,7 @@ pub enum CreateError {
     #[error("{field} must be at most {max} seconds (the longest a watch can run), got {value}")]
     AboveLongestWatch { field: &'static str, max: u64, value: u64 },
     /// W36 (H2): a `--for` / `for` spec that is not `qex:`, `pid:`, `file:`,
-    /// `until:` or `idle:`, or whose value is not valid.
+    /// `log:`, `until:` or `idle:`, or whose value is not valid.
     #[error("invalid work {spec:?}: {reason}")]
     InvalidWork { spec: String, reason: String },
     #[error("cannot start a log input: {0}")]
@@ -87,7 +87,7 @@ pub enum CreateError {
     QexJobUnresolved { job: String, reason: String },
     /// `qex:` and `idle:` work is sensed by running `qex`; without it the
     /// hold could never end, so it is refused at create.
-    #[error("{0} needs qex, a local job queue, and `qex` is not on PATH: install it (https://github.com/stephenc/qex), or wait on the work another way (pid:N, file:PATH, until:RFC3339, none)")]
+    #[error("{0} needs qex, a local job queue, and `qex` is not on PATH: install it (https://github.com/stephenc/qex), or wait on the work another way (pid:N, file:PATH, log:PATH?KEY=VALUE, until:RFC3339, none)")]
     QexMissing(String),
     #[error(transparent)]
     Store(#[from] StoreError),

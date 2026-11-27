@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -7,13 +7,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
-use crate::inputs::{hash_hex, open_regular_file};
-use crate::watch::InputState;
+use crate::inputs::open_regular_file;
+use crate::watch::{FileStamp, InputState};
+
+/// The history present at admission: the first `len` bytes of one file. It
+/// applies only while that file identity still starts with those exact bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Baseline {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    hash: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LogProgress {
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    baseline_matches: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline: Option<Baseline>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefix_hash: Option<String>,
     pub malformed_lines: u64,
@@ -62,16 +72,24 @@ fn same_number(actual: &str, expected: &str) -> bool {
     decimal(actual).is_some_and(|number| Some(number) == decimal(expected))
 }
 
+/// A JSON-style decimal: `-?digits(.digits)?([eE][+-]?digits)?`. Leading
+/// zeros are allowed. `+3`, `3.` and `.5` are not numbers.
 fn decimal(text: &str) -> Option<(bool, String, i64)> {
     let (mantissa, exponent) = match text.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
         None => (text, 0),
     };
-    let negative = mantissa.starts_with('-');
-    let unsigned = mantissa.strip_prefix(['-', '+']).unwrap_or(mantissa);
-    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let (negative, unsigned) = match mantissa.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mantissa),
+    };
+    let (whole, fraction) = match unsigned.split_once('.') {
+        Some((_, "")) => return None,
+        Some(parts) => parts,
+        None => (unsigned, ""),
+    };
     let mut digits = [whole, fraction].concat();
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+    if whole.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     let significant = digits.trim_start_matches('0').len();
@@ -87,7 +105,9 @@ fn decimal(text: &str) -> Option<(bool, String, i64)> {
     Some((negative, digits, exponent))
 }
 
+/// Hash the first `offset` bytes, leaving the file positioned at `offset`.
 fn prefix_hasher(file: &mut File, offset: u64) -> io::Result<Sha256> {
+    file.seek(SeekFrom::Start(0))?;
     let mut hash = Sha256::new();
     let mut prefix = file.take(offset);
     let mut bytes = [0; 8192];
@@ -110,6 +130,11 @@ fn fingerprint(hash: Sha256) -> String {
 
 /// Advance through complete records in the opened file's size snapshot. The
 /// returned state owns the cursor and first match for this input only.
+///
+/// The admission baseline is the file's complete lines at admission. A rescan
+/// (the cursor's prefix no longer matches) skips it only while the same file
+/// identity still starts with those exact bytes; otherwise the file is a new
+/// run and every line in it is news.
 pub(crate) fn read(
     path: &Path,
     fields: &[(String, String)],
@@ -123,6 +148,7 @@ pub(crate) fn read(
         Ok(opened) => opened,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             progress.prefix_hash = None;
+            progress.baseline = None;
             return Ok(InputState {
                 log: Some(progress),
                 ..InputState::default()
@@ -134,24 +160,36 @@ pub(crate) fn read(
         return Ok(previous.clone());
     }
 
+    let admission = previous.log.is_none();
     let offset = previous.offset.unwrap_or(0);
     let same_file = previous
         .file
         .is_some_and(|old| (old.dev, old.ino) == (stamp.dev, stamp.ino));
-    let prefix = if same_file && offset <= stamp.size {
+    let resumed = if same_file && offset <= stamp.size {
         let hash = prefix_hasher(&mut file, offset)?;
         (progress.prefix_hash.as_ref() == Some(&fingerprint(hash.clone()))).then_some(hash)
     } else {
         None
     };
-    let replay = previous.log.is_some() && prefix.is_none();
-    let baseline = previous.log.is_none();
-    let (mut offset, mut hash) = match prefix {
+    let (mut offset, mut hash) = match resumed {
         Some(hash) => (offset, hash),
-        None => {
-            file.seek(SeekFrom::Start(0))?;
-            (0, Sha256::new())
-        }
+        None => match progress.baseline.take() {
+            Some(baseline) => match baseline_prefix(&mut file, &stamp, &baseline)? {
+                Some(hash) => {
+                    let len = baseline.len;
+                    progress.baseline = Some(baseline);
+                    (len, hash)
+                }
+                None => {
+                    file.seek(SeekFrom::Start(0))?;
+                    (0, Sha256::new())
+                }
+            },
+            _ => {
+                file.seek(SeekFrom::Start(0))?;
+                (0, Sha256::new())
+            }
+        },
     };
 
     let mut reader = BufReader::new(file.take(stamp.size - offset));
@@ -165,28 +203,70 @@ pub(crate) fn read(
         offset += count as u64;
         hash.update(&bytes);
         let line = &bytes[..count - 1];
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
         match matches(fields, line) {
+            Ok(true) if admission => {}
             Ok(true) => {
                 let line = std::str::from_utf8(line).expect("a parsed JSON object is UTF-8");
-                if baseline {
-                    progress.baseline_matches.insert(hash_hex(line));
-                } else if !replay || !progress.baseline_matches.contains(&hash_hex(line)) {
-                    progress.matched_line = Some(line.to_owned());
-                    progress.baseline_matches.clear();
-                    break;
-                }
+                progress.matched_line = Some(line.to_owned());
+                progress.baseline = None;
+                break;
             }
-            Err(_) if !baseline => {
+            Err(_) if !admission => {
                 progress.malformed_lines = progress.malformed_lines.saturating_add(1)
             }
             _ => {}
         }
     }
-    progress.prefix_hash = Some(fingerprint(hash));
+    let digest = fingerprint(hash);
+    if admission {
+        progress.baseline = Some(Baseline {
+            dev: stamp.dev,
+            ino: stamp.ino,
+            len: offset,
+            hash: digest.clone(),
+        });
+    }
+    progress.prefix_hash = Some(digest);
     Ok(InputState {
         offset: Some(offset),
         file: Some(stamp),
         log: Some(progress),
         ..InputState::default()
     })
+}
+
+/// The hasher over the baseline prefix, left at the end of it, when this file
+/// is the baseline's file and still starts with the baseline's bytes.
+fn baseline_prefix(
+    file: &mut File,
+    stamp: &FileStamp,
+    baseline: &Baseline,
+) -> io::Result<Option<Sha256>> {
+    if (baseline.dev, baseline.ino) != (stamp.dev, stamp.ino) || baseline.len > stamp.size {
+        return Ok(None);
+    }
+    let hash = prefix_hasher(file, baseline.len)?;
+    Ok((fingerprint(hash.clone()) == baseline.hash).then_some(hash))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_file_ends_the_admission_baseline_even_when_a_new_file_reuses_its_inode() {
+        // why: inode numbers are reused. The baseline must end when the file disappears, not rely on the
+        //      next file having a different inode.
+        // catches: keeping the baseline across NotFound.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slice.jsonl");
+        std::fs::write(&path, "{\"event\":\"gate-ok\"}\n").unwrap();
+        let fields = vec![("event".to_owned(), "gate-ok".to_owned())];
+        let admitted = read(&path, &fields, &InputState::default()).unwrap();
+        assert!(admitted.log.as_ref().unwrap().baseline.is_some());
+        std::fs::remove_file(&path).unwrap();
+        let missing = read(&path, &fields, &admitted).unwrap();
+        assert_eq!(missing.log.unwrap().baseline, None);
+    }
 }

@@ -5,7 +5,7 @@
 //! This module owns the front doors (`Work` specs, `HoldRequest`,
 //! `Vigil::hold`, and W42's `Vigil::hold_add` / `Vigil::hold_done`) and the
 //! pure readers of qex's output. The rest lives where the watch machinery
-//! lives: `Input::{Qex, QexIdle, PathExists, Until}` and `FireRule::Hold` in
+//! lives: `Input::{Qex, QexIdle, PathExists, Log, Until}` and `FireRule::Hold` in
 //! `watch.rs`, their reads in `inputs.rs`, the release in `tick.rs`, and the
 //! item model and item events in `items.rs`.
 
