@@ -40,7 +40,7 @@ pub const DEFAULT_CREDIT_CHECK_EVERY: Duration = Duration::from_secs(240);
 pub const DEFAULT_CREDIT_HOOK_TIMEOUT: Duration = Duration::from_secs(10);
 /// What `cold` tells the agent to post before it ends its turn, unless
 /// `VIGIL_COLD_SUMMARY` says otherwise.
-pub const DEFAULT_COLD_SUMMARY: &str = "post a short summary of this session (task, progress, in-flight ids, tools, the user's standing rules)";
+pub const DEFAULT_COLD_SUMMARY: &str = "compact the session: queue one /compact carrying a summary of it (task, progress, in-flight ids, tools, the user's standing rules); a final message alone is not going cold";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {

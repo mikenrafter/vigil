@@ -226,18 +226,18 @@ it.
 `cold` cancels the session's watches and answers with a `next` instruction:
 
 ```text
-Going cold: post a short summary of this session (task, progress, in-flight ids, tools, the user's standing rules), then end your turn. Nothing will wake you.
+Going cold: compact the session: queue one /compact carrying a summary of it (task, progress, in-flight ids, tools, the user's standing rules); a final message alone is not going cold, then end your turn. Nothing will wake you.
 ```
 
 `VIGIL_COLD_SUMMARY` replaces the part between "Going cold: " and ", then end
 your turn". The MCP server instructions use the same text.
 
-**Without it.** Agents post a short plain summary.
+**Without it.** Agents compact the session with a plain summary.
 
 **How to enable it.** Set the variable where the harness starts vigil:
 
 ```sh
-export VIGIL_COLD_SUMMARY="post an inline BabelTele summary"
+export VIGIL_COLD_SUMMARY="compact the session with an inline BabelTele summary"
 ```
 
 Keep the phrase short. Codex reads only the first 512 characters of the

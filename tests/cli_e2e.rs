@@ -2115,7 +2115,7 @@ fn hold_add_resolves_a_qex_name_to_the_full_id_and_refuses_an_ambiguous_name_thr
     assert_eq!(sandbox.watch_file("h").unwrap(), stored, "nothing written");
 }
 
-const COLD_NEXT: &str = "Going cold: post a short summary of this session (task, progress, in-flight ids, tools, the user's standing rules), then end your turn. Nothing will wake you.";
+const COLD_NEXT: &str = "Going cold: compact the session: queue one /compact carrying a summary of it (task, progress, in-flight ids, tools, the user's standing rules); a final message alone is not going cold, then end your turn. Nothing will wake you.";
 
 #[test]
 fn cold_with_no_ids_cancels_nothing_and_lists_what_is_pending() {

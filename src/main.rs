@@ -63,7 +63,7 @@ enum Command {
     List,
     Cancel { id: String },
     /// Going cold (the work is done): cancel the named watches and holds, then
-    /// print the instruction to post a summary of the session and end the turn
+    /// print the instruction to compact the session with a summary and end the turn
     /// (VIGIL_COLD_SUMMARY changes what to post), and the ids still pending. With no ids it cancels nothing: the CLI cannot
     /// tell which watches are this session's.
     Cold { ids: Vec<String> },

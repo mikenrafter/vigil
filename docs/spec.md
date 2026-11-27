@@ -481,12 +481,15 @@ must be named as such.
 (`off` turns the orchestrator challenge off); `VIGIL_TEST_FAULT` (test-only);
 `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `HOME` (where files live); `PATH` (where
 `boat`, `qex` and `uw` are looked for). `VIGIL_COLD_SUMMARY` replaces the
-phrase `cold` uses to say what to post before the turn ends; the default is
-"post a short summary of this session (task, progress, in-flight ids, tools,
-the user's standing rules)", so `cold`'s `next` reads "Going cold: <phrase>,
-then end your turn. Nothing will wake you." The MCP server instructions use the
-same phrase (the default appears there as "post a short summary"). Example:
-`VIGIL_COLD_SUMMARY="post an inline BabelTele summary"`.
+phrase `cold` uses to say what to do before the turn ends; the default is
+"compact the session: queue one /compact carrying a summary of it (task,
+progress, in-flight ids, tools, the user's standing rules); a final message
+alone is not going cold", so `cold`'s `next` reads "Going cold: <phrase>,
+then end your turn. Nothing will wake you." Going cold always compacts: a
+session left uncompacted is reopened with its whole context. The MCP server
+instructions use the same phrase (the default appears there as "compact the
+session with a summary"). Example:
+`VIGIL_COLD_SUMMARY="compact the session with an inline BabelTele summary"`.
 
 ## Build plan (for build-loop)
 

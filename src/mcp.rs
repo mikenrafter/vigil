@@ -30,9 +30,9 @@ use crate::watch::{CreateRequest, WatchId};
 /// events" means act on them; the ended text means create a new watch only if
 /// still needed). `summary` is what to post when going cold
 /// (`Config::cold_summary`, `VIGIL_COLD_SUMMARY`); with the default, the
-/// short form "post a short summary" is used here and `cold` gives the rest.
+/// short form "compact the session with a summary" is used here and `cold` gives the rest.
 pub fn server_instructions(summary: &str) -> String {
-    let summary = if summary == crate::config::DEFAULT_COLD_SUMMARY { "post a short summary" } else { summary };
+    let summary = if summary == crate::config::DEFAULT_COLD_SUMMARY { "compact the session with a summary" } else { summary };
     format!(
         "vigil keeps your turn open while a cheap judge watches things. watch_create says what to watch; then call \
          keepalive again and again. A main session with background shells runs \
@@ -429,7 +429,7 @@ impl VigilServer {
         })
     }
 
-    #[tool(description = "Going cold (your work is done): cancels the named watch_ids (an empty list cancels nothing), or with watch_ids omitted the watches this server created, and returns what to do next (post a summary of the session, end your turn) plus the ids still pending.")]
+    #[tool(description = "Going cold (your work is done): cancels the named watch_ids (an empty list cancels nothing), or with watch_ids omitted the watches this server created, and returns what to do next (compact the session with a summary, end your turn) plus the ids still pending.")]
     async fn cold(&self, Parameters(args): Parameters<ColdArgs>) -> Result<CallToolResult, ErrorData> {
         let ids = match args.watch_ids {
             Some(ids) => ids.iter().map(|raw| parse_id(raw)).collect::<Result<Vec<_>, _>>().map(Some),
@@ -660,7 +660,7 @@ mod tests {
         // proves: CLAIM(instructions)
         let text = server_instructions(crate::config::DEFAULT_COLD_SUMMARY);
         assert!(text.chars().count() < 512, "{} chars", text.chars().count());
-        for needle in ["watch_create", "keepalive", "call keepalive again", "act on events", "watch ended", "post a short summary"] {
+        for needle in ["watch_create", "keepalive", "call keepalive again", "act on events", "watch ended", "compact the session with a summary"] {
             assert!(text.contains(needle), "instructions must mention {needle:?}: {text}");
         }
         assert!(text.to_lowercase().contains("stop"), "must say when to stop: {text}");
@@ -675,7 +675,7 @@ mod tests {
         // proves: CLAIM(cold-summary)
         let text = server_instructions("post an inline BabelTele summary");
         assert!(text.contains("call `cold`, post an inline BabelTele summary, end the turn."), "{text}");
-        assert!(!text.contains("post a short summary"), "{text}");
+        assert!(!text.contains("compact the session with a summary"), "{text}");
         assert!(text.chars().count() < 512, "{} chars", text.chars().count());
     }
 
