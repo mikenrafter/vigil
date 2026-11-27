@@ -4,7 +4,7 @@
 //!
 //! A hold made by `vigil hold` stores `items` beside its inputs. An item is
 //! one unit of work: sensed through one input of the hold (`qex:`, `pid:`,
-//! `file:`, `until:`, `idle:`), or `none` (a delegated run with no pid or
+//! `file:`, `log:`, `until:`, `idle:`), or `none` (a delegated run with no pid or
 //! file to watch, such as a T3 Code delegate task, ended by `vigil hold
 //! done`). Each has a label unique in its
 //! hold, an optional `expect_s`, and its own clocks and flags (D3).
@@ -64,6 +64,9 @@ pub struct HoldItem {
     /// Reading retained when a completed input is retired to free capacity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_reading: Option<String>,
+    /// Malformed lines skipped by a log input, retained after input retirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_malformed_lines: Option<u64>,
     /// W46-K1: absent means uncounted, including items stored by older vigil.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap: Option<crate::cap::CapClass>,
@@ -162,7 +165,7 @@ impl HoldItem {
 
     /// A live item added at `added_at`, sensed by `spec.inputs[input]` if any.
     pub fn new(label: String, input: Option<usize>, expect_s: Option<u64>, added_at: Timestamp) -> HoldItem {
-        HoldItem { meta: Default::default(), cwd: None, ledger_recorded: false, label, sequence: None, end_reading: None, cap: None, input, expect_s, added_at, ended_at: None, overdue_raised: false, far_overdue_raised: false, last_end_event: None }
+        HoldItem { meta: Default::default(), cwd: None, ledger_recorded: false, label, sequence: None, end_reading: None, log_malformed_lines: None, cap: None, input, expect_s, added_at, ended_at: None, overdue_raised: false, far_overdue_raised: false, last_end_event: None }
     }
 }
 
@@ -204,7 +207,7 @@ fn item_event(watch_id: &WatchId, tick: u64, index: usize, item: &HoldItem, summ
         summary: cap_bytes(&summary, MAX_SUMMARY_BYTES),
         judge: None,
         redelivered: false,
-        detail: Some(EventDetail::Attention { reason: Some(reason) }),
+        detail: Some(EventDetail::Attention { reason: Some(reason), log_line: None }),
     }
 }
 
@@ -242,7 +245,14 @@ pub(crate) fn tick_items(items: &mut [HoldItem], watch_id: &WatchId, tick: u64, 
         }
         if item.last_end_event.is_none() {
             let mut event = item_event(watch_id, tick, index, item, format!("item ended: {}: {why}", item.label), EventReason::Ended);
-            if item.input.is_none() { event.detail = Some(EventDetail::Note { reason: Some(EventReason::Ended) }); }
+            let log_line = item.input.and_then(|input| readings.get(input))
+                .and_then(|reading| reading.state.log.as_ref())
+                .and_then(|log| log.matched_line.clone());
+            if let Some(log_line) = log_line {
+                event.detail = Some(EventDetail::Attention { reason: Some(EventReason::Ended), log_line: Some(log_line) });
+            } else if item.input.is_none() {
+                event.detail = Some(EventDetail::Note { reason: Some(EventReason::Ended) });
+            }
             item.end_reading = Some(why.clone());
             item.ended_at.get_or_insert(now);
             item.last_end_event = Some(event.event_id.clone());
@@ -276,7 +286,12 @@ pub(crate) fn compact_history(watch: &mut crate::watch::WatchFile, retire_inputs
     for (index, item) in items.iter_mut().enumerate() {
         item.sequence.get_or_insert(index);
         watch.next_item_sequence = watch.next_item_sequence.max(item.event_index(index) + 1);
-        if retire_inputs && item.ended_at.is_some() && item.last_end_event.is_some() { item.input = None; }
+        if retire_inputs && item.ended_at.is_some() && item.last_end_event.is_some() {
+            if let Some(log) = item.input.and_then(|index| watch.input_states.get(index)).and_then(|state| state.log.as_ref()) {
+                item.log_malformed_lines = Some(log.malformed_lines);
+            }
+            item.input = None;
+        }
     }
     let mut remove = items.iter().filter(|item| item.ended_at.is_some() && item.last_end_event.is_some()).count().saturating_sub(MAX_ENDED_HISTORY);
     items.retain(|item| {

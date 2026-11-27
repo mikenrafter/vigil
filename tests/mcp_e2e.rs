@@ -1219,3 +1219,34 @@ async fn item_metadata_survives_both_mcp_front_doors() {
     assert_eq!(stored["items"][1]["meta"], serde_json::json!({"kind":"review", "items":"3"}));
     client.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn log_items_admitted_by_cli_and_mcp_report_their_own_matches() {
+    // why: both transports admit log items into the same hold with separate cursors.
+    // catches: either transport dropping the match query or MCP hold_add skipping its baseline.
+    use serde_json::json;
+
+    let sandbox = Sandbox::new();
+    let log = sandbox.cwd().join("slice.jsonl");
+    let spec = "log:slice.jsonl?event=green-done&slice=3";
+    let created = sandbox.run(&["hold", "--id", "h", "--orchestrator", "false", "--for", spec, "--label", "cli"]);
+    assert!(created.status.success(), "{created:?}");
+    let first = r#"{"event":"green-done","slice":3,"source":"cli"}"#;
+    std::fs::write(&log, format!("{first}\n")).unwrap();
+
+    let (client, _) = connect(&sandbox).await;
+    let peer = client.peer();
+    let added = text_json(&call(peer, "hold_add", json!({"watch_id":"h","for":spec,"label":"mcp"})).await);
+    assert_eq!(added["items"], 2, "{added}");
+    let second = r#"{"event":"green-done","slice":"3","source":"mcp"}"#;
+    std::fs::write(&log, format!("{first}\n{second}\n")).unwrap();
+
+    let released = text_json(&call(peer, "keepalive", json!({"watch_id":"h","max_s":30})).await);
+    assert_eq!(released["status"], "fired", "{released}");
+    let matches: Vec<_> = released["events"].as_array().unwrap().iter()
+        .filter(|event| event["reason"] == "ended")
+        .map(|event| json!([event["input"], event["log_line"]]))
+        .collect();
+    assert_eq!(matches, [json!(["cli", first]), json!(["mcp", second])]);
+    client.cancel().await.unwrap();
+}

@@ -30,11 +30,12 @@ pub enum Work {
     Qex(String),
     Pid(u32),
     Exists(PathBuf),
+    Log { path: PathBuf, fields: Vec<(String, String)> },
     Until(Timestamp),
     Idle(PathBuf),
 }
 
-const USAGE: &str = "expected qex:ID, pid:N, file:PATH, until:RFC3339 or idle:DIR";
+const USAGE: &str = "expected qex:ID, pid:N, file:PATH, log:PATH?KEY=VALUE, until:RFC3339 or idle:DIR";
 
 /// A qex job id, id prefix or name: what is safe to hand to `qex status` as a
 /// single argument that can never read as an option.
@@ -45,8 +46,7 @@ fn valid_job(job: &str) -> bool {
 }
 
 impl Work {
-    /// Parse `qex:<job>`, `pid:<pid>`, `file:<path>`, `until:<RFC3339>` or
-    /// `idle:<dir>` (H2).
+    /// Parse a sensed hold item (H2).
     pub fn parse(spec: &str) -> Result<Work, CreateError> {
         let bad = |reason: &str| CreateError::InvalidWork { spec: spec.to_string(), reason: reason.to_string() };
         let (kind, value) = spec.split_once(':').ok_or_else(|| bad(USAGE))?;
@@ -60,6 +60,9 @@ impl Work {
             },
             "file" if value.is_empty() => Err(bad("empty path")),
             "file" => Ok(Work::Exists(PathBuf::from(value))),
+            "log" => crate::log::parse(value)
+                .map(|(path, fields)| Work::Log { path: path.into(), fields })
+                .ok_or_else(|| bad("log needs a path and key=value pairs, e.g. log:PATH?event=done&slice=3")),
             "until" => chrono::DateTime::parse_from_rfc3339(value)
                 .map(|at| Work::Until(Timestamp(at.with_timezone(&chrono::Utc))))
                 .map_err(|_| bad("time must be RFC 3339, e.g. 2026-11-12T20:00:00Z")),
@@ -74,6 +77,7 @@ impl Work {
             Work::Qex(job) => Input::Qex { job },
             Work::Pid(pid) => Input::Process { pid, want: Some(ProcessWant::Exited) },
             Work::Exists(path) => Input::PathExists { path },
+            Work::Log { path, fields } => Input::Log { path, fields },
             Work::Until(at) => Input::Until { at },
             Work::Idle(dir) => Input::QexIdle { dir },
         }
@@ -240,7 +244,7 @@ pub struct HoldRequest {
     pub meta: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    /// `qex:ID`, `pid:N`, `file:PATH`, `until:RFC3339`, `idle:DIR`.
+    /// `qex:ID`, `pid:N`, `file:PATH`, `log:PATH?KEY=VALUE`, `until:RFC3339`, `idle:DIR`.
     #[serde(default, rename = "for", skip_serializing_if = "Vec::is_empty")]
     pub work: Vec<String>,
     /// Sugar for `idle:<cwd>` (H10).
@@ -452,10 +456,18 @@ impl Vigil {
         let input = match draft.work {
             ItemWork::Sensed(work) => {
                 let input = self.sensing_input(work).await?;
+                let mut state = crate::watch::InputState::default();
+                if matches!(input, Input::Log { .. }) {
+                    let reading = self.reader.read(&input, &state).await;
+                    if reading.is_error {
+                        return Err(CreateError::LogBaseline(reading.text).into());
+                    }
+                    state = reading.state;
+                }
                 // A placeholder may hold fewer states than inputs; each input keeps its own.
                 watch.input_states.resize(watch.spec.inputs.len(), crate::watch::InputState::default());
                 watch.spec.inputs.push(input);
-                watch.input_states.push(crate::watch::InputState::default());
+                watch.input_states.push(state);
                 Some(watch.spec.inputs.len() - 1)
             }
             ItemWork::Unsensed => None,

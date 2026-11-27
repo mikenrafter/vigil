@@ -68,8 +68,10 @@ pub enum CreateError {
     /// `until:` or `idle:`, or whose value is not valid.
     #[error("invalid work {spec:?}: {reason}")]
     InvalidWork { spec: String, reason: String },
+    #[error("cannot start a log input: {0}")]
+    LogBaseline(String),
     /// W36 (H4): `fire = hold` waits on work, not on files, commands or URLs.
-    #[error("a hold waits on work (qex, process with want exited, path_exists, until, qex_idle), not on {0}; use fire = condition for that")]
+    #[error("a hold waits on work (qex, process with want exited, path_exists, log, until, qex_idle), not on {0}; use fire = condition for that")]
     NotWork(String),
     /// W36 (H4): a field a hold does not take.
     #[error("{0} is not allowed with fire = hold")]

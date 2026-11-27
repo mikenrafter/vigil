@@ -85,6 +85,8 @@ pub struct ItemStatus {
     /// `live` or `ended`.
     pub state: ItemState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_malformed_lines: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap: Option<crate::cap::CapClass>,
 }
 
@@ -372,6 +374,12 @@ impl Vigil {
         // V1: the baseline of every input is recorded now, not at the first tick.
         let baseline = vec![InputState::default(); watch.spec.inputs.len()];
         let readings = self.read_all(&watch.spec.inputs, &baseline).await;
+        if let Some((_, reading)) = watch.spec.inputs.iter().zip(&readings)
+            .find(|(input, reading)| matches!(input, Input::Log { .. }) && reading.is_error)
+        {
+            let _ = std::fs::remove_file(self.store.watch_path(&id));
+            return Err(CreateError::LogBaseline(reading.text.clone()).into());
+        }
         watch.input_states = readings.into_iter().map(|reading| reading.state).collect();
         if let Err(error) = self.store.save_async(&watch).await {
             // DF7: the placeholder reserved the id, and a create that fails
@@ -400,7 +408,16 @@ impl Vigil {
         let watch = expired_if_overdue(self.load_watch(id)?, now);
         let envelope = self.envelope_for(&watch, now)?;
         let items = watch.items.as_ref().map(|items| {
-            items.iter().map(|item| ItemStatus { label: item.label.clone(), cap: item.cap, state: if item.ended_at.is_some() { ItemState::Ended } else { ItemState::Live } }).collect()
+            items.iter().map(|item| {
+                let log = item.input.and_then(|index| watch.input_states.get(index))
+                    .and_then(|state| state.log.as_ref());
+                ItemStatus {
+                    label: item.label.clone(),
+                    cap: item.cap,
+                    state: if item.ended_at.is_some() { ItemState::Ended } else { ItemState::Live },
+                    log_malformed_lines: log.map(|log| log.malformed_lines).or(item.log_malformed_lines),
+                }
+            }).collect()
         });
         Ok(StatusReport { envelope, judge_reachable: self.judge.healthy().await, items })
     }

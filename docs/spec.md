@@ -854,6 +854,7 @@ watches (`judge`, `change`, `condition`) read and behave exactly as before
 | `qex:<job>` (id, id prefix or name) | `{"kind":"qex","job":ID}` (always the full id, see H3) | `qex status ID --json --no-logs` shows one of the eight ended states; or qex has no record of the job (`gone`) | the state name, `gone`, or `error: ...` |
 | `pid:<pid>` | `{"kind":"process","pid":N,"want":"exited"}` | the pid is gone, a zombie, or reused (V17) | `running` / `exited` |
 | `file:<path>` | `{"kind":"path_exists","path":P}` | the path exists (a done-marker another program writes) | `missing` / `present` |
+| `log:<path>?key=value` | `{"kind":"log","path":P,"fields":[["key","value"]]}` | a new complete JSON object line matches every pair | the matching line, or `waiting (N malformed lines)` |
 | `until:<RFC3339>` | `{"kind":"until","at":T}` | the wall clock is at or past `T` | `waiting` / `reached` |
 | `idle:<dir>` | `{"kind":"qex_idle","dir":D}` | `qex list --under D --state active --json` lists no job | `idle` / `busy: N active` |
 
@@ -1097,6 +1098,32 @@ attention pass raises item overdue through `attention::due`.
 - **Status (W42).** `vigil status <hold>` / MCP `watch_status` carry `items`:
   each item's label and `live` or `ended`. Watches without items omit the key.
   Keepalive envelopes do not carry it.
+
+### Log items
+
+Both `vigil hold --for` and `vigil hold add ID --for` accept
+`'log:PATH?KEY=VALUE&OTHER_KEY=OTHER_VALUE'`. Quote the spec in a shell so
+`&` reaches vigil. The MCP `hold` tool takes the same spec in its `for`
+array. `hold_add` takes it as the `for` string. Relative paths resolve
+from the working directory of the CLI or MCP server that admits the item.
+
+- The query takes one or more literal `key=value` pairs joined by `&`.
+  Keys name top-level fields and must be nonempty. All pairs must match.
+  Strings compare exactly. Decimal numbers and numeric strings of the same
+  value also match, so `slice=3` matches both `3` and `"3"`.
+- Each item takes its own baseline at admission. A missing file starts empty.
+  Complete lines already present are history. An incomplete last line is
+  eligible when its newline arrives.
+- Vigil stores the device, inode and byte offset. It verifies the consumed
+  prefix when the file changes. After truncation, replacement, or a rewritten
+  prefix, it scans from the start and skips byte-identical matching lines from
+  the admission baseline. An identical line appended normally is eligible.
+- Invalid JSON lines encountered after admission are skipped and counted in
+  `items[].log_malformed_lines` in `vigil status` and MCP `watch_status`.
+  Valid JSON values other than objects are ignored. A rescan counts malformed
+  lines it encounters. The count stops when the item matches.
+- The first match ends the item permanently. The `ended` attention event
+  carries the full line in `log_line`, and brief keepalive output includes it.
 
 ### Agent caps and cold follow-ups (W46)
 

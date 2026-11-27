@@ -114,7 +114,8 @@ pub struct HoldArgs {
     /// Optional stable id, `[A-Za-z0-9_-]{1,64}`; generated when absent.
     pub id: Option<String>,
     /// Work to wait on, one item each: `qex:JOB`, `pid:N`, `file:PATH` (ends
-    /// when it exists), `until:RFC3339`, `idle:DIR` (no qex job at or under
+    /// when it exists), `log:PATH?KEY=VALUE` (a matching new JSON line),
+    /// `until:RFC3339`, `idle:DIR` (no qex job at or under
     /// DIR is running; needs qex), or `none` (a delegated run with no pid or
     /// file to watch, such as a T3 Code delegate task: needs `label`, ended by
     /// `hold_done`). `qex:` and `idle:` need qex on PATH. Omit for a bare hold
@@ -147,7 +148,8 @@ pub struct HoldAddArgs {
     pub meta: std::collections::BTreeMap<String, String>,
     /// The live hold to add to.
     pub watch_id: String,
-    /// The work: `qex:JOB`, `pid:N`, `file:PATH`, `until:RFC3339`, `idle:DIR`
+    /// The work: `qex:JOB`, `pid:N`, `file:PATH`, `log:PATH?KEY=VALUE`,
+    /// `until:RFC3339`, `idle:DIR`
     /// (the qex kinds need qex on PATH), or `none` (a delegated run with no
     /// pid or file to watch: needs `label`, ended by `hold_done`).
     #[serde(rename = "for")]
@@ -446,7 +448,7 @@ impl VigilServer {
         })
     }
 
-    #[tool(description = "Hold the session in cache by watching the work itself, one item per spec: qex jobs, pids, marker files, times, a qex queue (the qex kinds need qex on PATH), or none for a delegated run with no pid or file to watch, such as a T3 Code delegate task (for: [\"qex:ID\", \"pid:N\", \"file:PATH\", \"until:RFC3339\", \"idle:DIR\", \"none\"]). Each item that ends raises \"item ended: LABEL: WHY\"; when all have ended keepalive returns \"hold released: ...\". With no work it lives until cancelled. Then call keepalive.")]
+    #[tool(description = "Hold the session in cache by watching the work itself, one item per spec: qex jobs, pids, marker files, matching new JSON lines, times, a qex queue (the qex kinds need qex on PATH), or none for a delegated run with no pid or file to watch, such as a T3 Code delegate task (for: [\"qex:ID\", \"pid:N\", \"file:PATH\", \"log:PATH?KEY=VALUE\", \"until:RFC3339\", \"idle:DIR\", \"none\"]). Each item that ends raises \"item ended: LABEL: WHY\"; when all have ended keepalive returns \"hold released: ...\". With no work it lives until cancelled. Then call keepalive.")]
     async fn hold(&self, Parameters(args): Parameters<HoldArgs>, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
         let request = crate::hold::HoldRequest {
             meta: args.meta,

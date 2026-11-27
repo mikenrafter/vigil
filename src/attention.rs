@@ -225,7 +225,7 @@ pub fn event_for(watch: &WatchFile, reason: AttentionReason, now: Timestamp) -> 
         summary: crate::tick::cap_bytes(&summary, MAX_SUMMARY_BYTES),
         judge: None,
         redelivered: false,
-        detail: Some(EventDetail::Attention { reason: Some(reason.into()) }),
+        detail: Some(EventDetail::Attention { reason: Some(reason.into()), log_line: None }),
     }
 }
 

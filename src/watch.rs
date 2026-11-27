@@ -154,6 +154,7 @@ pub enum Input {
     QexIdle { dir: PathBuf },
     /// W36 (H2): ended when `path` exists (a done-marker another program writes).
     PathExists { path: PathBuf },
+    Log { path: PathBuf, fields: Vec<(String, String)> },
     /// W36 (H2): ended when the wall clock is at or past `at`.
     Until { at: Timestamp },
 }
@@ -173,6 +174,10 @@ impl Input {
             Input::Qex { job } => format!("qex:{job}"),
             Input::QexIdle { dir } => format!("idle:{}", dir.display()),
             Input::PathExists { path } => format!("exists:{}", path.display()),
+            Input::Log { path, fields } => {
+                let query = fields.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join("&");
+                format!("log:{}?{query}", path.display())
+            }
             Input::Until { at } => format!("until:{}", serde_json::to_string(at).unwrap_or_default().trim_matches('"')),
         }
     }
@@ -181,7 +186,7 @@ impl Input {
     /// Absolute values are left alone. `create` and `hold add` both use it.
     pub fn absolutize(mut self, cwd: &std::path::Path) -> Input {
         match &mut self {
-            Input::File { path, .. } => *path = cwd.join(&*path),
+            Input::File { path, .. } | Input::PathExists { path } | Input::Log { path, .. } => *path = cwd.join(&*path),
             Input::Glob { pattern, .. } => {
                 // `Path::join` keeps an absolute right-hand side as is.
                 *pattern = cwd.join(&*pattern).to_string_lossy().into_owned();
@@ -192,7 +197,6 @@ impl Input {
                     None => cwd.to_path_buf(),
                 });
             }
-            Input::PathExists { path } => *path = cwd.join(&*path),
             Input::QexIdle { dir } => *dir = cwd.join(&*dir),
             Input::Url { .. } | Input::Port { .. } | Input::Process { .. } | Input::Qex { .. } | Input::Until { .. } => {}
         }
@@ -203,7 +207,7 @@ impl Input {
         match self {
             Input::Port { want, .. } => want.is_some(),
             Input::Process { want, .. } => want.is_some(),
-            Input::Qex { .. } | Input::QexIdle { .. } | Input::PathExists { .. } | Input::Until { .. } => true,
+            Input::Qex { .. } | Input::QexIdle { .. } | Input::PathExists { .. } | Input::Log { .. } | Input::Until { .. } => true,
             _ => false,
         }
     }
@@ -216,7 +220,7 @@ impl Input {
         match self {
             Input::Cmd { timeout_s, .. } => timeout_s.map_or(default, std::time::Duration::from_secs_f64),
             Input::Url { .. } | Input::Port { .. } | Input::Qex { .. } | Input::QexIdle { .. } => default,
-            Input::File { .. } | Input::Glob { .. } | Input::Process { .. } | Input::PathExists { .. } | Input::Until { .. } => std::time::Duration::ZERO,
+            Input::File { .. } | Input::Glob { .. } | Input::Process { .. } | Input::PathExists { .. } | Input::Log { .. } | Input::Until { .. } => std::time::Duration::ZERO,
         }
     }
 }
@@ -301,8 +305,14 @@ pub(crate) fn validate_input(input: &Input) -> Result<(), CreateError> {
                 return Err(CreateError::UnsupportedUrlScheme(url.clone()));
             }
         }
+        Input::Log { path, fields } if !crate::log::valid(path, fields) => {
+            return Err(CreateError::InvalidWork {
+                spec: input.label(),
+                reason: "log needs a path and at least one key=value pair".to_owned(),
+            });
+        }
         Input::File { .. } | Input::Glob { .. } | Input::Port { .. } | Input::Process { .. } => {}
-        Input::Qex { .. } | Input::QexIdle { .. } | Input::PathExists { .. } | Input::Until { .. } => {}
+        Input::Qex { .. } | Input::QexIdle { .. } | Input::PathExists { .. } | Input::Log { .. } | Input::Until { .. } => {}
     }
     Ok(())
 }
@@ -328,7 +338,7 @@ fn validate_hold(request: &CreateRequest) -> Result<(), CreateError> {
     }
     for input in &request.inputs {
         let is_work = match input {
-            Input::Qex { .. } | Input::QexIdle { .. } | Input::PathExists { .. } | Input::Until { .. } => true,
+            Input::Qex { .. } | Input::QexIdle { .. } | Input::PathExists { .. } | Input::Log { .. } | Input::Until { .. } => true,
             Input::Process { want, .. } => *want == Some(ProcessWant::Exited),
             Input::File { .. } | Input::Glob { .. } | Input::Cmd { .. } | Input::Url { .. } | Input::Port { .. } => false,
         };
@@ -514,6 +524,8 @@ pub struct InputState {
     /// File inputs (V9): `(dev, inode, size, mtime)` at the last read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<FileStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<crate::log::LogProgress>,
     /// Process inputs (V17): `/proc/<pid>/stat` field 22 recorded at baseline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proc_start: Option<u64>,
@@ -583,6 +595,8 @@ pub enum EventDetail {
     Attention {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<EventReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        log_line: Option<String>,
     },
     /// AI8: the account's credit state changed. Not saved (A18). The fields
     /// are optional on read for the same reason as above.
@@ -1161,7 +1175,7 @@ mod tests {
             summary: "overdue: running for 2m 0s, expected 1m 0s".into(),
             judge: None,
             redelivered: false,
-            detail: Some(EventDetail::Attention { reason: Some(EventReason::Overdue) }),
+            detail: Some(EventDetail::Attention { reason: Some(EventReason::Overdue), log_line: None }),
         };
         let pending = || WatchFile::new(WatchSpec::parse(change_request("w", Path::new("/tmp/x"), 20)).unwrap(), at("2026-10-29T14:03:11Z"));
         for status in [TerminalStatus::Fired, TerminalStatus::Expired, TerminalStatus::Cancelled] {

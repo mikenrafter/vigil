@@ -253,7 +253,11 @@ impl Envelope {
         let mut actions = Vec::new();
         let mut notes = Vec::new();
         for event in &self.events {
-            let text = format!("{}: {}", event.watch_id, line(&event.summary));
+            let text = if let Some(crate::watch::EventDetail::Attention { log_line: Some(log_line), .. }) = &event.detail {
+                format!("{}: item ended: {}: {}", event.watch_id, line(&event.input), log_line.replace('\r', "\\r"))
+            } else {
+                format!("{}: {}", event.watch_id, line(&event.summary))
+            };
             let text = if event.redelivered { format!("{text} [redelivered]") } else { text };
             if event.is_note() { notes.push(text); } else { actions.push(text); }
         }

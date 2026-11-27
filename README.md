@@ -82,6 +82,14 @@ vigil keepalive <hold_id>
 
 `file:PATH` ends when a completion file exists; `until:RFC3339` ends at a given time. A `none` item needs a label and ends when you call `vigil hold done <hold_id> <label>`.
 
+Use `log:PATH?KEY=VALUE` to wait for a new JSON event in a line-delimited log.
+
+```sh
+vigil hold --for 'log:slices/03.jsonl?event=green-done&slice=3'
+```
+
+The item ends when a newly completed line matches every field. The end event carries the full line. See [log items](docs/spec.md#log-items) for matching and rotation rules.
+
 The result's `next` field says what to do: `call keepalive again`, `act on events`, or `watch ended; create a new watch if still needed`. When the work is done, `vigil cold <id>...` cancels the named watches and tells the agent to write a short summary and stop. With no IDs, the CLI cancels nothing; the MCP `cold` tool defaults to the watches that server process created.
 
 To see all live state at once, run `vigil board`: every live hold and watch with its items (state, age, expected time, overdue by), the cap counters, the advice and the reminders due. `--json` prints the snapshot; `--html PATH` also writes one self-contained page with the same JSON inside, for a person to read at a glance. It is read-only: it does not tick, prune or deliver anything.

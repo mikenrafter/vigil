@@ -94,6 +94,7 @@ enum Command {
     },
     /// Hold the session: a watch on the work itself. Each `--for` is one item
     /// of work: `qex:JOB`, `pid:N`, `file:PATH` (ends when it exists),
+    /// `log:PATH?KEY=VALUE` (ends on a matching new JSON line),
     /// `until:RFC3339`, `idle:DIR` (no qex job at or under DIR is running), or
     /// `none` (a delegated run with no pid or file to watch, such as a T3 Code
     /// delegate task: needs --label, ended by `vigil hold done`). `qex:` and
@@ -208,7 +209,7 @@ struct HoldArgs {
     #[arg(long)]
     id: Option<String>,
     /// One item of work to wait on (repeatable): qex:JOB, pid:N, file:PATH,
-    /// until:RFC3339, idle:DIR, or none.
+    /// log:PATH?KEY=VALUE, until:RFC3339, idle:DIR, or none.
     #[arg(long = "for", value_name = "SPEC")]
     work: Vec<String>,
     /// Name of the item (with one --for only; default: its spec). Unique per hold.
@@ -241,8 +242,8 @@ enum HoldItemCommand {
         #[arg(long, value_name = "KEY=VALUE", value_parser = parse_meta)]
         meta: Vec<(String, String)>,
         id: String,
-        /// The work: qex:JOB, pid:N, file:PATH, until:RFC3339, idle:DIR, or
-        /// none (a delegated run with no pid or file to watch; needs --label).
+        /// The work: qex:JOB, pid:N, file:PATH, log:PATH?KEY=VALUE,
+        /// until:RFC3339, idle:DIR, or none (a delegated run with no pid or file to watch; needs --label).
         #[arg(long = "for", value_name = "SPEC")]
         work: String,
         /// Name of the item (default: its spec). Unique per hold.

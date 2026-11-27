@@ -31,6 +31,7 @@ pub mod fault;
 pub mod hold;
 pub mod inputs;
 pub mod items;
+pub mod log;
 mod item_ledger;
 pub mod judge;
 pub mod meter;
@@ -75,6 +76,8 @@ mod disk_full_tests;
 mod hold_tests;
 #[cfg(test)]
 mod hold_items_tests;
+#[cfg(test)]
+mod log_hold_tests;
 
 #[cfg(test)]
 mod peers_tests;

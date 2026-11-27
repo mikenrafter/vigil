@@ -114,6 +114,23 @@ pub async fn read_input(input: &Input, previous: &InputState) -> Reading {
             let text = crate::hold::qex_idle_reading(&observe_cmd(&argv, None, None).await.text);
             settle(label, previous, work_observed(input, text), None)
         }
+        Input::Log { path, fields } => {
+            match crate::log::read(path, fields, previous) {
+                Ok(mut state) => {
+                    let log = state.log.as_ref().expect("a successful log read has progress");
+                    let observed = Observed {
+                        text: log.matched_line.clone().unwrap_or_else(|| format!("waiting ({} malformed lines)", log.malformed_lines)),
+                        is_error: false,
+                        want_met: Some(log.matched_line.is_some()),
+                    };
+                    let mut reading = settle(label, previous, observed, None);
+                    state.hash = reading.state.hash.take();
+                    reading.state = state;
+                    reading
+                }
+                Err(error) => settle(label, previous, Observed::error(format!("cannot read {}: {error}", path.display())), None),
+            }
+        }
         Input::PathExists { path } => {
             let text = if path.exists() { "present" } else { "missing" };
             settle(label, previous, work_observed(input, text.to_string()), None)
@@ -202,19 +219,12 @@ const EMPTY_FILE_NOTE: &str = "[file is empty]";
 /// `open(2)` flag `O_NONBLOCK`: the same value on Linux x86_64 and aarch64.
 const O_NONBLOCK: i32 = 0o4000;
 
-/// The new text, the state to persist, and whether the read restarted at 0
-/// (the file was replaced, shrunk, rewritten, or came back from an error).
-fn read_file_position(
-    path: &Path,
-    tail_bytes: Option<u64>,
-    previous: &InputState,
-) -> std::io::Result<(String, InputState, bool)> {
-    use std::io::{Read, Seek, SeekFrom};
+pub(crate) fn open_regular_file(path: &Path) -> std::io::Result<(std::fs::File, FileStamp)> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     // C8: a FIFO with no writer blocks a plain open(2) forever, so open
     // nonblocking, look at what it is, and refuse anything but a regular file.
-    let mut file = std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path)?;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(std::io::Error::other("not a regular file"));
@@ -226,6 +236,19 @@ fn read_file_position(
         mtime_secs: metadata.mtime(),
         mtime_nanos: u32::try_from(metadata.mtime_nsec()).unwrap_or(0),
     };
+
+    Ok((file, stamp))
+}
+
+/// The new text, the state to persist, and whether the read restarted at 0
+/// (the file was replaced, shrunk, rewritten, or came back from an error).
+fn read_file_position(
+    path: &Path,
+    tail_bytes: Option<u64>,
+    previous: &InputState,
+) -> std::io::Result<(String, InputState, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let (mut file, stamp) = open_regular_file(path)?;
 
     let baseline = is_baseline(previous);
     // V9: where reading starts. A replaced, shrunk or rewritten file restarts
