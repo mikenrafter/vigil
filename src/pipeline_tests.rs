@@ -268,6 +268,32 @@ async fn pipeline_windows_follow_the_role_session_and_bound_the_actual_wait() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn pipeline_only_reads_the_claude_transcript_for_a_claude_role() {
+    // why: the Codex and Antigravity role caps already bound any Claude caller.
+    // catches: opening a Claude transcript for a role whose window cannot benefit.
+    for (provider, expected_opens, expected_window) in [
+        ("claude", 1, 3000),
+        ("codex", 0, 270),
+        ("antigravity", 0, 150),
+    ] {
+        let pipeline = Pipeline::new(json!({"green":{"provider":provider}}));
+        let transcript = write_transcript(
+            pipeline.projects.path(),
+            "p",
+            "worker",
+            &[assistant_line(900, 0)],
+        );
+        let tap = crate::meter::ReadTap::on(pipeline.projects.path());
+        let steer = emit(&pipeline.orchestrator, "green", "steer", 1).unwrap();
+        let worker = pipeline.caller(claude("worker"));
+        let reply = timeout(POLL, wait(&worker, "green")).await.unwrap();
+        assert_eq!(reply["event"], steer);
+        assert_eq!(reply["cache"]["interval_s"], expected_window);
+        assert_eq!(tap.of(&transcript).opens, expected_opens, "{provider}");
+    }
+}
+
 async fn expect_turn(
     pipeline: &Pipeline,
     role: &str,
@@ -604,6 +630,46 @@ async fn pipeline_event_appends_one_json_line_and_refuses_a_worker_steer() {
             after
         ),
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_event_refuses_wrong_roles_before_appending() {
+    // why: role attribution drives progress and alarms, so an invalid pair cannot reach the log.
+    // catches: checking that a role exists while allowing it to log another role's progress.
+    let pipeline = Pipeline::new(json!({
+        "red":{"provider":"codex"}, "green":{"provider":"codex"},
+        "reviewer:rhea":{"provider":"codex"}
+    }));
+    let worker = pipeline.caller(codex());
+    for (kind, correct, wrong) in [
+        ("green-start", "green", "red"),
+        ("green-done", "green", "reviewer:rhea"),
+        ("whitebox-inline", "red", "green"),
+        ("review-done", "reviewer:rhea", "red"),
+    ] {
+        let written = emit(&worker, correct, kind, 1).unwrap();
+        assert_eq!(written["role"], correct);
+        let before = std::fs::read_to_string(&pipeline.log).unwrap();
+        assert!(emit(&worker, wrong, kind, 1).is_err(), "{wrong} sent {kind}");
+        assert_eq!(std::fs::read_to_string(&pipeline.log).unwrap(), before);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_session_hold_delivers_alarms_in_pipeline_id_order() {
+    // why: a batch of alarms from one hold has a stable pipeline order.
+    // catches: yielding the filesystem's directory iteration order to the caller.
+    let roles = json!({"red":{"provider":"codex"}});
+    let pipeline = Pipeline::unregistered(Arc::new(TokioClock::new(spec_instant())));
+    for id in ["zulu", "alpha", "charlie", "bravo"] {
+        pipeline.create(roles.clone(), json!({"id":id}));
+    }
+    pipeline.hold().await;
+    pipeline.gate(3);
+    let reply = timeout(POLL, pipeline.keepalive()).await.unwrap();
+    let alarms = alarm_rows(&reply, "events", "red-ahead");
+    let ids: Vec<_> = alarms.iter().map(|alarm| &alarm["pipeline"]).collect();
+    assert_eq!(ids, [&json!("alpha"), &json!("bravo"), &json!("charlie"), &json!("zulu")]);
 }
 
 #[tokio::test(start_paused = true)]
