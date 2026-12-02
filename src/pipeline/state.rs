@@ -338,6 +338,7 @@ impl Pipeline {
             if name.starts_with("reviewer:")
                 && role.last_wait.is_none()
                 && self.completions.len() as u64 >= self.reviewer_lag
+                && !active(name)
             {
                 alarms.push((AlarmKind::ReviewerLate, name.clone()));
             }

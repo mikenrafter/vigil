@@ -18,6 +18,9 @@ use crate::{Timestamp, Vigil, VigilError};
 
 use state::{Alarm, AlarmKind, Pipeline, RoleState};
 
+const RECORD_RETRY_PAUSE: Duration = Duration::from_millis(10);
+const RECORD_RETRY_PATIENCE: Duration = Duration::from_millis(1500);
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PipelineCreateRequest {
     pub id: String,
@@ -149,7 +152,15 @@ impl Vigil {
         let mut admitted = false;
 
         loop {
-            if let Some(_record) = store.try_lock_watch_async(&id).await? {
+            let attempt_started = Instant::now();
+            let retry_until = attempt_started + RECORD_RETRY_PATIENCE;
+            let finishing = attempt_started >= budget_end;
+            let retry_until = if finishing {
+                retry_until
+            } else {
+                retry_until.min(budget_end)
+            };
+            if let Some(_record) = retry_record_lock(&store, &id, retry_until).await? {
                 pipeline = require_pipeline(&store, &id)?;
                 let now = self.clock.now();
                 if pipeline.generation != generation || !pipeline.is_open(now) {
@@ -172,10 +183,11 @@ impl Vigil {
                     .roles
                     .get_mut(&request.role)
                     .expect("roles are fixed within a generation");
-                let event = role
-                    .next_turn()
-                    .map(|turn| (turn.position, turn.event.clone()));
                 let elapsed = Instant::now() >= budget_end;
+                let event = (!elapsed)
+                    .then(|| role.next_turn())
+                    .flatten()
+                    .map(|turn| (turn.position, turn.event.clone()));
                 if event.is_some() || elapsed {
                     role.last_return = Some(self.clock.now());
                     changed = true;
@@ -205,12 +217,11 @@ impl Vigil {
                 }
             }
             let now = Instant::now();
-            if now >= budget_end {
-                return Err(VigilError::Pipeline(format!(
-                    "pipeline {id} is busy, call wait_turn again"
-                )));
+            if finishing {
+                sleep_until(now + OUTBOX_POLL).await;
+            } else if now < budget_end {
+                sleep_until((now + OUTBOX_POLL).min(budget_end)).await;
             }
-            sleep_until((now + OUTBOX_POLL).min(budget_end)).await;
         }
     }
 
@@ -462,6 +473,21 @@ impl Vigil {
                 })
             })
             .collect()
+    }
+}
+
+async fn retry_record_lock(
+    store: &Store,
+    id: &WatchId,
+    retry_until: Instant,
+) -> Result<Option<WatchLock>, VigilError> {
+    loop {
+        let lock = store.try_lock_watch_async(id).await?;
+        let now = Instant::now();
+        if lock.is_some() || now >= retry_until {
+            return Ok(lock);
+        }
+        sleep_until((now + RECORD_RETRY_PAUSE).min(retry_until)).await;
     }
 }
 
