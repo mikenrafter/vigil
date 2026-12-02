@@ -1,3 +1,4 @@
+use std::fs::{File, FileTimes};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,6 +33,12 @@ impl Pipeline {
     }
 
     fn with_clock(clock: Arc<dyn Clock>, roles: Value) -> Self {
+        let pipeline = Self::unregistered(clock);
+        pipeline.create(roles, json!({}));
+        pipeline
+    }
+
+    fn unregistered(clock: Arc<dyn Clock>) -> Self {
         let projects = tempfile::tempdir().unwrap();
         let env = Env::with_clock_and_config(
             clock,
@@ -51,15 +58,6 @@ impl Pipeline {
                 false,
                 CreditSource::Uw,
             )));
-        orchestrator
-            .pipeline_create(
-                serde_json::from_value::<PipelineCreateRequest>(json!({
-                    "id": PIPELINE, "feature": "watchdog", "slice_log": log, "roles": roles
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-
         Self {
             env,
             log,
@@ -68,8 +66,36 @@ impl Pipeline {
         }
     }
 
+    fn create(&self, roles: Value, tuning: Value) {
+        let mut request = json!({
+            "id": PIPELINE, "feature": "watchdog", "slice_log": self.log, "roles": roles
+        });
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(tuning.as_object().unwrap().clone());
+        self.orchestrator
+            .pipeline_create(serde_json::from_value::<PipelineCreateRequest>(request).unwrap())
+            .unwrap();
+    }
+
+    fn caller(&self, agent: AgentEnv) -> Vigil {
+        let session = agent
+            .claude_session_id
+            .clone()
+            .unwrap_or_else(|| "worker".into());
+        self.env
+            .another_process()
+            .with_agent_env(agent)
+            .with_session_key(Some(session))
+    }
+
     fn append(&self, row: Value) {
         append_file(&self.log, &format!("{row}\n"));
+        File::open(&self.log)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(self.env.clock.now().0.into()))
+            .unwrap();
     }
 
     fn gate(&self, slice: u64) {
@@ -141,9 +167,8 @@ async fn wait(vigil: &Vigil, role: &str) -> Value {
 #[tokio::test(start_paused = true)]
 async fn pipeline_windows_follow_the_role_session_and_bound_the_actual_wait() {
     // why: spec §§2–3, the selected cache budget is also the real timeout.
-    // catches: using keepalive's 270 s window for every provider, using the
-    // creator's transcript, trusting the provider default over a measured 5m,
-    // or reporting the right interval while returning early or blocking longer.
+    // catches: W1 windows of 170/3300, W10 a shared session inheriting the
+    // creator's transcript, and W12 a Codex caller inheriting Claude's limit.
     let cases = [
         ("red", "codex", codex(), None, "5m", "codex-default", 270),
         (
@@ -156,7 +181,7 @@ async fn pipeline_windows_follow_the_role_session_and_bound_the_actual_wait() {
             None,
             "5m",
             "antigravity-measured",
-            170,
+            150,
         ),
         (
             "reviewer:long",
@@ -165,7 +190,7 @@ async fn pipeline_windows_follow_the_role_session_and_bound_the_actual_wait() {
             Some((900, 0)),
             "1h",
             "claude-transcript",
-            3300,
+            3000,
         ),
         (
             "reviewer:short",
@@ -181,14 +206,31 @@ async fn pipeline_windows_follow_the_role_session_and_bound_the_actual_wait() {
             "claude",
             claude("missing"),
             None,
-            "1h",
+            "unknown",
             "default",
-            3300,
+            270,
+        ),
+        (
+            "reviewer:shared",
+            "claude",
+            claude("orchestrator"),
+            None,
+            "unknown",
+            "default",
+            270,
+        ),
+        (
+            "reviewer:mismatch",
+            "claude",
+            codex(),
+            None,
+            "5m",
+            "codex-default",
+            270,
         ),
     ];
     for (role, provider, agent, write, ttl, source, seconds) in cases {
-        let pipeline =
-            Pipeline::new(json!({(role): {"provider": provider, "thread": "role-thread"}}));
+        let pipeline = Pipeline::new(json!({(role): {"provider": provider}}));
         write_transcript(
             pipeline.projects.path(),
             "p",
@@ -203,11 +245,7 @@ async fn pipeline_windows_follow_the_role_session_and_bound_the_actual_wait() {
                 &[assistant_line(one_hour, five_minutes)],
             );
         }
-        let vigil = pipeline
-            .env
-            .another_process()
-            .with_agent_env(agent)
-            .with_session_key(Some("role-thread".into()));
+        let vigil = pipeline.caller(agent);
         let started = Instant::now();
         let reply = timeout(Duration::from_secs(seconds + 1), wait(&vigil, role)).await;
         assert_eq!(
@@ -238,7 +276,7 @@ async fn expect_turn(
     event: &str,
     slice: Option<u64>,
 ) {
-    let vigil = pipeline.env.another_process().with_agent_env(codex());
+    let vigil = pipeline.caller(codex());
     let waiting = wait(&vigil, role);
     tokio::pin!(waiting);
     let before_append = timeout(POLL * 2, &mut waiting).await;
@@ -283,7 +321,7 @@ async fn pipeline_red_wakes_when_green_frees_a_slot_at_the_ahead_limit() {
 #[tokio::test(start_paused = true)]
 async fn pipeline_red_wakes_on_its_gate_failure_or_addressed_steer() {
     // why: spec §2, either recovery event independently hands red its turn.
-    // catches: only watching for green-done, or waking on a steer for green.
+    // catches: waking red on the wrong slice, an after-green failure, or an unaddressed steer.
     for wake in [
         json!({"event": "gate-fail", "slice": 3}),
         json!({"event": "steer", "role": "red", "slice": 3}),
@@ -295,7 +333,11 @@ async fn pipeline_red_wakes_on_its_gate_failure_or_addressed_steer() {
         expect_turn(
             &pipeline,
             "red",
-            || pipeline.append(json!({"event": "steer", "role": "green", "slice": 3})),
+            || {
+                pipeline.append(json!({"event": "steer", "role": "green", "slice": 3}));
+                pipeline.append(json!({"event": "gate-fail", "slice": 2, "after_green": false}));
+                pipeline.append(json!({"event": "gate-fail", "slice": 3, "after_green": true}));
+            },
             || pipeline.append(wake.clone()),
             wake["event"].as_str().unwrap(),
             Some(3),
@@ -349,10 +391,14 @@ async fn pipeline_reviewer_wakes_at_the_lag_or_when_the_pipeline_is_built() {
                 Some(slice) => {
                     pipeline.append(json!({"event":event, "slice":slice, "role":"green"}))
                 }
-                None => pipeline.append(json!({"event":event})),
+                None => {
+                    let worker = pipeline.caller(codex());
+                    assert!(emit(&worker, "reviewer:rhea", "pipeline-built", 2).is_err());
+                    emit(&pipeline.orchestrator, "reviewer:rhea", "pipeline-built", 2).unwrap();
+                }
             },
             event,
-            slice,
+            slice.or(Some(2)),
         )
         .await;
     }
@@ -377,7 +423,10 @@ async fn expect_alarm(
     tokio::pin!(keeping);
     // Give the hold time to see the opening log with wall time fixed at zero.
     let initial = timeout(POLL * 2, &mut keeping).await;
-    assert!(initial.is_err(), "{name} woke the hold on opening: {initial:?}");
+    assert!(
+        initial.is_err(),
+        "{name} woke the hold on opening: {initial:?}"
+    );
 
     // Freeze wall time on either side of the boundary while polling proceeds.
     let (last_quiet_second, first_due_second) = boundary;
@@ -392,7 +441,10 @@ async fn expect_alarm(
     clock.set(spec_instant().plus_secs(first_due_second));
     reach_threshold();
     let reply = timeout(POLL + Duration::from_millis(1), keeping).await;
-    assert!(reply.is_ok(), "the session hold failed to deliver {name} at its threshold");
+    assert!(
+        reply.is_ok(),
+        "the session hold failed to deliver {name} at its threshold"
+    );
     check_alarm(pipeline, name, &reply.unwrap(), &subject).await;
 }
 
@@ -419,6 +471,13 @@ async fn check_alarm(pipeline: &Pipeline, name: &str, reply: &Value, subject: &V
         "status must show the alarm even after delivery"
     );
     assert_ledger(pipeline, name, subject, 1).await;
+    // catches: W7 re-emitting each alarm on the next keepalive.
+    let duplicate = timeout(POLL * 2, pipeline.keepalive()).await;
+    assert!(
+        duplicate.is_err(),
+        "{name} woke the hold twice: {duplicate:?}"
+    );
+    assert_ledger(pipeline, name, subject, 1).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -443,7 +502,7 @@ async fn pipeline_green_late_begins_at_300_seconds_for_the_gated_slice() {
 #[tokio::test(start_paused = true)]
 async fn pipeline_red_ahead_begins_when_red_crosses_the_two_slice_limit() {
     // why: spec §5, green at slice 1 allows red through 3, but not 4.
-    // catches: >= instead of >, or comparing red with ahead_max alone.
+    // catches: >= instead of >, comparing red with ahead_max alone, or W7 firing the same alarm twice.
     let (pipeline, clock) = alarm_pipeline(json!({"red": {"provider": "claude"}})).await;
     pipeline.gate(1);
     pipeline.append(json!({"event":"green-done", "role":"green", "slice":1}));
@@ -508,7 +567,7 @@ async fn pipeline_event_appends_one_json_line_and_refuses_a_worker_steer() {
     }));
     pipeline.gate(1);
     let before = std::fs::read_to_string(&pipeline.log).unwrap();
-    let worker = pipeline.env.another_process().with_agent_env(codex());
+    let worker = pipeline.caller(codex());
     worker
         .pipeline_event(PipelineEventRequest {
             pipeline: PIPELINE.into(),
@@ -558,7 +617,7 @@ async fn pipeline_status_shows_distinct_rows_with_live_role_progress() {
         "reviewer:rhea": {"provider": "antigravity"}
     }));
     pipeline.gate(1);
-    let worker = pipeline.env.another_process().with_agent_env(codex());
+    let worker = pipeline.caller(codex());
     let waiting = wait(&worker, "green");
     let ready = async {
         sleep(Duration::from_secs(10)).await;
@@ -587,8 +646,8 @@ async fn pipeline_status_shows_distinct_rows_with_live_role_progress() {
         projected,
         [
             json!(["green", 1, "green-start", spec_instant(), 270, false]),
-            json!(["red", 1, "gate-ok", null, 3300, false]),
-            json!(["reviewer:rhea", null, null, null, 170, false]),
+            json!(["red", 1, "gate-ok", null, 270, false]),
+            json!(["reviewer:rhea", null, null, null, 150, false]),
         ]
     );
     assert_eq!(reply.unwrap()["next"], "act");
@@ -596,32 +655,29 @@ async fn pipeline_status_shows_distinct_rows_with_live_role_progress() {
 
 async fn assert_ledger(pipeline: &Pipeline, event: &str, subject: &Value, count: usize) {
     let path = pipeline.env.root().join("pipeline-ledger.jsonl");
-    let rows = || -> Vec<Value> {
+    let matching = || -> Vec<Value> {
         std::fs::read_to_string(&path)
             .unwrap_or_default()
             .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["event"] == event && row["pipeline"] == PIPELINE)
+            .filter(|row| {
+                subject
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .all(|(key, value)| &row[key] == value)
+            })
             .collect()
     };
-    // The existing ledger writes on a blocking worker, separate from the reply.
+    // The ledger can publish on a blocking worker after the reply.
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
-    let mut saved = rows();
+    let mut saved = matching();
     while saved.len() < count && std::time::Instant::now() < deadline {
         tokio::task::yield_now().await;
-        saved = rows();
+        saved = matching();
     }
-    let matching: Vec<_> = saved
-        .iter()
-        .filter(|row| row["event"] == event && row["pipeline"] == PIPELINE)
-        .filter(|row| {
-            subject
-                .as_object()
-                .unwrap()
-                .iter()
-                .all(|(key, value)| &row[key] == value)
-        })
-        .collect();
-    assert_eq!(matching.len(), count, "ledger {path:?}: {saved:?}");
+    assert_eq!(saved.len(), count, "ledger {path:?} for {event}: {saved:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -630,9 +686,370 @@ async fn pipeline_ledger_keeps_each_window_end_even_across_calls() {
     // catches: retaining only the most recent window end or missing timeout
     // records when no event wakes the role.
     let pipeline = Pipeline::new(json!({"red": {"provider": "codex"}}));
-    let worker = pipeline.env.another_process().with_agent_env(codex());
+    let worker = pipeline.caller(codex());
     for _ in 0..2 {
         let _ = timeout(Duration::from_secs(271), wait(&worker, "red")).await;
     }
     assert_ledger(&pipeline, "window-end", &json!({"role": "red"}), 2).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_turn_cursor_survives_windows_and_delivers_each_turn_once() {
+    // why: D1, eligible events can arrive when the role has no call in flight.
+    // catches: W2 taking a fresh log baseline on each call or replaying an act.
+    for prior_window in [false, true] {
+        let pipeline = Pipeline::unregistered(Arc::new(TokioClock::new(spec_instant())));
+        pipeline.append(json!({"event":"steer", "role":"green", "slice":99}));
+        pipeline.create(json!({"green":{"provider":"codex"}}), json!({}));
+        let worker = pipeline.caller(codex());
+        if prior_window {
+            let quiet = timeout(Duration::from_secs(271), wait(&worker, "green"))
+                .await
+                .unwrap();
+            assert_eq!(quiet["next"], "call wait_turn again", "{quiet}");
+        }
+        pipeline.gate(1);
+        let pass = json!({"event":"spec-pass", "slice":1});
+        pipeline.append(pass.clone());
+        let reply = timeout(POLL, wait(&worker, "green")).await;
+        assert!(reply.is_ok(), "ready turn went missing between calls");
+        let reply = reply.unwrap();
+        assert_eq!(
+            (reply["next"].clone(), reply["event"].clone()),
+            (json!("act"), pass)
+        );
+
+        let next_process = pipeline.caller(codex());
+        let repeat = timeout(POLL * 2, wait(&next_process, "green")).await;
+        assert!(
+            repeat.is_err(),
+            "a new process replayed the consumed turn: {repeat:?}"
+        );
+    }
+}
+
+fn emit(vigil: &Vigil, role: &str, kind: &str, slice: u64) -> Result<Value, crate::VigilError> {
+    vigil.pipeline_event(PipelineEventRequest {
+        pipeline: PIPELINE.into(),
+        role: role.into(),
+        kind: kind.into(),
+        slice,
+        note: None,
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_creator_steer_appends_one_line_and_wakes_its_target() {
+    // why: D3, the creator's persisted session key authorizes a steer.
+    // catches: W8 refusing all steers and W11 omitting green's steer turn.
+    for (target, other) in [("red", "green"), ("green", "red")] {
+        let pipeline = Pipeline::new(json!({
+            "red": {"provider":"codex"}, "green":{"provider":"codex"}
+        }));
+        let creator = pipeline.caller(claude("orchestrator"));
+        expect_turn(
+            &pipeline,
+            target,
+            || {
+                emit(&creator, other, "steer", 1).unwrap();
+            },
+            || {
+                let before = std::fs::read_to_string(&pipeline.log).unwrap();
+                emit(&creator, target, "steer", 1).unwrap();
+                let after = std::fs::read_to_string(&pipeline.log).unwrap();
+                let appended = after
+                    .strip_prefix(&before)
+                    .unwrap()
+                    .strip_suffix('\n')
+                    .unwrap();
+                assert_eq!(appended.lines().count(), 1, "{appended}");
+                let row: Value = serde_json::from_str(appended).unwrap();
+                assert_eq!(row["role"], target);
+            },
+            "steer",
+            Some(1),
+        )
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_reviewer_turn_advances_relative_to_last_review_and_configured_lag() {
+    // why: D4, successive review batches count from the last reviewed slice.
+    // catches: W11 waking only on the first batch and W9 using the default lag.
+    for lag in [2, 3] {
+        let pipeline = Pipeline::unregistered(Arc::new(TokioClock::new(spec_instant())));
+        pipeline.create(
+            json!({"reviewer:rhea":{"provider":"codex"}}),
+            json!({"reviewer_lag":lag}),
+        );
+        for slice in 1..=lag {
+            pipeline.append(json!({"event":"green-done", "role":"green", "slice":slice}));
+        }
+        let reviewer = pipeline.caller(codex());
+        let reply = timeout(POLL, wait(&reviewer, "reviewer:rhea"))
+            .await
+            .unwrap();
+        assert_eq!(reply["event"]["slice"], lag, "{reply}");
+        emit(&reviewer, "reviewer:rhea", "review-done", lag).unwrap();
+        expect_turn(
+            &pipeline,
+            "reviewer:rhea",
+            || {
+                for slice in (lag + 1)..(lag * 2) {
+                    pipeline.append(json!({"event":"green-done", "role":"green", "slice":slice}));
+                }
+            },
+            || pipeline.append(json!({"event":"green-done", "role":"green", "slice":lag * 2})),
+            "green-done",
+            Some(lag * 2),
+        )
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_active_reviewer_suppresses_reviewer_late() {
+    // why: spec §5, a reviewer watching for the third completion is on pace.
+    // catches: W6 alarming at the lag even though the reviewer is waiting.
+    let (pipeline, _) = alarm_pipeline(json!({"reviewer:rhea":{"provider":"codex"}})).await;
+    let worker = pipeline.caller(codex());
+    let waiting = wait(&worker, "reviewer:rhea");
+    tokio::pin!(waiting);
+    let pending = timeout(POLL * 2, &mut waiting).await;
+    assert!(
+        pending.is_err(),
+        "reviewer must be blocked before completion: {pending:?}"
+    );
+    for slice in 1..=3 {
+        pipeline.append(json!({"event":"green-done", "role":"green", "slice":slice}));
+    }
+    let (turn, alarm) = tokio::join!(
+        timeout(POLL + Duration::from_millis(1), waiting),
+        timeout(POLL * 2, pipeline.keepalive()),
+    );
+    assert_eq!(turn.unwrap()["event"]["slice"], 3);
+    assert!(
+        alarm.is_err(),
+        "active reviewer interrupted the hold: {alarm:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_role_cold_uses_wait_return_or_own_event_and_skips_a_blocked_role() {
+    // why: D8, the inactivity clock runs from the last role activity.
+    // catches: W3 measuring only from creation, counting only wait start,
+    // ignoring role events, or alarming while a role is blocked.
+    for own_event in [false, true] {
+        let role = if own_event { "green" } else { "red" };
+        let (pipeline, clock) = alarm_pipeline(json!({(role):{"provider":"codex"}})).await;
+        let worker = pipeline.caller(codex());
+        let waiting = wait(&worker, role);
+        tokio::pin!(waiting);
+        let pending = timeout(POLL * 2, &mut waiting).await;
+        assert!(pending.is_err(), "{role} should be blocked: {pending:?}");
+        clock.set(spec_instant().plus_secs(500));
+        let (blocked, alarm) = tokio::join!(
+            timeout(POLL * 2, &mut waiting),
+            timeout(POLL * 2, pipeline.keepalive()),
+        );
+        assert!(
+            blocked.is_err(),
+            "{role} returned before its window: {blocked:?}"
+        );
+        assert!(alarm.is_err(), "blocked {role} was called cold: {alarm:?}");
+
+        let returned = timeout(Duration::from_secs(270), waiting).await.unwrap();
+        assert_eq!(returned["next"], "call wait_turn again", "{returned}");
+        let mut last_activity = 500;
+        if own_event {
+            last_activity += 200;
+            clock.set(spec_instant().plus_secs(last_activity));
+            emit(&worker, "green", "green-start", 1).unwrap();
+        }
+        expect_alarm(
+            &pipeline,
+            &clock,
+            "role-cold",
+            (last_activity + 330, last_activity + 331),
+            || {},
+            json!({"role":role}),
+        )
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_green_late_uses_gate_time_and_suppresses_a_started_slice() {
+    // why: D6, a valid green-start satisfies its own gate and the clock for
+    // another gate is anchored to that gate's timestamp or first-seen mtime.
+    // catches: W4 ignoring green-start and W5 timing from pipeline creation.
+    for timestamped in [false, true] {
+        let (pipeline, clock) = alarm_pipeline(json!({"green":{"provider":"codex"}})).await;
+        pipeline.gate(1);
+        let keeping = pipeline.keepalive();
+        tokio::pin!(keeping);
+        let initial = timeout(POLL * 2, &mut keeping).await;
+        assert!(
+            initial.is_err(),
+            "initial gate was already overdue: {initial:?}"
+        );
+        clock.set(spec_instant().plus_secs(200));
+        emit(&pipeline.caller(codex()), "green", "green-start", 1).unwrap();
+        clock.set(spec_instant().plus_secs(300));
+        let quiet = timeout(POLL * 2, keeping).await;
+        assert!(
+            quiet.is_err(),
+            "green-start failed to suppress green-late: {quiet:?}"
+        );
+
+        clock.set(spec_instant().plus_secs(1000));
+        // Refresh green at the new boundary without starting the gated slice.
+        pipeline.append(json!({"event":"green-done", "role":"green", "slice":1}));
+        if timestamped {
+            pipeline
+                .append(json!({"event":"gate-ok", "slice":2, "ts":spec_instant().plus_secs(1000)}));
+            clock.set(spec_instant().plus_secs(1010));
+            pipeline.append(json!({"event":"spec-pass", "slice":2}));
+        } else {
+            pipeline.gate(2);
+        }
+        expect_alarm(
+            &pipeline,
+            &clock,
+            "green-late",
+            (1299, 1300),
+            || {},
+            json!({"slice":2}),
+        )
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_custom_ahead_and_green_start_limits_control_alarms() {
+    // why: spec §1, both limits are part of create.
+    // catches: W9 hard-coding either the two-slice lead or the 300 s grace.
+    let clock = Arc::new(ManualClock::new(spec_instant()));
+    let ahead = Pipeline::unregistered(clock.clone());
+    ahead.create(json!({"red":{"provider":"codex"}}), json!({"ahead_max":1}));
+    ahead.hold().await;
+    ahead.gate(1);
+    expect_alarm(
+        &ahead,
+        &clock,
+        "red-ahead",
+        (10, 10),
+        || ahead.gate(2),
+        json!({"slice":2}),
+    )
+    .await;
+
+    clock.set(spec_instant());
+    let late = Pipeline::unregistered(clock.clone());
+    late.create(
+        json!({"green":{"provider":"codex"}}),
+        json!({"green_start_s":120}),
+    );
+    late.hold().await;
+    late.gate(1);
+    expect_alarm(
+        &late,
+        &clock,
+        "green-late",
+        (119, 120),
+        || {},
+        json!({"slice":1}),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_done_and_expired_records_stop_raising_alarms() {
+    // why: spec gate G12, a closed pipeline no longer monitors its slice log.
+    // catches: scanning live and closed records identically.
+    for explicit in [true, false] {
+        let clock = Arc::new(ManualClock::new(spec_instant()));
+        let pipeline = Pipeline::with_clock(clock.clone(), json!({"red":{"provider":"codex"}}));
+        if explicit {
+            pipeline
+                .orchestrator
+                .pipeline_done(PipelineRequest {
+                    pipeline: PIPELINE.into(),
+                })
+                .unwrap();
+            clock.set(spec_instant().plus_secs(331));
+        } else {
+            clock.set(spec_instant().plus_secs(7 * 24 * 60 * 60));
+        }
+        pipeline.hold().await;
+        for slice in 1..=3 {
+            pipeline.gate(slice);
+        }
+        let inactive = timeout(POLL * 2, pipeline.keepalive()).await;
+        assert!(
+            inactive.is_err(),
+            "done or expired pipeline interrupted the hold: {inactive:?}"
+        );
+        let ledger = pipeline.env.root().join("pipeline-ledger.jsonl");
+        assert!(
+            std::fs::read_to_string(ledger)
+                .unwrap_or_default()
+                .is_empty()
+        );
+    }
+
+    let (open, clock) = alarm_pipeline(json!({"red":{"provider":"codex"}})).await;
+    open.gate(1);
+    open.gate(2);
+    expect_alarm(
+        &open,
+        &clock,
+        "red-ahead",
+        (10, 10),
+        || open.gate(3),
+        json!({"slice":3}),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_wait_turn_does_not_create_a_watch() {
+    // why: spec gate G13, role blocking must leave real watch coverage alone.
+    // catches: implementing a role wait by registering a hidden or visible hold.
+    let (pipeline, _) = alarm_pipeline(json!({"green":{"provider":"codex"}})).await;
+    let worker = pipeline.caller(codex());
+    let waiting = wait(&worker, "green");
+    tokio::pin!(waiting);
+    let pending = timeout(POLL * 2, &mut waiting).await;
+    assert!(pending.is_err(), "no active wait to inspect: {pending:?}");
+
+    let watches: Vec<_> = worker
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|watch| watch.id)
+        .collect();
+    let board: Vec<_> = worker
+        .board()
+        .await
+        .holds
+        .into_iter()
+        .map(|hold| hold.id)
+        .collect();
+    assert_eq!(watches, [crate::WatchId::parse("watchdog-main").unwrap()]);
+    assert_eq!(board, ["watchdog-main"]);
+
+    pipeline.gate(1);
+    pipeline.append(json!({"event":"spec-pass", "slice":1}));
+    let (reply, hold) = tokio::join!(
+        timeout(POLL + Duration::from_millis(1), waiting),
+        timeout(POLL * 2, pipeline.keepalive()),
+    );
+    assert_eq!(reply.unwrap()["next"], "act");
+    assert!(
+        hold.is_err(),
+        "a role turn interrupted the session hold: {hold:?}"
+    );
 }

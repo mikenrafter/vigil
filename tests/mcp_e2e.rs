@@ -24,7 +24,11 @@ use rmcp::{
 type Client<H = ()> = RunningService<RoleClient, H>;
 
 async fn connect(sandbox: &Sandbox) -> (Client, u32) {
-    let transport = TokioChildProcess::new(sandbox.tokio_command().configure(|c| {
+    connect_command(sandbox.tokio_command()).await
+}
+
+async fn connect_command(command: tokio::process::Command) -> (Client, u32) {
+    let transport = TokioChildProcess::new(command.configure(|c| {
         c.arg("mcp");
     }))
     .unwrap();
@@ -99,8 +103,8 @@ async fn exactly_the_spec_tools_are_listed_with_descriptions() {
     let tools = client.list_all_tools().await.unwrap();
     let mut names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    // The five watch tools of the SPEC, `hold` (SPEC "Holds"), `hold_add` (W42-H2), `hold_done` (W42-D7) and the six advisory tools (SPEC "Advisories"), plus six reminder tools, four notice tools and four pipeline tools.
-    assert_eq!(names, vec!["advice", "advisory_add", "advisory_list", "advisory_rm", "advisory_set", "advisory_show", "cold", "hold", "hold_add", "hold_done", "keepalive", "notice_add", "notice_list", "notice_rm", "notices", "pipeline_create", "pipeline_event", "pipeline_status", "remind_add", "remind_done", "remind_list", "remind_rm", "remind_show", "remind_snooze", "wait_turn", "watch_cancel", "watch_create", "watch_list", "watch_status"]);
+    // The five watch tools of the SPEC, `hold` (SPEC "Holds"), `hold_add` (W42-H2), `hold_done` (W42-D7) and the six advisory tools (SPEC "Advisories"), plus six reminder tools, four notice tools and five pipeline tools.
+    assert_eq!(names, vec!["advice", "advisory_add", "advisory_list", "advisory_rm", "advisory_set", "advisory_show", "cold", "hold", "hold_add", "hold_done", "keepalive", "notice_add", "notice_list", "notice_rm", "notices", "pipeline_create", "pipeline_done", "pipeline_event", "pipeline_status", "remind_add", "remind_done", "remind_list", "remind_rm", "remind_show", "remind_snooze", "wait_turn", "watch_cancel", "watch_create", "watch_list", "watch_status"]);
     for tool in &tools {
         assert!(tool.description.as_deref().is_some_and(|d| !d.is_empty()), "{} has no description", tool.name);
     }
@@ -1251,6 +1255,12 @@ async fn log_items_admitted_by_cli_and_mcp_report_their_own_matches() {
     client.cancel().await.unwrap();
 }
 
+async fn connect_pipeline_creator(sandbox: &Sandbox) -> Client {
+    let mut command = sandbox.tokio_command();
+    command.env("CODEX_SESSION_ID", "pipeline-creator");
+    connect_command(command).await.0
+}
+
 #[tokio::test]
 async fn pipeline_mcp_wait_turn_wakes_on_an_appended_gate_ok() {
     // why: spec §§1–3, a real MCP client can wait while tq writes its final gate.
@@ -1259,14 +1269,15 @@ async fn pipeline_mcp_wait_turn_wakes_on_an_appended_gate_ok() {
     use serde_json::json;
     let sandbox = Sandbox::new();
     let log = sandbox.input("slice.jsonl");
-    vigil::testing::write_file(&log, "{\"event\":\"spec-pass\",\"slice\":1}\n");
-    let (client, _) = connect(&sandbox).await;
+    vigil::testing::write_file(&log, "");
+    let client = connect_pipeline_creator(&sandbox).await;
     let created = call(client.peer(), "pipeline_create", json!({
         "id": "watchdog", "feature": "watchdog", "slice_log": log,
         "roles": {"green": {"provider": "codex"}}
     })).await;
     assert_ne!(created.is_error, Some(true), "{created:?}");
 
+    vigil::testing::append_file(&log, "{\"event\":\"spec-pass\",\"slice\":1}\n");
     let peer = client.peer().clone();
     let waiting = call(&peer, "wait_turn", json!({"pipeline": "watchdog", "role": "green"}));
     tokio::pin!(waiting);
@@ -1284,5 +1295,33 @@ async fn pipeline_mcp_wait_turn_wakes_on_an_appended_gate_ok() {
     let reply = text_json(&result);
     assert_eq!(reply["next"], "act", "{reply}");
     assert_eq!(reply["event"], gate);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn pipeline_cli_wait_turn_reads_a_turn_recorded_through_mcp() {
+    // why: spec gate G12, CLI and MCP processes share the persisted pipeline.
+    // catches: a CLI subcommand that never reads the state created by MCP.
+    use serde_json::json;
+    let sandbox = Sandbox::new();
+    let log = sandbox.input("slice.jsonl");
+    vigil::testing::write_file(&log, "");
+    let client = connect_pipeline_creator(&sandbox).await;
+    let created = call(client.peer(), "pipeline_create", json!({
+        "id": "watchdog", "feature": "watchdog", "slice_log": log,
+        "roles": {"green": {"provider": "codex"}}
+    })).await;
+    assert_ne!(created.is_error, Some(true), "{created:?}");
+
+    let gate = json!({"event": "gate-ok", "feature": "watchdog", "slice": 1, "after_green": false});
+    let pass = json!({"event": "spec-pass", "slice": 1});
+    vigil::testing::append_file(&log, &format!("{gate}\n{pass}\n"));
+    let mut command = sandbox.command();
+    command.args(["wait-turn", "watchdog", "green"]).env("CODEX_SESSION_ID", "pipeline-worker");
+    let output = tokio::task::spawn_blocking(move || output_within(command, Duration::from_secs(7)))
+        .await.unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let reply = stdout_json(&output);
+    assert_eq!((reply["next"].clone(), reply["event"].clone()), (json!("act"), pass));
     client.cancel().await.unwrap();
 }

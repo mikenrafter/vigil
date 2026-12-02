@@ -72,6 +72,12 @@ enum Command {
         #[command(subcommand)]
         command: Option<CapCommand>,
     },
+    /// Wait for a pipeline role's turn.
+    #[command(name = "wait-turn")]
+    PipelineWaitTurn {
+        pipeline: String,
+        role: String,
+    },
     /// Wait for a watch or all session holds. JSON by default; --brief prints text.
     Keepalive {
         #[arg(required_unless_present = "session", conflicts_with = "session")]
@@ -478,6 +484,11 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                 }
             };
             print_json(&limits)?;
+            Ok(0)
+        }
+        Command::PipelineWaitTurn { pipeline, role } => {
+            let result = vigil.wait_turn(vigil::pipeline::WaitTurnRequest { pipeline, role }).await?;
+            deliver_json(&result)?;
             Ok(0)
         }
         Command::Keepalive { id, session, brief, max_s, orchestrator, confirm } => {

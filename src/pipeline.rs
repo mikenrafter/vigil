@@ -57,6 +57,10 @@ impl Vigil {
         Ok(json!({}))
     }
 
+    pub fn pipeline_done(&self, _request: PipelineRequest) -> Result<Value, VigilError> {
+        Ok(json!({}))
+    }
+
     pub fn pipeline_status(&self, _request: PipelineRequest) -> Result<Value, VigilError> {
         Ok(json!({"rows": [], "alarms": []}))
     }

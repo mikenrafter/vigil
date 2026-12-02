@@ -536,6 +536,11 @@ impl VigilServer {
         Ok(reply(self.vigil.pipeline_event(args)))
     }
 
+    #[tool(description = "Close an open pipeline.")]
+    async fn pipeline_done(&self, Parameters(args): Parameters<crate::pipeline::PipelineRequest>) -> Result<CallToolResult, ErrorData> {
+        Ok(reply(self.vigil.pipeline_done(args)))
+    }
+
     #[tool(description = "Show pipeline role status and alarms.")]
     async fn pipeline_status(&self, Parameters(args): Parameters<crate::pipeline::PipelineRequest>) -> Result<CallToolResult, ErrorData> {
         Ok(reply(self.vigil.pipeline_status(args)))
