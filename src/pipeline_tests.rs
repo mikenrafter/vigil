@@ -693,6 +693,121 @@ async fn pipeline_ledger_keeps_each_window_end_even_across_calls() {
     assert_ledger(&pipeline, "window-end", &json!({"role": "red"}), 2).await;
 }
 
+fn pipeline_record_lock(pipeline: &Pipeline) -> Option<crate::store::WatchLock> {
+    let store = crate::store::Store::new(pipeline.env.root().join("pipelines"));
+    store
+        .try_lock_watch(&crate::WatchId::parse(PIPELINE).unwrap())
+        .unwrap()
+}
+
+async fn poll_wait_once<F: Future>(mut waiting: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx))).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_two_waits_record_window_end_during_a_contended_event() {
+    // why: S1, both roles must record their return even when a writer owns the record at expiry.
+    // catches: giving up at the deadline, waking only one role, or blocking the async executor.
+    let pipeline = Pipeline::new(json!({
+        "green":{"provider":"codex"}, "red":{"provider":"codex"}
+    }));
+    let green = pipeline.caller(codex());
+    let red = pipeline.caller(codex());
+    let green_wait = green.wait_turn(WaitTurnRequest {
+        pipeline: PIPELINE.into(),
+        role: "green".into(),
+    });
+    let red_wait = red.wait_turn(WaitTurnRequest {
+        pipeline: PIPELINE.into(),
+        role: "red".into(),
+    });
+    tokio::pin!(green_wait, red_wait);
+    assert!(poll_wait_once(green_wait.as_mut()).await.is_pending());
+    assert!(poll_wait_once(red_wait.as_mut()).await.is_pending());
+
+    let log = File::options().write(true).open(&pipeline.log).unwrap();
+    log.lock().unwrap();
+    let writer = pipeline.caller(codex());
+    let event = tokio::task::spawn_blocking(move || emit(&writer, "green", "rotate", 1));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while pipeline_record_lock(&pipeline).is_some() {
+        assert!(std::time::Instant::now() < deadline, "pipeline_event never took the record lock");
+        tokio::task::yield_now().await;
+    }
+
+    tokio::time::advance(Duration::from_secs(270)).await;
+    let boundary = (
+        poll_wait_once(green_wait.as_mut()).await,
+        poll_wait_once(red_wait.as_mut()).await,
+    );
+    drop(log);
+    assert_eq!(event.await.unwrap().unwrap()["event"], "rotate");
+    assert!(boundary.0.is_pending() && boundary.1.is_pending());
+
+    let (green_reply, red_reply) = timeout(Duration::from_secs(1), async {
+        tokio::join!(green_wait, red_wait)
+    })
+    .await
+    .unwrap();
+    let status = pipeline.status();
+    let rows = status["rows"].as_array().unwrap();
+    for (role, reply, row) in [("green", green_reply, &rows[0]), ("red", red_reply, &rows[1])] {
+        assert_eq!(reply.unwrap()["next"], "call wait_turn again");
+        assert_eq!(row["role"], role);
+        assert_eq!(row["last_return"], json!(pipeline.env.clock.now()));
+        assert_ledger(&pipeline, "window-end", &json!({"role": role}), 1).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_due_turn_retries_a_busy_record_at_admission() {
+    // why: D1 and S1, a due turn should survive short contention without one full poll of delay.
+    // catches: sleeping for OUTBOX_POLL after the first contention at admission.
+    let pipeline = Pipeline::new(json!({"green":{"provider":"codex"}}));
+    pipeline.gate(1);
+    pipeline.append(json!({"event":"spec-pass","slice":1}));
+    let lock = pipeline_record_lock(&pipeline).unwrap();
+    let worker = pipeline.caller(codex());
+    let waiting = wait(&worker, "green");
+    tokio::pin!(waiting);
+    assert!(poll_wait_once(waiting.as_mut()).await.is_pending());
+    tokio::time::advance(Duration::from_millis(100)).await;
+    drop(lock);
+    let reply = timeout(Duration::from_secs(1), waiting).await.unwrap();
+    assert_eq!(reply["next"], "act");
+    assert_eq!(reply["event"]["slice"], 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_reviewer_blocked_at_admission_does_not_alarm() {
+    // why: S1, the active role lock witnesses a wait even before last_wait can be saved.
+    // catches: alarming based on the missing last_wait alone when status wins the record lock.
+    let pipeline = Pipeline::new(json!({
+        "reviewer:waiting":{"provider":"codex"}, "reviewer:absent":{"provider":"codex"}
+    }));
+    let lock = pipeline_record_lock(&pipeline).unwrap();
+    let worker = pipeline.caller(codex());
+    let waiting = wait(&worker, "reviewer:waiting");
+    tokio::pin!(waiting);
+    assert!(poll_wait_once(waiting.as_mut()).await.is_pending());
+    for slice in 1..=3 {
+        pipeline.append(json!({"event":"green-done","slice":slice}));
+    }
+    drop(lock);
+    let status = pipeline.status();
+    let reviewers: Vec<_> = status["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|alarm| alarm["kind"] == "reviewer-late")
+        .map(|alarm| &alarm["role"])
+        .collect();
+    assert_eq!(reviewers, [&json!("reviewer:absent")]);
+    let reply = timeout(Duration::from_secs(1), waiting).await.unwrap();
+    assert_eq!(reply["next"], "act");
+    assert_eq!(reply["event"]["slice"], 3);
+}
+
 #[tokio::test(start_paused = true)]
 async fn pipeline_turn_cursor_survives_windows_and_delivers_each_turn_once() {
     // why: D1, eligible events can arrive when the role has no call in flight.
