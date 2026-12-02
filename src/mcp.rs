@@ -521,6 +521,26 @@ impl VigilServer {
         })
     }
 
+    #[tool(description = "Create a pipeline record for red, green and reviewer roles.")]
+    async fn pipeline_create(&self, Parameters(args): Parameters<crate::pipeline::PipelineCreateRequest>) -> Result<CallToolResult, ErrorData> {
+        Ok(reply(self.vigil.pipeline_create(args)))
+    }
+
+    #[tool(description = "Wait until a pipeline role can act or its cache window ends.")]
+    async fn wait_turn(&self, Parameters(args): Parameters<crate::pipeline::WaitTurnRequest>) -> Result<CallToolResult, ErrorData> {
+        Ok(reply(self.vigil.wait_turn(args).await))
+    }
+
+    #[tool(description = "Append one pipeline event to the slice log.")]
+    async fn pipeline_event(&self, Parameters(args): Parameters<crate::pipeline::PipelineEventRequest>) -> Result<CallToolResult, ErrorData> {
+        Ok(reply(self.vigil.pipeline_event(args)))
+    }
+
+    #[tool(description = "Show pipeline role status and alarms.")]
+    async fn pipeline_status(&self, Parameters(args): Parameters<crate::pipeline::PipelineRequest>) -> Result<CallToolResult, ErrorData> {
+        Ok(reply(self.vigil.pipeline_status(args)))
+    }
+
     #[tool(description = "The current advice: operator rules for agents, each with an id and a message to follow. Same list every keepalive result carries.")]
     async fn advice(&self) -> Result<CallToolResult, ErrorData> {
         Ok(advisory_reply(self.vigil.advice_report().await))

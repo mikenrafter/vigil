@@ -37,6 +37,7 @@ pub mod judge;
 pub mod meter;
 pub mod orchestrator;
 pub mod peers;
+pub mod pipeline;
 pub(crate) mod monitor;
 pub(crate) mod process;
 pub mod keepalive;
@@ -100,3 +101,6 @@ mod quiet_hold_tests;
 
 #[cfg(test)]
 mod quiet_overdue_tests;
+
+#[cfg(test)]
+mod pipeline_tests;
