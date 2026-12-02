@@ -362,7 +362,7 @@ impl Pipeline {
         if role.delivered.built
             || built["slice"]
                 .as_u64()
-                .is_some_and(|slice| role.reviewed > 0 && role.reviewed >= slice)
+                .is_some_and(|slice| slice > 0 && role.reviewed >= slice)
         {
             return None;
         }

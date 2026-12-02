@@ -221,7 +221,7 @@ impl Vigil {
             }
             let now = Instant::now();
             if finishing {
-                sleep_until(now + OUTBOX_POLL).await;
+                sleep_until(now + RECORD_RETRY_PAUSE).await;
             } else if now < budget_end {
                 sleep_until((now + OUTBOX_POLL).min(budget_end)).await;
             }
@@ -459,14 +459,16 @@ impl Vigil {
         let Ok(entries) = std::fs::read_dir(store.watches_dir()) else {
             return Vec::new();
         };
-        let mut entries: Vec<_> = entries.flatten().collect();
-        entries.sort_by_key(|entry| entry.file_name());
-        let now = self.clock.now();
-        entries
-            .into_iter()
+        let mut ids: Vec<_> = entries
+            .flatten()
             .filter_map(|entry| {
-                let name = entry.file_name();
-                let id = pipeline_id(name.to_str()?.strip_suffix(".json")?).ok()?;
+                pipeline_id(entry.file_name().to_str()?.strip_suffix(".json")?).ok()
+            })
+            .collect();
+        ids.sort_unstable();
+        let now = self.clock.now();
+        ids.into_iter()
+            .filter_map(|id| {
                 let mut pipeline = load(&store, &id).ok()??;
                 if pipeline.creator != *session || !pipeline.is_open(now) {
                     return None;
