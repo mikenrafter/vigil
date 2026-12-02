@@ -21,6 +21,7 @@ use state::{Alarm, AlarmKind, Pipeline, RoleState, TurnReceipt};
 const RECORD_RETRY_PAUSE: Duration = Duration::from_millis(10);
 const RECORD_RETRY_PATIENCE: Duration = Duration::from_millis(1500);
 const WINDOW_END_RECORD_GRACE: Duration = Duration::from_secs(10);
+const PIPELINE_LEDGER_FILE: &str = "pipeline-ledger.jsonl";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PipelineCreateRequest {
@@ -222,10 +223,25 @@ impl Vigil {
                     break;
                 }
             } else if finishing {
-                eprintln!(
-                    "vigil: could not record window end for pipeline {id} ({:?}): record lock unavailable",
-                    request.role
-                );
+                // The generation's sequence needs the record lock. A fresh id
+                // lets this single append run alongside the normal ledger publisher.
+                let row = json!({
+                    "id": format!("{generation}:{}", WatchId::generate()),
+                    "event": "window-end-record-failed",
+                    "pipeline": id,
+                    "role": request.role,
+                    "slice": null,
+                    "ts": self.clock.now(),
+                    "reason": "record lock unavailable",
+                });
+                let path = self.store.root().join(PIPELINE_LEDGER_FILE);
+                if let Err(error) = crate::item_ledger::append(&path, &row) {
+                    eprintln!(
+                        "vigil: could not record window end for pipeline {id} ({:?}): record lock unavailable; ledger {}: {error}",
+                        request.role,
+                        path.display(),
+                    );
+                }
                 break;
             }
             let now = Instant::now();
@@ -446,7 +462,7 @@ impl Vigil {
             return Ok(());
         }
         let _ledger = store.lock()?;
-        let path = self.store.root().join("pipeline-ledger.jsonl");
+        let path = self.store.root().join(PIPELINE_LEDGER_FILE);
         let map_error = |error: io::Error| {
             VigilError::Pipeline(format!("pipeline ledger {}: {error}", path.display()))
         };
