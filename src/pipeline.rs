@@ -20,6 +20,7 @@ use state::{Alarm, AlarmKind, Pipeline, RoleState, TurnReceipt};
 
 const RECORD_RETRY_PAUSE: Duration = Duration::from_millis(10);
 const RECORD_RETRY_PATIENCE: Duration = Duration::from_millis(1500);
+const WINDOW_END_RECORD_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PipelineCreateRequest {
@@ -142,6 +143,7 @@ impl Vigil {
         let role = require_role(&pipeline, &request.role)?;
         let cache = self.pipeline_window(&pipeline, role.provider);
         let budget_end = started + Duration::from_secs(cache.interval_s);
+        let finishing_end = budget_end + WINDOW_END_RECORD_GRACE;
         let _waiting = take_role_lock(&store, &pipeline, &request.role)?.ok_or_else(|| {
             VigilError::Pipeline(format!(
                 "{} already has a wait_turn call for {id}",
@@ -153,14 +155,18 @@ impl Vigil {
 
         loop {
             let attempt_started = Instant::now();
-            let retry_until = attempt_started + RECORD_RETRY_PATIENCE;
             let finishing = attempt_started >= budget_end;
-            let retry_until = if finishing {
-                retry_until
+            let record = if finishing {
+                tokio::select! {
+                    biased;
+                    () = sleep_until(finishing_end) => None,
+                    lock = retry_record_lock(&store, &id, finishing_end) => lock?,
+                }
             } else {
-                retry_until.min(budget_end)
+                let retry_until = (attempt_started + RECORD_RETRY_PATIENCE).min(budget_end);
+                retry_record_lock(&store, &id, retry_until).await?
             };
-            if let Some(_record) = retry_record_lock(&store, &id, retry_until).await? {
+            if let Some(_record) = record {
                 pipeline = require_pipeline(&store, &id)?;
                 let now = self.clock.now();
                 if pipeline.generation != generation || !pipeline.is_open(now) {
@@ -213,19 +219,24 @@ impl Vigil {
                     ));
                 }
                 if elapsed {
-                    return Ok((
-                        json!({"next": "call wait_turn again", "cache": cache}),
-                        None,
-                    ));
+                    break;
                 }
+            } else if finishing {
+                eprintln!(
+                    "vigil: could not record window end for pipeline {id} ({:?}): record lock unavailable",
+                    request.role
+                );
+                break;
             }
             let now = Instant::now();
-            if finishing {
-                sleep_until(now + RECORD_RETRY_PAUSE).await;
-            } else if now < budget_end {
+            if now < budget_end {
                 sleep_until((now + OUTBOX_POLL).min(budget_end)).await;
             }
         }
+        Ok((
+            json!({"next": "call wait_turn again", "cache": cache}),
+            None,
+        ))
     }
 
     pub fn pipeline_event(&self, request: PipelineEventRequest) -> Result<Value, VigilError> {
