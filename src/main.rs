@@ -487,8 +487,11 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             Ok(0)
         }
         Command::PipelineWaitTurn { pipeline, role } => {
-            let result = vigil.wait_turn(vigil::pipeline::WaitTurnRequest { pipeline, role }).await?;
+            let (result, delivery) = vigil.wait_turn_uncommitted(vigil::pipeline::WaitTurnRequest { pipeline, role }).await?;
             deliver_json(&result)?;
+            if let Some(delivery) = delivery {
+                delivery.commit()?;
+            }
             Ok(0)
         }
         Command::Keepalive { id, session, brief, max_s, orchestrator, confirm } => {

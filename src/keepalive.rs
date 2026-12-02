@@ -143,6 +143,7 @@ struct CallRecord {
     reminder_events: Vec<Event>,
     /// AI2': the newest credit check of this call.
     credit_check: Option<CreditCheck>,
+    pipeline_alarms: Vec<crate::pipeline::AlarmDelivery>,
 }
 
 impl CallRecord {
@@ -177,7 +178,7 @@ impl CallRecord {
     /// not a finished watch (attention, a credit change, or an attention event
     /// that was never acknowledged)?
     fn has_events_for_the_agent(&self) -> bool {
-        self.raised_attention || !self.reminder_events.is_empty() || !self.peer_scan.events.is_empty() || !self.credit_events.is_empty() || self.carried_attention
+        self.raised_attention || !self.reminder_events.is_empty() || !self.peer_scan.events.is_empty() || !self.credit_events.is_empty() || self.carried_attention || !self.pipeline_alarms.is_empty()
     }
 
     /// DF1a: a save that failed ends the call.
@@ -411,7 +412,7 @@ impl crate::engine::Vigil {
             let call = self.sense(&mut covered, request.session, &mut registration, budget_end, progress, &plan).await?;
             let answer = self.keepalive_envelope(&covered, &call, &plan, waited_secs(started.elapsed()))?;
             // ↳ CLAIM(DF1a-hold): the one pacing for MCP and CLI keepalive [spec DF1a revised, review T1; disk_full_tests a_quiet_tick_that_cannot_save_is_held_for_one_interval_and_not_ticked_again, mcp::tests the_mcp_call_is_held_one_interval_after_a_quiet_failed_save_and_a_cancel_ends_the_hold]
-            let answer = match self.hold_after_unsaved_quiet_tick(&answer.0, &call, budget_end) {
+            let mut answer = match self.hold_after_unsaved_quiet_tick(&answer.0, &call, budget_end) {
                 None => answer,
                 Some(hold) => {
                     tokio::time::sleep(hold).await;
@@ -421,6 +422,7 @@ impl crate::engine::Vigil {
                 }
             };
             self.remember_last_call(&covered, &call, answer.0.now).await;
+            answer.1.pipeline_alarms = call.pipeline_alarms;
             Ok(answer)
         };
         tokio::select! {
@@ -667,6 +669,7 @@ impl crate::engine::Vigil {
                 let updated = self.register_call(covered, plan.orchestrator, plan.window.interval_s).ok();
                 *registration = updated;
             }
+            call.pipeline_alarms = self.pipeline_alarm_claims(&covered[0]);
         }
         // CLAIM(peers-scope): plain calls never scan peers [pilot; peers_tests].
         // CLAIM(peers-flag): every existing sense pass sees foreign
@@ -921,6 +924,7 @@ impl crate::engine::Vigil {
                 acknowledgements.push((watch.spec.id.clone(), watch.events.iter().map(|event| event.event_id.clone()).collect()));
             }
         }
+        events.extend(call.pipeline_alarms.iter().flat_map(|claim| claim.events().cloned()));
         events.extend(call.credit_events.iter().cloned());
         events.extend(call.reminder_events.iter().cloned());
         events.extend(call.peer_scan.events.iter().cloned());
@@ -962,7 +966,7 @@ impl crate::engine::Vigil {
         envelope.cache = Some(CacheNote { credit_check: call.credit_check.clone(), ..plan.window.clone() });
         let since_last_call_s = primary.last_call_at.map(|at| now.secs_since(at).max(0) as u64);
         envelope.clock = Some(ClockNote::new(waited_s, envelope.elapsed_s, since_last_call_s));
-        Ok((envelope, Delivery { returned: delivered, acknowledged: acknowledgements, notice_claim: None }))
+        Ok((envelope, Delivery { returned: delivered, acknowledged: acknowledgements, notice_claim: None, pipeline_alarms: Vec::new() }))
     }
 
     /// Record that a call's envelope reached the caller (V7): its terminal
@@ -973,6 +977,11 @@ impl crate::engine::Vigil {
     pub fn commit_delivery(&self, mut delivery: Delivery) {
         if let Some(claim) = delivery.notice_claim.take() {
             claim.keep();
+        }
+        for alarm in delivery.pipeline_alarms.drain(..) {
+            if let Err(error) = alarm.commit() {
+                eprintln!("vigil: could not acknowledge pipeline alarms: {error}");
+            }
         }
         {
             let mut session = self.session.lock().expect("session mutex poisoned");
@@ -1034,6 +1043,7 @@ pub struct Delivery {
     acknowledged: Vec<(WatchId, Vec<String>)>,
     /// Notices recorded as delivered by this envelope (see `notice.rs`).
     notice_claim: Option<crate::notice::NoticeClaim>,
+    pipeline_alarms: Vec<crate::pipeline::AlarmDelivery>,
 }
 
 impl Drop for Delivery {

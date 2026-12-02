@@ -140,13 +140,47 @@ pub(crate) fn read(
     fields: &[(String, String)],
     previous: &InputState,
 ) -> io::Result<InputState> {
-    let mut progress = previous.log.clone().unwrap_or_default();
-    if progress.matched_line.is_some() {
+    if previous.log.as_ref().is_some_and(|progress| progress.matched_line.is_some()) {
         return Ok(previous.clone());
     }
+    let admission = previous.log.is_none();
+    let mut matched_line = None;
+    let mut malformed_lines = previous.log.as_ref().map_or(0, |progress| progress.malformed_lines);
+    let mut state = scan(path, previous, false, |line, _, _| {
+        match matches(fields, line) {
+            Ok(true) if !admission => {
+                let line = std::str::from_utf8(line).expect("a parsed JSON object is UTF-8");
+                matched_line = Some(line.to_owned());
+                return true;
+            }
+            Err(_) if !admission => malformed_lines = malformed_lines.saturating_add(1),
+            _ => {}
+        }
+        false
+    })?;
+    if let Some(progress) = &mut state.log {
+        if matched_line.is_some() {
+            progress.baseline = None;
+        }
+        progress.matched_line = matched_line;
+        progress.malformed_lines = malformed_lines;
+    }
+    Ok(state)
+}
+
+/// Visit complete records after the previous offset. On admission, also visit
+/// the baseline records so a caller can initialize state from the history.
+pub(crate) fn scan(
+    path: &Path,
+    previous: &InputState,
+    append_only: bool,
+    mut visit: impl FnMut(&[u8], u64, &FileStamp) -> bool,
+) -> io::Result<InputState> {
+    let mut progress = previous.log.clone().unwrap_or_default();
+    let offset = previous.offset.unwrap_or(0);
     let (mut file, stamp) = match open_regular_file(path) {
         Ok(opened) => opened,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && (!append_only || offset == 0) => {
             progress.prefix_hash = None;
             progress.baseline = None;
             return Ok(InputState {
@@ -161,7 +195,6 @@ pub(crate) fn read(
     }
 
     let admission = previous.log.is_none();
-    let offset = previous.offset.unwrap_or(0);
     let same_file = previous
         .file
         .is_some_and(|old| (old.dev, old.ino) == (stamp.dev, stamp.ino));
@@ -171,6 +204,9 @@ pub(crate) fn read(
     } else {
         None
     };
+    if append_only && offset > 0 && resumed.is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "append-only log history changed"));
+    }
     let (mut offset, mut hash) = match resumed {
         Some(hash) => (offset, hash),
         None => match progress.baseline.take() {
@@ -204,18 +240,8 @@ pub(crate) fn read(
         hash.update(&bytes);
         let line = &bytes[..count - 1];
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        match matches(fields, line) {
-            Ok(true) if admission => {}
-            Ok(true) => {
-                let line = std::str::from_utf8(line).expect("a parsed JSON object is UTF-8");
-                progress.matched_line = Some(line.to_owned());
-                progress.baseline = None;
-                break;
-            }
-            Err(_) if !admission => {
-                progress.malformed_lines = progress.malformed_lines.saturating_add(1)
-            }
-            _ => {}
+        if visit(line, offset, &stamp) {
+            break;
         }
     }
     let digest = fingerprint(hash);
@@ -248,6 +274,39 @@ fn baseline_prefix(
     }
     let hash = prefix_hasher(file, baseline.len)?;
     Ok((fingerprint(hash.clone()) == baseline.hash).then_some(hash))
+}
+
+pub(crate) fn append_record(path: &Path, record: &serde_json::Value) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut bytes = serde_json::to_vec(record)?;
+    bytes.push(b'\n');
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(0o4000) // O_NONBLOCK
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    // tq's append_gate uses the same flock while it writes a batch.
+    file.lock()?;
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            bytes.insert(0, b'\n');
+        }
+    }
+    if file.write(&bytes)? != bytes.len() {
+        return Err(io::Error::from(io::ErrorKind::WriteZero));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

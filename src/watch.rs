@@ -587,6 +587,14 @@ pub enum EventDetail {
     ReminderDue { reminder_id: String, period: String },
     /// Same-session foreign call misusing orchestrator mode (pilot).
     ForeignOrchestrator,
+    #[serde(rename = "green-late")]
+    GreenLate { pipeline: String, slice: u64 },
+    #[serde(rename = "red-ahead")]
+    RedAhead { pipeline: String, slice: u64 },
+    #[serde(rename = "reviewer-late")]
+    ReviewerLate { pipeline: String, role: String },
+    #[serde(rename = "role-cold")]
+    RoleCold { pipeline: String, role: String },
     /// AI5: the watch needs the agent (`overdue` or `stalled`), or W42-H3: an
     /// item of a hold ended (`ended`) or ran past its own `expect_s`
     /// (`overdue`). Saved with the watch until a delivery is committed (S6).

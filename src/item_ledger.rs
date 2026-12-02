@@ -62,7 +62,7 @@ impl Batch {
     }
 }
 
-fn append(path: &Path, row: &serde_json::Value) -> io::Result<()> {
+pub(crate) fn append(path: &Path, row: &serde_json::Value) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut bytes = serde_json::to_vec(row)?;
     bytes.push(b'\n');

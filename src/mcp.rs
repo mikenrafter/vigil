@@ -527,8 +527,29 @@ impl VigilServer {
     }
 
     #[tool(description = "Wait until a pipeline role can act or its cache window ends.")]
-    async fn wait_turn(&self, Parameters(args): Parameters<crate::pipeline::WaitTurnRequest>) -> Result<CallToolResult, ErrorData> {
-        Ok(reply(self.vigil.wait_turn(args).await))
+    async fn wait_turn(
+        &self,
+        Parameters(args): Parameters<crate::pipeline::WaitTurnRequest>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let outcome = tokio::select! {
+            biased;
+            () = ctx.ct.cancelled() => return Ok(cancelled_result()),
+            outcome = self.vigil.wait_turn_uncommitted(args) => outcome,
+        };
+        if ctx.ct.is_cancelled() {
+            return Ok(cancelled_result());
+        }
+        Ok(match outcome {
+            Ok((value, delivery)) => {
+                let response = reply(Ok(value));
+                match delivery.filter(|_| response.is_error != Some(true)).map(|claim| claim.commit()).transpose() {
+                    Ok(_) => response,
+                    Err(error) => reply::<()>(Err(error)),
+                }
+            }
+            Err(error) => reply::<()>(Err(error)),
+        })
     }
 
     #[tool(description = "Append one pipeline event to the slice log.")]

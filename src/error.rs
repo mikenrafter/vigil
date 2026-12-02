@@ -280,6 +280,8 @@ pub enum VigilError {
     NothingToCover,
     #[error("{0}")]
     WaitScope(String),
+    #[error("{0}")]
+    Pipeline(String),
     #[error(transparent)]
     Advisory(#[from] crate::advisory::AdvisoryError),
     /// Orchestrator mode asked for without the day's token: the challenge.
