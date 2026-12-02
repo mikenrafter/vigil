@@ -157,16 +157,12 @@ impl Vigil {
         loop {
             let attempt_started = Instant::now();
             let finishing = attempt_started >= budget_end;
-            let record = if finishing {
-                tokio::select! {
-                    biased;
-                    () = sleep_until(finishing_end) => None,
-                    lock = retry_record_lock(&store, &id, finishing_end) => lock?,
-                }
+            let retry_until = if finishing {
+                finishing_end
             } else {
-                let retry_until = (attempt_started + RECORD_RETRY_PATIENCE).min(budget_end);
-                retry_record_lock(&store, &id, retry_until).await?
+                (attempt_started + RECORD_RETRY_PATIENCE).min(budget_end)
             };
+            let record = retry_record_lock(&store, &id, retry_until, finishing).await?;
             if let Some(_record) = record {
                 pipeline = require_pipeline(&store, &id)?;
                 let now = self.clock.now();
@@ -535,9 +531,20 @@ async fn retry_record_lock(
     store: &Store,
     id: &WatchId,
     retry_until: Instant,
+    hard_deadline: bool,
 ) -> Result<Option<WatchLock>, VigilError> {
     loop {
-        let lock = store.try_lock_watch_async(id).await?;
+        let attempt = store.try_lock_watch_async(id);
+        let lock = if hard_deadline {
+            // Opening a missing lock file can wait for disk-space recovery.
+            tokio::select! {
+                biased;
+                () = sleep_until(retry_until) => return Ok(None),
+                lock = attempt => lock?,
+            }
+        } else {
+            attempt.await?
+        };
         let now = Instant::now();
         if lock.is_some() || now >= retry_until {
             return Ok(lock);
