@@ -16,7 +16,7 @@ use crate::store::{Store, WatchLock, write_atomic};
 use crate::watch::{Event, EventDetail, WatchId};
 use crate::{Timestamp, Vigil, VigilError};
 
-use state::{Alarm, AlarmKind, Pipeline, RoleState};
+use state::{Alarm, AlarmKind, Pipeline, RoleState, TurnReceipt};
 
 const RECORD_RETRY_PAUSE: Duration = Duration::from_millis(10);
 const RECORD_RETRY_PATIENCE: Duration = Duration::from_millis(1500);
@@ -179,24 +179,27 @@ impl Vigil {
                 changed |= pipeline
                     .refresh(now)
                     .map_err(|error| log_error(&pipeline, error))?;
-                let role = pipeline
-                    .roles
-                    .get_mut(&request.role)
-                    .expect("roles are fixed within a generation");
                 let elapsed = Instant::now() >= budget_end;
-                let event = (!elapsed)
-                    .then(|| role.next_turn())
-                    .flatten()
-                    .map(|turn| (turn.position, turn.event.clone()));
+                let event = if elapsed {
+                    None
+                } else {
+                    pipeline
+                        .next_turn(&request.role)
+                        .map(|(receipt, event)| (receipt, event.clone()))
+                };
                 if event.is_some() || elapsed {
-                    role.last_return = Some(self.clock.now());
+                    pipeline
+                        .roles
+                        .get_mut(&request.role)
+                        .expect("roles are fixed within a generation")
+                        .last_return = Some(self.clock.now());
                     changed = true;
                 }
                 if event.is_none() && elapsed {
                     pipeline.record("window-end", &request.role, None, now);
                 }
                 self.save_pipeline(&store, &mut pipeline, changed)?;
-                if let Some((position, event)) = event {
+                if let Some((receipt, event)) = event {
                     return Ok((
                         json!({"next": "act", "event": event, "cache": cache}),
                         Some(TurnDelivery {
@@ -204,7 +207,7 @@ impl Vigil {
                             id,
                             generation,
                             role: request.role,
-                            position,
+                            receipt,
                             _waiting,
                         }),
                     ));
@@ -650,7 +653,7 @@ pub struct TurnDelivery {
     id: WatchId,
     generation: WatchId,
     role: String,
-    position: u64,
+    receipt: TurnReceipt,
     _waiting: WatchLock,
 }
 
@@ -663,7 +666,7 @@ impl TurnDelivery {
                 .roles
                 .get_mut(&self.role)
                 .expect("roles are fixed within a generation")
-                .accept(self.position);
+                .accept(self.receipt);
             save(&self.store, &pipeline)?;
         }
         Ok(())

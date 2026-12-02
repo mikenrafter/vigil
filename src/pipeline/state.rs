@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,8 @@ pub(super) struct Pipeline {
     green_finished: u64,
     gates: BTreeMap<u64, Gate>,
     completions: BTreeMap<u64, Value>,
-    built: bool,
+    built_event: Option<Value>,
+    red_slot: Option<RedSlot>,
     ledger_sequence: u64,
 }
 
@@ -47,17 +48,39 @@ pub(super) struct RoleState {
     last_event_at: Option<Timestamp>,
     last_event: Option<String>,
     slice: Option<u64>,
-    read_position: u64,
-    turns: VecDeque<Turn>,
+    recovery_position: u64,
+    recovery: VecDeque<Recovery>,
     reviewed: u64,
-    offered_review: Option<u64>,
+    delivered: DeliveredTurns,
     cold_since: Option<Timestamp>,
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Turn {
-    pub position: u64,
-    pub event: Value,
+struct Recovery {
+    position: u64,
+    event: Value,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RedSlot {
+    red_finished: u64,
+    event: Value,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct DeliveredTurns {
+    green: BTreeSet<u64>,
+    red: Option<u64>,
+    review: u64,
+    built: bool,
+}
+
+pub(super) enum TurnReceipt {
+    Recovery(u64),
+    Green(u64),
+    Red(u64),
+    Review(u64),
+    Built,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -66,7 +89,6 @@ struct Gate {
     spec_passed: bool,
     ready: Option<Value>,
     started: bool,
-    offered: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,7 +152,8 @@ impl Pipeline {
             green_finished: 0,
             gates: BTreeMap::new(),
             completions: BTreeMap::new(),
-            built: false,
+            built_event: None,
+            red_slot: None,
             ledger_sequence: 0,
         }
     }
@@ -162,9 +185,7 @@ impl Pipeline {
             },
         )?;
         if first_scan {
-            for role in self.roles.values_mut() {
-                role.read_position = next.offset.unwrap_or(0);
-            }
+            self.mark_baseline_delivered(next.offset.unwrap_or(0));
         }
         let changed = next.offset != previous.offset || next.file != previous.file || first_scan;
         self.scan = next;
@@ -236,11 +257,13 @@ impl Pipeline {
                     self.completions
                         .entry(slice)
                         .or_insert_with(|| event.clone());
-                    if !baseline
-                        && self.red_finished.saturating_sub(before) >= self.ahead_max
+                    if self.red_finished.saturating_sub(before) >= self.ahead_max
                         && self.red_finished.saturating_sub(self.green_finished) < self.ahead_max
                     {
-                        self.offer("red", position, &event);
+                        self.red_slot = Some(RedSlot {
+                            red_finished: self.red_finished,
+                            event,
+                        });
                     }
                 }
             }
@@ -251,68 +274,97 @@ impl Pipeline {
             }
             ("gate-fail", Some(slice)) if !baseline => {
                 if after_green {
-                    self.offer("green", position, &event);
+                    self.queue_recovery("green", position, event);
                 } else if slice == self.red_finished.saturating_add(1) {
-                    self.offer("red", position, &event);
+                    self.queue_recovery("red", position, event);
                 }
             }
             ("steer", _) if !baseline => {
-                if let Some(role) = event["role"].as_str() {
-                    self.offer(role, position, &event);
+                if let Some(role) = event["role"]
+                    .as_str()
+                    .and_then(|name| self.roles.get_mut(name))
+                {
+                    role.queue_recovery(position, event);
                 }
             }
-            ("pipeline-built", _) if !self.built => {
-                self.built = true;
-                if !baseline {
-                    for (name, role) in &mut self.roles {
-                        if name.starts_with("reviewer:") {
-                            role.offer(position, &event);
-                        }
-                    }
-                }
+            ("pipeline-built", _) => {
+                self.built_event.get_or_insert(event);
             }
             _ => {}
         }
+    }
 
-        if baseline {
-            return;
-        }
-        match kind {
-            "gate-ok" | "spec-pass" | "green-done" => self.offer_green(position),
-            _ => {}
-        }
-        if matches!(kind, "green-done" | "review-done") {
-            for (name, role) in &mut self.roles {
-                if name.starts_with("reviewer:") {
-                    let target = role.reviewed.saturating_add(self.reviewer_lag);
-                    if role.offered_review != Some(target)
-                        && let Some(completion) = self.completions.get(&target)
-                    {
-                        role.offer(position, completion);
-                        role.offered_review = Some(target);
-                    }
+    fn mark_baseline_delivered(&mut self, position: u64) {
+        for (name, role) in &mut self.roles {
+            role.recovery_position = position;
+            match name.as_str() {
+                "green" => role.delivered.green.extend(
+                    self.gates
+                        .iter()
+                        .filter(|(_, gate)| gate.ready.is_some())
+                        .map(|(&slice, _)| slice),
+                ),
+                "red" => role.delivered.red = self.red_slot.as_ref().map(|slot| slot.red_finished),
+                _ => {
+                    role.delivered.review = self.green_finished;
+                    role.delivered.built = self.built_event.is_some();
                 }
             }
         }
     }
 
-    fn offer_green(&mut self, position: u64) {
-        let next = self.green_finished.saturating_add(1);
-        if let Some(gate) = self.gates.get_mut(&next)
-            && !gate.offered
-            && !gate.started
-            && let Some(event) = &gate.ready
-            && let Some(role) = self.roles.get_mut("green")
-        {
-            role.offer(position, event);
-            gate.offered = true;
-        }
-    }
-
-    fn offer(&mut self, role: &str, position: u64, event: &Value) {
+    fn queue_recovery(&mut self, role: &str, position: u64, event: Value) {
         if let Some(role) = self.roles.get_mut(role) {
-            role.offer(position, event);
+            role.queue_recovery(position, event);
         }
+    }
+
+    pub fn next_turn(&self, name: &str) -> Option<(TurnReceipt, &Value)> {
+        let role = self.roles.get(name)?;
+        if let Some(recovery) = role.recovery.front() {
+            return Some((TurnReceipt::Recovery(recovery.position), &recovery.event));
+        }
+        match name {
+            "green" => self.green_turn(role),
+            "red" => self.red_turn(role),
+            _ => self.reviewer_turn(role),
+        }
+    }
+
+    fn green_turn(&self, role: &RoleState) -> Option<(TurnReceipt, &Value)> {
+        let slice = self.green_finished.checked_add(1)?;
+        let gate = self.gates.get(&slice)?;
+        if gate.started || role.delivered.green.contains(&slice) {
+            return None;
+        }
+        Some((TurnReceipt::Green(slice), gate.ready.as_ref()?))
+    }
+
+    fn red_turn(&self, role: &RoleState) -> Option<(TurnReceipt, &Value)> {
+        let slot = self.red_slot.as_ref()?;
+        if slot.red_finished != self.red_finished
+            || role.delivered.red == Some(slot.red_finished)
+            || self.red_finished.saturating_sub(self.green_finished) >= self.ahead_max
+        {
+            return None;
+        }
+        Some((TurnReceipt::Red(slot.red_finished), &slot.event))
+    }
+
+    fn reviewer_turn(&self, role: &RoleState) -> Option<(TurnReceipt, &Value)> {
+        if let Some(target) = role.reviewed.checked_add(self.reviewer_lag)
+            && target > role.delivered.review
+            && let Some((&slice, event)) = self.completions.range(target..).next()
+        {
+            return Some((TurnReceipt::Review(slice), event));
+        }
+        let built = self.built_event.as_ref()?;
+        if role.delivered.built || built["slice"].as_u64().is_some_and(|slice| {
+            role.reviewed > 0 && role.reviewed >= slice
+        }) {
+            return None;
+        }
+        Some((TurnReceipt::Built, built))
     }
 
     pub fn evaluate_alarms(&mut self, now: Timestamp, active: impl Fn(&str) -> bool) -> bool {
@@ -409,35 +461,38 @@ impl RoleState {
             last_event_at: None,
             last_event: None,
             slice: None,
-            read_position: 0,
-            turns: VecDeque::new(),
+            recovery_position: 0,
+            recovery: VecDeque::new(),
             reviewed: 0,
-            offered_review: None,
+            delivered: DeliveredTurns::default(),
             cold_since: None,
         }
     }
 
-    fn offer(&mut self, position: u64, event: &Value) {
-        if position > self.read_position {
-            self.turns.push_back(Turn {
-                position,
-                event: event.clone(),
-            });
+    fn queue_recovery(&mut self, position: u64, event: Value) {
+        if position > self.recovery_position {
+            self.recovery.push_back(Recovery { position, event });
         }
     }
 
-    pub fn next_turn(&self) -> Option<&Turn> {
-        self.turns.front()
-    }
-
-    pub fn accept(&mut self, position: u64) {
-        if self
-            .turns
-            .front()
-            .is_some_and(|turn| turn.position == position)
-        {
-            self.turns.pop_front();
-            self.read_position = position;
+    pub fn accept(&mut self, receipt: TurnReceipt) {
+        match receipt {
+            TurnReceipt::Recovery(position) => {
+                if self
+                    .recovery
+                    .front()
+                    .is_some_and(|event| event.position == position)
+                {
+                    self.recovery.pop_front();
+                    self.recovery_position = position;
+                }
+            }
+            TurnReceipt::Green(slice) => {
+                self.delivered.green.insert(slice);
+            }
+            TurnReceipt::Red(slice) => self.delivered.red = Some(slice),
+            TurnReceipt::Review(slice) => self.delivered.review = slice,
+            TurnReceipt::Built => self.delivered.built = true,
         }
     }
 
