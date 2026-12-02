@@ -855,6 +855,79 @@ async fn pipeline_two_waits_record_window_end_during_a_contended_event() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn pipeline_window_end_stops_retrying_a_busy_record_at_the_deadline() {
+    // why: S4, Codex's 270 s window leaves 10 s to record its return.
+    // catches: returning before the grace expires or renewing the grace while still blocked.
+    let pipeline = Pipeline::new(json!({"red":{"provider":"codex"}}));
+    let worker = pipeline.caller(codex());
+    let started = Instant::now();
+    let waiting = wait(&worker, "red");
+    tokio::pin!(waiting);
+    assert!(poll_wait_once(waiting.as_mut()).await.is_pending());
+
+    tokio::time::advance(Duration::from_secs(269)).await;
+    let lock = pipeline_record_lock(&pipeline).unwrap();
+    let holder = async {
+        sleep(Duration::from_secs(30)).await;
+        drop(lock);
+    };
+    let bounded_wait = async {
+        let deadline = started + Duration::from_secs(280);
+        let reply = tokio::time::timeout_at(deadline + Duration::from_millis(20), waiting)
+            .await
+            .expect("wait_turn exceeded the finishing deadline");
+        assert!(Instant::now() >= deadline, "wait_turn cut the grace short");
+        assert_eq!(reply["next"], "call wait_turn again");
+        assert_eq!(reply["cache"]["interval_s"], 270);
+        assert!(pipeline_record_lock(&pipeline).is_none());
+    };
+    tokio::join!(bounded_wait, holder);
+
+    assert_eq!(pipeline.status()["rows"][0]["last_return"], Value::Null);
+    assert_ledger(&pipeline, "window-end", &json!({"role": "red"}), 0).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_immediate_retry_keeps_role_cold_quiet_after_unrecorded_return() {
+    // why: S4 and D8, the next wait's role lock protects a caller whose last return was lost.
+    // catches: extending the deadline after a late wake or alarming before retry admission.
+    let clock = Arc::new(ManualClock::new(spec_instant()));
+    let pipeline = Pipeline::with_clock(
+        clock.clone(),
+        json!({"green":{"provider":"codex"}, "red":{"provider":"codex"}}),
+    );
+    let worker = pipeline.caller(codex());
+    let first = wait(&worker, "red");
+    tokio::pin!(first);
+    assert!(poll_wait_once(first.as_mut()).await.is_pending());
+
+    let lock = pipeline_record_lock(&pipeline).unwrap();
+    tokio::time::advance(Duration::from_secs(274)).await;
+    let reply = timeout(Duration::from_millis(6_020), first)
+        .await
+        .expect("wait_turn did not return while the record was locked");
+    assert_eq!(reply["next"], "call wait_turn again");
+
+    let retry = wait(&worker, "red");
+    tokio::pin!(retry);
+    assert!(poll_wait_once(retry.as_mut()).await.is_pending());
+    drop(lock);
+    // Drive wall time past the 270 s window plus 60 s of grace without polling the retry.
+    clock.set(spec_instant().plus_secs(331));
+    let status = pipeline.status();
+    assert_eq!(status["rows"][1]["last_wait"], json!(spec_instant()));
+    assert_eq!(status["rows"][1]["last_return"], Value::Null);
+    assert_eq!(status["rows"][1]["cold"], false);
+    let alarms: Vec<_> = status["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|alarm| (&alarm["kind"], &alarm["role"]))
+        .collect();
+    assert_eq!(alarms, [(&json!("role-cold"), &json!("green"))]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn pipeline_due_turn_retries_a_busy_record_at_admission() {
     // why: D1 and S1, a due turn should survive short contention without one full poll of delay.
     // catches: sleeping for OUTBOX_POLL after the first contention at admission.
