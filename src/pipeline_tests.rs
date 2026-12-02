@@ -641,19 +641,28 @@ async fn pipeline_event_refuses_wrong_roles_before_appending() {
         "reviewer:rhea":{"provider":"codex"}
     }));
     let worker = pipeline.caller(codex());
-    for (kind, correct, wrong) in [
-        ("green-start", "green", "red"),
-        ("green-done", "green", "reviewer:rhea"),
-        ("whitebox-inline", "red", "green"),
-        ("review-done", "reviewer:rhea", "red"),
+    for (caller, kind, correct, wrong) in [
+        (&worker, "green-start", "green", "red"),
+        (&worker, "green-done", "green", "reviewer:rhea"),
+        (&worker, "whitebox-inline", "red", "green"),
+        (&worker, "review-done", "reviewer:rhea", "red"),
+        (
+            &pipeline.orchestrator,
+            "pipeline-built",
+            "orchestrator",
+            "red",
+        ),
+        (
+            &pipeline.orchestrator,
+            "pipeline-built",
+            "orchestrator",
+            "green",
+        ),
     ] {
-        let written = emit(&worker, correct, kind, 1).unwrap();
+        let written = emit(caller, correct, kind, 1).unwrap();
         assert_eq!(written["role"], correct);
         let before = std::fs::read_to_string(&pipeline.log).unwrap();
-        assert!(
-            emit(&worker, wrong, kind, 1).is_err(),
-            "{wrong} sent {kind}"
-        );
+        assert!(emit(caller, wrong, kind, 1).is_err(), "{wrong} sent {kind}");
         assert_eq!(std::fs::read_to_string(&pipeline.log).unwrap(), before);
     }
 }
@@ -661,10 +670,10 @@ async fn pipeline_event_refuses_wrong_roles_before_appending() {
 #[tokio::test(start_paused = true)]
 async fn pipeline_session_hold_delivers_alarms_in_pipeline_id_order() {
     // why: a batch of alarms from one hold has a stable pipeline order.
-    // catches: yielding the filesystem's directory iteration order to the caller.
+    // catches: yielding directory iteration order or sorting filenames that still include .json.
     let roles = json!({"red":{"provider":"codex"}});
     let pipeline = Pipeline::unregistered(Arc::new(TokioClock::new(spec_instant())));
-    for id in ["zulu", "alpha", "charlie", "bravo"] {
+    for id in ["zulu", "alpha-next", "charlie", "alpha"] {
         pipeline.create(roles.clone(), json!({"id":id}));
     }
     pipeline.hold().await;
@@ -676,7 +685,7 @@ async fn pipeline_session_hold_delivers_alarms_in_pipeline_id_order() {
         ids,
         [
             &json!("alpha"),
-            &json!("bravo"),
+            &json!("alpha-next"),
             &json!("charlie"),
             &json!("zulu")
         ]
@@ -786,7 +795,8 @@ async fn poll_wait_once<F: Future>(
 #[tokio::test(start_paused = true)]
 async fn pipeline_two_waits_record_window_end_during_a_contended_event() {
     // why: S1, both roles must record their return even when a writer owns the record at expiry.
-    // catches: giving up at the deadline, waking only one role, or blocking the async executor.
+    // catches: giving up at the deadline, waiting another full poll after the retry window,
+    // waking only one role, or blocking the async executor.
     let pipeline = Pipeline::new(json!({
         "green":{"provider":"codex"}, "red":{"provider":"codex"}
     }));
@@ -818,13 +828,13 @@ async fn pipeline_two_waits_record_window_end_during_a_contended_event() {
     }
 
     tokio::time::advance(Duration::from_secs(270)).await;
-    let boundary = (
-        poll_wait_once(green_wait.as_mut()).await,
-        poll_wait_once(red_wait.as_mut()).await,
-    );
+    assert!(poll_wait_once(green_wait.as_mut()).await.is_pending());
+    assert!(poll_wait_once(red_wait.as_mut()).await.is_pending());
+    tokio::time::advance(Duration::from_millis(1500)).await;
+    assert!(poll_wait_once(green_wait.as_mut()).await.is_pending());
+    assert!(poll_wait_once(red_wait.as_mut()).await.is_pending());
     drop(log);
     assert_eq!(event.await.unwrap().unwrap()["event"], "rotate");
-    assert!(boundary.0.is_pending() && boundary.1.is_pending());
 
     let (green_reply, red_reply) = timeout(Duration::from_secs(1), async {
         tokio::join!(green_wait, red_wait)
@@ -1006,6 +1016,62 @@ async fn pipeline_reviewer_turn_advances_relative_to_last_review_and_configured_
         )
         .await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_reviewer_gets_the_slice_zero_built_event_once_after_a_review() {
+    // why: the final two of five slices cannot reach the next review batch at slice six.
+    // catches: treating the pipeline-wide slice zero as already reviewed or replaying its receipt.
+    let pipeline = Pipeline::unregistered(Arc::new(TokioClock::new(spec_instant())));
+    pipeline.create(
+        json!({"green":{"provider":"codex"}, "reviewer:rhea":{"provider":"codex"}}),
+        json!({"reviewer_lag":3}),
+    );
+    let worker = pipeline.caller(codex());
+    for slice in 1..=3 {
+        emit(&worker, "green", "green-done", slice).unwrap();
+    }
+    let first = timeout(POLL, wait(&worker, "reviewer:rhea")).await.unwrap();
+    assert_eq!(first["event"]["slice"], 3);
+    emit(&worker, "reviewer:rhea", "review-done", 3).unwrap();
+    for slice in 4..=5 {
+        emit(&worker, "green", "green-done", slice).unwrap();
+    }
+    expect_turn(
+        &pipeline,
+        "reviewer:rhea",
+        || {},
+        || {
+            emit(&pipeline.orchestrator, "orchestrator", "pipeline-built", 0).unwrap();
+        },
+        "pipeline-built",
+        Some(0),
+    )
+    .await;
+    let next = timeout(Duration::from_secs(271), wait(&worker, "reviewer:rhea"))
+        .await
+        .unwrap();
+    assert_eq!(next["next"], "call wait_turn again");
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_reviewer_skips_built_at_an_already_reviewed_positive_slice() {
+    // why: an explicit final slice that has already been reviewed adds no work.
+    // catches: using the delivery receipt as the only check for every built event.
+    let pipeline = Pipeline::new(json!({"reviewer:rhea":{"provider":"codex"}}));
+    for slice in 1..=3 {
+        pipeline.append(json!({"event":"green-done","slice":slice}));
+    }
+    let worker = pipeline.caller(codex());
+    let first = timeout(POLL, wait(&worker, "reviewer:rhea")).await.unwrap();
+    assert_eq!(first["event"]["slice"], 3);
+    emit(&worker, "reviewer:rhea", "review-done", 3).unwrap();
+    emit(&pipeline.orchestrator, "orchestrator", "pipeline-built", 3).unwrap();
+
+    let next = timeout(Duration::from_secs(271), wait(&worker, "reviewer:rhea"))
+        .await
+        .unwrap();
+    assert_eq!(next["next"], "call wait_turn again");
 }
 
 #[tokio::test(start_paused = true)]
