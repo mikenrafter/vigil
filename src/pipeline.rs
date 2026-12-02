@@ -237,14 +237,31 @@ impl Vigil {
         if !pipeline.is_open(now) {
             return Err(ended(&id));
         }
-        match request.kind.as_str() {
-            "steer" | "pipeline-built" => self.require_creator(&pipeline)?,
-            "green-start" | "green-done" | "whitebox-inline" | "review-done" | "rotate" => {}
+        let reviewer = request.role.starts_with("reviewer:");
+        let valid_role = match request.kind.as_str() {
+            "steer" => {
+                self.require_creator(&pipeline)?;
+                true
+            }
+            "pipeline-built" => {
+                self.require_creator(&pipeline)?;
+                request.role == "orchestrator" || reviewer
+            }
+            "green-start" | "green-done" => request.role == "green",
+            "whitebox-inline" => request.role == "red",
+            "review-done" => reviewer,
+            "rotate" => true,
             kind => {
                 return Err(VigilError::Pipeline(format!(
                     "invalid pipeline event {kind:?}"
                 )));
             }
+        };
+        if !valid_role {
+            return Err(VigilError::Pipeline(format!(
+                "pipeline event {:?} does not accept role {:?}",
+                request.kind, request.role
+            )));
         }
         if request.role != "orchestrator" || request.kind != "pipeline-built" {
             require_role(&pipeline, &request.role)?;
@@ -325,7 +342,11 @@ impl Vigil {
         if shared && !caller.codex && !caller.antigravity {
             caller.claude_session_id = None;
         }
-        let projects_dir = self.config.claude_projects_dir.as_deref();
+        let projects_dir = if provider == RoleProvider::Claude {
+            self.config.claude_projects_dir.as_deref()
+        } else {
+            None
+        };
         let caller_window = choose_window(&WindowRequest {
             explicit_s: None,
             orchestrator: true,
@@ -438,9 +459,11 @@ impl Vigil {
         let Ok(entries) = std::fs::read_dir(store.watches_dir()) else {
             return Vec::new();
         };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
         let now = self.clock.now();
         entries
-            .flatten()
+            .into_iter()
             .filter_map(|entry| {
                 let name = entry.file_name();
                 let id = pipeline_id(name.to_str()?.strip_suffix(".json")?).ok()?;
