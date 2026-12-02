@@ -924,6 +924,128 @@ async fn pipeline_reviewer_turn_advances_relative_to_last_review_and_configured_
 }
 
 #[tokio::test(start_paused = true)]
+async fn pipeline_green_skips_a_slice_started_by_hand_after_green_late() {
+    // why: S2, a manual handoff after an alarm advances green to the next unfinished slice.
+    // catches: replaying the prior queued green turn or marking a new turn delivered on scan.
+    let pipeline = Pipeline::new(json!({"green":{"provider":"codex"}}));
+    let worker = pipeline.caller(codex());
+    pipeline.gate(1);
+    pipeline.append(json!({"event":"spec-pass","slice":1}));
+    tokio::time::advance(Duration::from_secs(300)).await;
+    let status = pipeline.status();
+    assert_eq!(status["alarms"][0]["kind"], "green-late");
+    assert_eq!(status["alarms"][0]["slice"], 1);
+
+    emit(&worker, "green", "green-start", 1).unwrap();
+    emit(&worker, "green", "green-done", 1).unwrap();
+    pipeline.gate(2);
+    pipeline.append(json!({"event":"spec-pass","slice":2}));
+    let (reply, uncommitted) = timeout(
+        POLL,
+        worker.wait_turn_uncommitted(WaitTurnRequest {
+            pipeline: PIPELINE.into(),
+            role: "green".into(),
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply["event"]["slice"], 2);
+    drop(uncommitted.expect("an act carries a delivery to commit"));
+    let reply = timeout(POLL, wait(&worker, "green")).await.unwrap();
+    assert_eq!(reply["next"], "act");
+    assert_eq!(reply["event"]["slice"], 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_reviewer_skips_the_batch_reviewed_after_reviewer_late() {
+    // why: S2 and D4, a completed manual review moves the lag threshold forward.
+    // catches: replaying the prior batch, or requiring completion exactly at the lag threshold.
+    let pipeline = Pipeline::new(json!({"reviewer:rhea":{"provider":"codex"}}));
+    for slice in 1..=3 {
+        pipeline.append(json!({"event":"green-done","slice":slice}));
+    }
+    let status = pipeline.status();
+    assert_eq!(status["alarms"][0]["kind"], "reviewer-late");
+    assert_eq!(status["alarms"][0]["role"], "reviewer:rhea");
+
+    let worker = pipeline.caller(codex());
+    emit(&worker, "reviewer:rhea", "review-done", 3).unwrap();
+    for slice in [4, 5, 7] {
+        pipeline.append(json!({"event":"green-done","slice":slice}));
+    }
+    let reply = timeout(POLL, wait(&worker, "reviewer:rhea")).await.unwrap();
+    assert_eq!(reply["next"], "act");
+    assert_eq!(reply["event"]["slice"], 7);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_red_waits_for_a_new_slot_after_red_advances_by_hand() {
+    // why: S2, a freed slot stops being actionable when red refills the lead.
+    // catches: replaying a vacancy from the previous lead, even after green opens a new one.
+    let pipeline = Pipeline::new(json!({"red":{"provider":"codex"}}));
+    pipeline.gate(1);
+    pipeline.gate(2);
+    pipeline.append(json!({"event":"green-done","slice":1}));
+    assert_eq!(pipeline.status()["rows"][0]["slice"], 2);
+
+    pipeline.gate(3);
+    expect_turn(
+        &pipeline,
+        "red",
+        || {},
+        || pipeline.append(json!({"event":"green-done","slice":2})),
+        "green-done",
+        Some(2),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_steer_between_gates_and_green_done_keeps_the_next_slice() {
+    // why: S2, a steer committed after slice 2's gates advances only the recovery cursor.
+    // catches: reusing the steer cursor as a cutoff for gates and replaying a hand-started slice.
+    let pipeline = Pipeline::new(json!({"green":{"provider":"codex"}}));
+    let worker = pipeline.caller(codex());
+    for slice in 1..=2 {
+        pipeline.gate(slice);
+        pipeline.append(json!({"event":"spec-pass","slice":slice}));
+    }
+    emit(&worker, "green", "green-start", 1).unwrap();
+    let steer = emit(&pipeline.orchestrator, "green", "steer", 1).unwrap();
+    let reply = timeout(POLL, wait(&worker, "green")).await.unwrap();
+    assert_eq!(reply["event"], steer);
+
+    emit(&worker, "green", "green-done", 1).unwrap();
+    let reply = timeout(POLL, wait(&worker, "green")).await.unwrap();
+    assert_eq!(reply["next"], "act");
+    assert_eq!(reply["event"], json!({"event":"spec-pass","slice":2}));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_ready_baseline_slice_stays_delivered_after_later_gate_ok() {
+    // why: S2 and D1, an already-ready slice belongs to the admission baseline.
+    // catches: offering baseline gates when a later duplicate gate-ok wakes a fresh scan.
+    let pipeline = Pipeline::unregistered(Arc::new(TokioClock::new(spec_instant())));
+    pipeline.gate(1);
+    pipeline.append(json!({"event":"spec-pass","slice":1}));
+    pipeline.create(json!({"green":{"provider":"codex"}}), json!({}));
+    pipeline.gate(1);
+    expect_turn(
+        &pipeline,
+        "green",
+        || pipeline.gate(2),
+        || {
+            pipeline.append(json!({"event":"green-done","slice":1}));
+            pipeline.append(json!({"event":"spec-pass","slice":2}));
+        },
+        "spec-pass",
+        Some(2),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn pipeline_active_reviewer_suppresses_reviewer_late() {
     // why: spec §5, a reviewer watching for the third completion is on pace.
     // catches: W6 alarming at the lag even though the reviewer is waiting.
