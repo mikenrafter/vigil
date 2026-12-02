@@ -857,7 +857,8 @@ async fn pipeline_two_waits_record_window_end_during_a_contended_event() {
 #[tokio::test(start_paused = true)]
 async fn pipeline_window_end_stops_retrying_a_busy_record_at_the_deadline() {
     // why: S4, Codex's 270 s window leaves 10 s to record its return.
-    // catches: returning before the grace expires or renewing the grace while still blocked.
+    // why: checkpoint 6c, a missed window end must be visible while the record is still locked.
+    // catches: returning early or late, or leaving the failed window end in stderr only.
     let pipeline = Pipeline::new(json!({"red":{"provider":"codex"}}));
     let worker = pipeline.caller(codex());
     let started = Instant::now();
@@ -867,6 +868,8 @@ async fn pipeline_window_end_stops_retrying_a_busy_record_at_the_deadline() {
 
     tokio::time::advance(Duration::from_secs(269)).await;
     let lock = pipeline_record_lock(&pipeline).unwrap();
+    let store = crate::store::Store::new(pipeline.env.root().join("pipelines"));
+    let ledger_lock = store.lock().unwrap();
     let holder = async {
         sleep(Duration::from_secs(30)).await;
         drop(lock);
@@ -880,8 +883,21 @@ async fn pipeline_window_end_stops_retrying_a_busy_record_at_the_deadline() {
         assert_eq!(reply["next"], "call wait_turn again");
         assert_eq!(reply["cache"]["interval_s"], 270);
         assert!(pipeline_record_lock(&pipeline).is_none());
+        assert_ledger(
+            &pipeline,
+            "window-end-record-failed",
+            &json!({
+                "role": "red",
+                "slice": null,
+                "ts": pipeline.env.clock.now(),
+                "reason": "record lock unavailable",
+            }),
+            1,
+        )
+        .await;
     };
     tokio::join!(bounded_wait, holder);
+    drop(ledger_lock);
 
     assert_eq!(pipeline.status()["rows"][0]["last_return"], Value::Null);
     assert_ledger(&pipeline, "window-end", &json!({"role": "red"}), 0).await;
