@@ -359,9 +359,11 @@ impl Pipeline {
             return Some((TurnReceipt::Review(slice), event));
         }
         let built = self.built_event.as_ref()?;
-        if role.delivered.built || built["slice"].as_u64().is_some_and(|slice| {
-            role.reviewed > 0 && role.reviewed >= slice
-        }) {
+        if role.delivered.built
+            || built["slice"]
+                .as_u64()
+                .is_some_and(|slice| role.reviewed > 0 && role.reviewed >= slice)
+        {
             return None;
         }
         Some((TurnReceipt::Built, built))

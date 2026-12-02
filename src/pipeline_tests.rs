@@ -650,7 +650,10 @@ async fn pipeline_event_refuses_wrong_roles_before_appending() {
         let written = emit(&worker, correct, kind, 1).unwrap();
         assert_eq!(written["role"], correct);
         let before = std::fs::read_to_string(&pipeline.log).unwrap();
-        assert!(emit(&worker, wrong, kind, 1).is_err(), "{wrong} sent {kind}");
+        assert!(
+            emit(&worker, wrong, kind, 1).is_err(),
+            "{wrong} sent {kind}"
+        );
         assert_eq!(std::fs::read_to_string(&pipeline.log).unwrap(), before);
     }
 }
@@ -669,7 +672,15 @@ async fn pipeline_session_hold_delivers_alarms_in_pipeline_id_order() {
     let reply = timeout(POLL, pipeline.keepalive()).await.unwrap();
     let alarms = alarm_rows(&reply, "events", "red-ahead");
     let ids: Vec<_> = alarms.iter().map(|alarm| &alarm["pipeline"]).collect();
-    assert_eq!(ids, [&json!("alpha"), &json!("bravo"), &json!("charlie"), &json!("zulu")]);
+    assert_eq!(
+        ids,
+        [
+            &json!("alpha"),
+            &json!("bravo"),
+            &json!("charlie"),
+            &json!("zulu")
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -766,7 +777,9 @@ fn pipeline_record_lock(pipeline: &Pipeline) -> Option<crate::store::WatchLock> 
         .unwrap()
 }
 
-async fn poll_wait_once<F: Future>(mut waiting: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+async fn poll_wait_once<F: Future>(
+    mut waiting: std::pin::Pin<&mut F>,
+) -> std::task::Poll<F::Output> {
     std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx))).await
 }
 
@@ -797,7 +810,10 @@ async fn pipeline_two_waits_record_window_end_during_a_contended_event() {
     let event = tokio::task::spawn_blocking(move || emit(&writer, "green", "rotate", 1));
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while pipeline_record_lock(&pipeline).is_some() {
-        assert!(std::time::Instant::now() < deadline, "pipeline_event never took the record lock");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pipeline_event never took the record lock"
+        );
         tokio::task::yield_now().await;
     }
 
@@ -817,7 +833,10 @@ async fn pipeline_two_waits_record_window_end_during_a_contended_event() {
     .unwrap();
     let status = pipeline.status();
     let rows = status["rows"].as_array().unwrap();
-    for (role, reply, row) in [("green", green_reply, &rows[0]), ("red", red_reply, &rows[1])] {
+    for (role, reply, row) in [
+        ("green", green_reply, &rows[0]),
+        ("red", red_reply, &rows[1]),
+    ] {
         assert_eq!(reply.unwrap()["next"], "call wait_turn again");
         assert_eq!(row["role"], role);
         assert_eq!(row["last_return"], json!(pipeline.env.clock.now()));
