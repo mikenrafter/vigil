@@ -274,7 +274,7 @@ fn usable_codex_and_gemini_appear_before_the_first_poll() {
 fn keepalive_announces_the_third_failed_poll_once_across_processes() {
     // why: the store already returns this notice, but dropping it or replaying it every tick hides its transition.
     // proves: CLAIM(probe-outage-delivery)
-    // catches: M-207 discard the outage notice; M-208 repeat it; M-215 name the current poll instead of the first failure.
+    // catches: M-171 bypass the store refresh; M-207 discard the outage notice; M-208 repeat it; M-215 name the current poll instead of the first failure.
     // reaches: when each of four keepalives drives a failing probe, then the third alone carries the first failure time.
     let rig = ForecastRig::new();
     write_script(&rig.bin.join("agy"), r#"printf 'agy\n' >> "${0%/*}/../calls"; exit 7"#);
