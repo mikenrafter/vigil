@@ -238,3 +238,29 @@ async fn antigravity_dispatch_keeps_model_families_in_separate_pools() {
         assert_eq!(windows, [(expected.to_owned(), fits)], "{model}");
     }
 }
+
+#[tokio::test]
+async fn unknown_harness_advises_once_and_uses_the_model_provider() {
+    // catches: M-284 drop a run with an unrecognized harness from its quota pool.
+    for field in ["harness", "provider"] {
+        let env = environment();
+        env.vigil.hold(HoldRequest { id: Some("work".into()), orchestrator: Some(false), ..HoldRequest::default() }).await.unwrap();
+        let meta = BTreeMap::from([
+            ("model".into(), "gpt-6-sol".into()),
+            (field.into(), "t3".into()),
+            ("p50".into(), "600".into()),
+        ]);
+        let request = HoldItemRequest { meta, work: "none".into(), expect_s: None, label: Some("candidate".into()), cap: None };
+        let report = env.vigil.hold_add(&WatchId::parse("work").unwrap(), request).await.unwrap();
+        let advice_ids = |advice: Vec<Advice>| advice.into_iter().map(|entry| entry.id).collect::<Vec<_>>();
+        let warning = "forecast-unknown-harness";
+        assert_eq!(advice_ids(report.advice.unwrap_or_default()), [warning], "{field}");
+
+        let covered = ["work".into()];
+        assert_eq!(advice_ids(env.vigil.forecast_transitions(&covered)), [warning], "{field}");
+        seed_below_reserve(&env);
+        let window = "forecast-codex-default-5h";
+        assert_eq!(advice_ids(env.vigil.open_item_forecasts()), [warning, window], "{field}");
+        assert_eq!(advice_ids(env.another_process().forecast_transitions(&covered)), [window], "{field}");
+    }
+}

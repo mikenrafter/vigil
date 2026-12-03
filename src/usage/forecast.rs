@@ -99,7 +99,8 @@ struct OpenItem {
     label: String,
     added_at: Timestamp,
     meta: BTreeMap<String, String>,
-    pool: QuotaPool,
+    pool: Option<QuotaPool>,
+    unknown_harness: Option<String>,
 }
 
 /// One set of windows drawing on the same quota.
@@ -112,24 +113,29 @@ enum QuotaPool {
 }
 
 impl QuotaPool {
-    fn for_item(meta: &BTreeMap<String, String>) -> Option<Self> {
+    fn for_item(meta: &BTreeMap<String, String>) -> (Option<Self>, Option<&str>) {
         let model_provider = meta.get("model").and_then(|model| provider_of_model(model));
-        // tq-mutant M-277 wrong-fallback assumes=A-177 replaces=7 killed-by=antigravity_dispatch_keeps_model_families_in_separate_pools
-        // | let provider = model_provider?;
-        let provider = match meta.get("harness").or_else(|| meta.get("provider")).map(|name| name.trim().to_ascii_lowercase()).as_deref() {
-            Some("claude" | "claude-code") => Provider::Claude,
-            Some("codex") => Provider::Codex,
-            Some("antigravity" | "agy" | "gemini") => Provider::Gemini,
-            Some(_) => return None,
-            None => model_provider?,
+        // tq-mutant M-277 wrong-fallback assumes=A-177 killed-by=antigravity_dispatch_keeps_model_families_in_separate_pools
+        // | let harness: Option<&String> = None;
+        let harness = meta.get("harness").or_else(|| meta.get("provider"));
+        let harness_provider = match harness.map(|name| name.trim().to_ascii_lowercase()).as_deref() {
+            Some("claude" | "claude-code") => Some(Provider::Claude),
+            Some("codex") => Some(Provider::Codex),
+            Some("antigravity" | "agy" | "gemini") => Some(Provider::Gemini),
+            _ => None,
         };
-        match (provider, model_provider) {
-            (Provider::Claude, _) => Some(Self::Claude),
-            (Provider::Codex, _) => Some(Self::Codex),
-            (Provider::Gemini, Some(Provider::Gemini)) => Some(Self::AntigravityGemini),
-            (Provider::Gemini, Some(Provider::Claude | Provider::Codex)) => Some(Self::AntigravityThirdParty),
-            (Provider::Gemini, None) => None,
-        }
+        let unknown_harness = harness.filter(|_| harness_provider.is_none()).map(String::as_str);
+        // tq-mutant M-284 wrong-fallback assumes=A-184 killed-by=unknown_harness_advises_once_and_uses_the_model_provider
+        // | let provider = if unknown_harness.is_some() { None } else { harness_provider.or(model_provider) };
+        let provider = harness_provider.or(model_provider);
+        let pool = match (provider, model_provider) {
+            (Some(Provider::Claude), _) => Some(Self::Claude),
+            (Some(Provider::Codex), _) => Some(Self::Codex),
+            (Some(Provider::Gemini), Some(Provider::Gemini)) => Some(Self::AntigravityGemini),
+            (Some(Provider::Gemini), Some(Provider::Claude | Provider::Codex)) => Some(Self::AntigravityThirdParty),
+            _ => None,
+        };
+        (pool, unknown_harness)
     }
 
     fn provider(self) -> Provider {
@@ -460,7 +466,7 @@ fn is_live_hold(watch: &WatchFile, now: Timestamp) -> bool {
     matches!(watch.spec.fire, FireRule::Hold) && watch.status == WatchStatus::Pending && watch.deadline_at > now
 }
 
-/// Open items of live holds with an identifiable quota pool.
+/// Open items that can receive a quota forecast or a harness warning.
 fn open_items(watches: &[WatchFile], now: Timestamp) -> Vec<OpenItem> {
     watches
         .iter()
@@ -470,8 +476,15 @@ fn open_items(watches: &[WatchFile], now: Timestamp) -> Vec<OpenItem> {
             // tq-mutant M-201 condition assumes=A-101 killed-by=dispatch_sums_open_items_and_only_the_remaining_tasks_of_live_plans
             // | watch.items.iter().flatten().filter(|item| item.ended_at.is_none() || item.meta.contains_key("task")).filter_map(|item| {
             watch.items.iter().flatten().filter(|item| item.ended_at.is_none()).filter_map(|item| {
-                let pool = QuotaPool::for_item(&item.meta)?;
-                Some(OpenItem { watch: watch.spec.id.to_string(), label: item.label.clone(), added_at: item.added_at, meta: item.meta.clone(), pool })
+                let (pool, unknown_harness) = QuotaPool::for_item(&item.meta);
+                (pool.is_some() || unknown_harness.is_some()).then(|| OpenItem {
+                    watch: watch.spec.id.to_string(),
+                    label: item.label.clone(),
+                    added_at: item.added_at,
+                    meta: item.meta.clone(),
+                    pool,
+                    unknown_harness: unknown_harness.map(str::to_owned),
+                })
             })
         })
         .collect()
@@ -485,8 +498,8 @@ struct WindowCall {
 }
 
 impl Vigil {
-    /// The verdicts of `candidates` (each an item of `items`), one per window
-    /// below the reserve on the candidate's provider account.
+    /// One verdict per window below reserve, plus one warning per candidate
+    /// with an unknown harness.
     ///
     /// CLAIM(forecast-availability): the rows are the readers' rows, so a
     /// provider set up but no longer usable (Claude without a token) or a
@@ -500,18 +513,36 @@ impl Vigil {
         let rows = self.usage_rows_from(usage, now);
         let mut calls = Vec::new();
         for candidate in candidates {
+            if let Some(harness) = &candidate.unknown_harness {
+                calls.push(WindowCall {
+                    key: format!("{}/{}|forecast-unknown-harness", candidate.watch, candidate.label),
+                    verdict: Verdict::Unknown,
+                    advice: Advice {
+                        id: "forecast-unknown-harness".into(),
+                        kind: AdviceKind::Advice,
+                        message: format!("{}: unknown harness {harness:?}. Vigil uses the model's provider when identifiable.", candidate.label),
+                        checked_at: now,
+                        value: None,
+                        resets_at: None,
+                        resets_error: None,
+                        window: None,
+                        unit: None,
+                    },
+                });
+            }
+            let Some(pool) = candidate.pool else { continue };
             // ↳ CLAIM(dispatch-live-plan-sum)
             // tq-mutant M-214 condition assumes=A-114 killed-by=dispatch_sums_open_items_and_only_the_remaining_tasks_of_live_plans,antigravity_dispatch_keeps_model_families_in_separate_pools
-            // | let account: Vec<&OpenItem> = items.iter().filter(|_| true).collect();
-            let account: Vec<&OpenItem> = items.iter().filter(|item| item.pool == candidate.pool).collect();
+            // | let account: Vec<&OpenItem> = items.iter().collect();
+            let account: Vec<&OpenItem> = items.iter().filter(|item| item.pool == Some(pool)).collect();
             let workload = workload_s(&account, now);
             let note = overdue_note(&account, candidate, now);
-            let provider = candidate.pool.provider();
+            let provider = pool.provider();
             for row in rows.iter().filter(|row| row.provider == Some(provider) && row.account.as_deref() == Some(DEFAULT_ACCOUNT)) {
                 let (Reading::Known(latest), Some(window)) = (&row.reading, &row.window) else { continue };
                 // tq-mutant M-278 skip-branch assumes=A-178 replaces=3 killed-by=antigravity_dispatch_keeps_model_families_in_separate_pools
-                // | // Apply every window in the provider account.
-                if !candidate.pool.contains(window) {
+                // | // Include windows from both Antigravity pools.
+                if !pool.contains(window) {
                     continue;
                 }
                 // ↳ CLAIM(dispatch-reserve)
@@ -556,8 +587,8 @@ impl Vigil {
     }
 
     /// CLAIM(dispatch-transport-parity): the verdicts `hold add` reports
-    /// for the item it just added, the same on the CLI and over MCP; `None`
-    /// when no window of its account is below the reserve [spec UWT-6c;
+    /// for the item it just added, the same on the CLI and over MCP
+    /// [spec UWT-6c;
     /// dispatch_reserve_keeps_quota_visible_and_flags_nonfitting_cli_and_mcp_runs].
     pub(crate) fn dispatch_advice(&self, watch: &str, label: &str) -> Option<Vec<Advice>> {
         let now = self.clock.now();
@@ -591,11 +622,13 @@ impl Vigil {
     /// verdict_ledger_prunes_gone_holds_and_reads_boundedly;
     /// r2_delayed_pass_cannot_overwrite_a_newer_verdict].
     pub(crate) fn forecast_transitions(&self, covered: &[String]) -> Vec<Advice> {
-        if !self.store.root().join(VERDICTS_FILE).exists()
-            && (!self.store.usage_state_path().exists()
-                || !self.live_items(self.clock.now()).iter().any(|item| covered.contains(&item.watch)))
-        {
-            return Vec::new();
+        if !self.store.root().join(VERDICTS_FILE).exists() {
+            let has_usage = self.store.usage_state_path().exists();
+            if !self.live_items(self.clock.now()).iter().any(|item| {
+                covered.contains(&item.watch) && (has_usage || item.unknown_harness.is_some())
+            }) {
+                return Vec::new();
+            }
         }
         // tq-mutant M-252 order assumes=A-152 replaces=11 killed-by=r2_delayed_pass_cannot_overwrite_a_newer_verdict
         // | let inputs = || {

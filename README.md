@@ -112,6 +112,14 @@ vigil uses these only when they are installed. [docs/integrations.md](docs/integ
 | T3 Code | Delegated runs with nothing to sense join a hold as `none` items and end with `vigil hold done`. |
 | BabelTele | Set `VIGIL_COLD_SUMMARY` to change the summary `vigil cold` asks for. |
 
+### Forecast harness names
+
+Set `--meta harness=<name>` on `vigil hold add` to choose the quota provider.
+Vigil accepts `claude`, `claude-code`, `codex`, `antigravity`, `agy`, and
+`gemini`. The `provider` metadata field accepts the same names and applies
+when `harness` is absent. For an unknown name Vigil emits
+`forecast-unknown-harness` and falls back to the model's provider.
+
 ### Claude context thresholds
 
 Vigil reports a notice at 400,000 context tokens and advises at 500,000 in

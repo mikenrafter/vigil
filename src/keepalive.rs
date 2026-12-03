@@ -545,6 +545,7 @@ impl crate::engine::Vigil {
             active: &mut BTreeSet<WatchId>,
             retained: &mut BTreeMap<WatchId, std::sync::Arc<Retained>>,
             call: &mut CallRecord,
+            // Test Quest's parser requires this final parameter without a comma.
             ticks_in_call: &mut u64
         | -> Result<(), VigilError> {
             active.remove(&id);

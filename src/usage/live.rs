@@ -368,8 +368,8 @@ impl Vigil {
             // | let _ = self.usage_probes.probe(provider, now, timeout).await;
             // | let notice = usage.refresh(account, now, || self.usage_probes.probe(provider, now, timeout)).await;
             let notice = usage.refresh(account, now, || self.usage_probes.probe(provider, now, timeout)).await;
-            // ↳ CLAIM(failure-is-unknown): UsageStore masks failed
-            // publications, and the call surfaces the refresh error.
+            // ↳ CLAIM(failure-is-unknown): On a failed save, UsageStore unlinks
+            // the snapshot and masks this process's readings.
             if let Err(error) = &notice {
                 let head = format!("{} {DEFAULT_ACCOUNT}", provider_label(provider));
                 notices.push(Advice {
