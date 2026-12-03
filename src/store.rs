@@ -462,7 +462,7 @@ impl Store {
         let path = self.credit_state_path();
         std::fs::create_dir_all(&self.root).map_err(io_error)?;
         let attempt = self.faults.begin(WriteKind::CreditState, &path);
-        // tq-mutant M-258 order assumes=A-158 killed-by=two_real_processes_race_for_one_credit_change_and_the_lock_covers_hook_and_state_update
+        // tq-mutant M-258 order assumes=A-158 replaces=1 killed-by=two_real_processes_race_for_one_credit_change_and_the_lock_covers_hook_and_state_update
         // | let _ = _held.file.unlock();
         // | write_staged(&path, &bytes, &attempt)
         write_staged(&path, &bytes, &attempt)
