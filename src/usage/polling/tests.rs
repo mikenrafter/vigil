@@ -588,3 +588,5 @@ async fn reading_state_stops_before_consuming_an_oversized_file() {
         "read {read} bytes from a {OVERSIZED}-byte prefix"
     );
 }
+
+mod polling_holdouts;

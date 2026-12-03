@@ -373,8 +373,12 @@ impl UsageState {
     /// CLAIM(account-poll-cadence): an account is polled again once
     /// [`POLL_INTERVAL_S`] have passed since its latest poll, successful or
     /// failed, inclusive; a clock that went backwards past that poll allows
-    /// one too [spec R1, R2; refresh_opens_at_two_hundred_forty_seconds].
+    /// one too [spec R1, R2; refresh_opens_at_two_hundred_forty_seconds;
+    /// a_failed_attempt_uses_the_same_shared_poll_interval].
     fn is_due(&self, account: Account<'_>, now: Timestamp) -> bool {
+        // ↳ CLAIM(account-poll-cadence)
+        // tq-mutant M-123 skip-branch assumes=A-23 killed-by=a_failed_attempt_uses_the_same_shared_poll_interval
+        // | self.account(account).filter(|state| state.outage.is_none()).is_none_or(|state| {
         self.account(account).is_none_or(|state| {
             let elapsed = now.secs_since(state.polled_at);
             // ↳ CLAIM(account-poll-cadence)
@@ -404,6 +408,9 @@ impl UsageState {
         state.polled_at = now;
         match outcome {
             Ok(rows) => {
+                // ↳ CLAIM(probe-outage-announcement)
+                // tq-mutant M-124 drop-effect assumes=A-24 killed-by=recovery_rearms_the_outage_announcement
+                // | // Keep the previous outage after recovery.
                 state.outage = None;
                 for (window, sample) in rows {
                     let history = match state.windows.iter().position(|history| history.window == window) {
