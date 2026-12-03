@@ -718,10 +718,8 @@ fn r2_recovery_cannot_unmask_a_pre_failure_snapshot() {
         crate::store::write_atomic(&marks, &json!([])).unwrap();
     }))));
     let rows = store.rows(now);
-    assert!(
-        matches!(&rows[0].reading, Reading::Unknown(_))
-            || matches!(&rows[0].reading, Reading::Known(sample) if sample.used_pct == 82.0),
-        "a read spanning recovery may return unknown or 18% left, but cannot resurrect 45%",
-    );
+    let unknown_or_recovered = matches!(&rows[0].reading, Reading::Unknown(_))
+        || matches!(&rows[0].reading, Reading::Known(sample) if sample.used_pct == 82.0);
+    assert!(unknown_or_recovered);
     assert!(matches!(&store.rows(now)[0].reading, Reading::Known(sample) if sample.used_pct == 82.0));
 }

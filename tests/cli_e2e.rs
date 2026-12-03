@@ -1485,7 +1485,7 @@ fn two_real_processes_race_for_one_credit_change_and_the_lock_covers_hook_and_st
 
     hook_gate.release();
     commit.wait();
-    assert!(credit_lock_is_held(&sandbox.state_root()), "credit.lock must still be held between the hook and the state commit");
+    assert!(credit_lock_is_held(&sandbox.state_root()));
     let recorded: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(sandbox.state_root().join("credit-state.json")).unwrap()).unwrap();
     assert_eq!(recorded["on_credits"], false, "the state is not committed yet");
     assert_eq!(lines_of(&log), 1, "B must not run the hook while A has not recorded the change");
