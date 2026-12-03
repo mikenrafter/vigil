@@ -137,9 +137,12 @@ fn decode_claude(body: &str, now: Timestamp) -> ProbeResult {
         let Some(window) = response.get(field).filter(|window| !window.is_null()) else {
             continue;
         };
+        // tq-mutant M-280 wrong-fallback assumes=A-180 replaces=4 killed-by=claude_prefers_numeric_precise_utilization_and_falls_back_to_rounded
+        // | let used = window.get("utilization").and_then(Value::as_f64)
         let used = window
-            .get("utilization")
+            .get("utilization_precise")
             .and_then(Value::as_f64)
+            .or_else(|| window.get("utilization").and_then(Value::as_f64))
             .ok_or_else(|| format!("Claude {field} has no numeric utilization"))?;
         let resets_at = match window.get("resets_at") {
             None | Some(Value::Null) => None,

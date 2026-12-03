@@ -418,8 +418,14 @@ impl crate::engine::Vigil {
         let mut registration = self.register_call(&covered, plan.orchestrator, plan.window.interval_s).ok();
         let finish = async {
             // ↳ CLAIM(usage-keepalive-entry)
-            let mut usage_advice = self.refresh_usage(budget_end).await;
-            let usage_due = self.next_usage_due();
+            // tq-mutant M-279 condition assumes=A-179 killed-by=keepalive_skips_entry_poll_for_a_previously_fired_watch
+            // | let already_finished = false;
+            let already_finished = covered.iter().any(|id| self.load_watch(id).is_ok_and(|watch| watch.wakes_wait()));
+            let (mut usage_advice, usage_due) = if already_finished {
+                (Vec::new(), self.clock.now())
+            } else {
+                (self.refresh_usage(budget_end).await, self.next_usage_due())
+            };
             let mut call = self.sense(&mut covered, request.session, &mut registration, (budget_end, usage_due), progress, &plan).await?;
             usage_advice.append(&mut call.usage_notices);
             let answer = self.keepalive_envelope(&covered, &call, &plan, waited_secs(started.elapsed()))?;
@@ -438,7 +444,7 @@ impl crate::engine::Vigil {
             // ↳ CLAIM(verdict-transition)
             usage_advice.extend(self.forecast_transitions(&covered.iter().map(ToString::to_string).collect::<Vec<_>>()));
             // ↳ CLAIM(context-agent-delivery): the next expected return is this call's planned window.
-            usage_advice.extend(self.context_transitions(max_s));
+            usage_advice.extend(self.context_transitions(max_s).await);
             answer.1.usage_advice = usage_advice;
             Ok(answer)
         };

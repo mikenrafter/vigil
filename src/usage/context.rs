@@ -34,8 +34,10 @@ use super::session_burn::{codex_transcripts, record_time};
 use crate::{
     advisory_eval::{Advice, AdviceKind},
     cache::{MAX_TRANSCRIPT_LINE_BYTES, TRANSCRIPT_TAIL_BYTES, Ttl, claude_context, find_session_transcript, read_tail},
-    clock::Timestamp,
+    clock::{Clock, Timestamp},
+    config::ContextSources,
     engine::Vigil,
+    store::Store,
     watch::{FireRule, WatchStatus},
 };
 
@@ -181,7 +183,44 @@ struct SessionState {
     run_refs: BTreeSet<String>,
 }
 
+/// The files and caller identity needed to read context and claim crossings.
+struct ContextReader {
+    store: Store,
+    clock: std::sync::Arc<dyn Clock>,
+    sources: ContextSources,
+    claude_projects_dir: Option<PathBuf>,
+    claude_session_id: Option<String>,
+}
+
 impl Vigil {
+    fn context_reader(&self) -> ContextReader {
+        ContextReader {
+            store: self.store.clone(),
+            clock: self.clock.clone(),
+            sources: self.config.context.clone(),
+            claude_projects_dir: self.config.claude_projects_dir.clone(),
+            claude_session_id: self.agent.claude_session_id.clone(),
+        }
+    }
+
+    pub(crate) async fn context_transitions(&self, interval_s: u64) -> Vec<Advice> {
+        let reader = self.context_reader();
+        // tq-mutant M-282 wrong-fallback assumes=A-182 replaces=6 killed-by=a_context_ledger_wait_releases_the_async_worker
+        // | reader.context_transitions(interval_s)
+        match tokio::task::spawn_blocking(move || reader.context_transitions(interval_s)).await {
+            Ok(advice) => advice,
+            Err(error) => vec![failure_advice(
+                "ledger", "unavailable", &format!("context crossing worker failed ({error})"), self.clock.now(),
+            )],
+        }
+    }
+
+    pub(crate) fn context_snapshot(&self) -> Option<(Vec<Value>, Vec<Advice>)> {
+        self.context_reader().context_snapshot()
+    }
+}
+
+impl ContextReader {
     /// Live holds and the `(label, run)` pairs of their open items.
     /// `None` when no hold is live. Reads only vigil's own watch files.
     fn live_runs(&self, now: Timestamp) -> Option<LiveHolds> {
@@ -216,10 +255,10 @@ impl Vigil {
 
     /// The caller's own sessions, from the identity environment.
     fn own_targets(&self) -> Vec<Target> {
-        let sources = &self.config.context;
+        let sources = &self.sources;
         let mut targets = Vec::new();
-        if let Some(id) = self.agent.claude_session_id.as_deref() {
-            let path = self.config.claude_projects_dir.as_deref().and_then(|dir| find_session_transcript(dir, id));
+        if let Some(id) = self.claude_session_id.as_deref() {
+            let path = self.claude_projects_dir.as_deref().and_then(|dir| find_session_transcript(dir, id));
             let source = path
                 .map(|path| Source::Claude { path, sidechain: false })
                 .ok_or(("unknown", "context unknown (no Claude transcript for this session)".to_owned()));
@@ -254,7 +293,7 @@ impl Vigil {
     /// usage_context_e2e delegated_t3_run_and_child_thread_resolve_to_one_native_transcript,
     /// unrecognised_context_and_an_unresolved_run_have_distinct_diagnostics].
     fn resolve_run(&self, run: &str, own_claude: Option<&Path>) -> Result<(String, Source), String> {
-        let sources = &self.config.context;
+        let sources = &self.sources;
         // (matched id is exact, native session id, source)
         let mut candidates: Vec<(bool, Resolved)> = Vec::new();
         let matches = |name: &str| (name == run || name.starts_with(run)).then_some(name == run);
@@ -327,7 +366,7 @@ impl Vigil {
 
     /// The transcript of a provider-native session id.
     fn native_source(&self, db: &Path, binding: &NativeRef) -> Result<Source, String> {
-        let sources = &self.config.context;
+        let sources = &self.sources;
         let provider = binding.provider.to_ascii_lowercase();
         let native = binding.id.as_str();
         if provider.contains("codex") {
@@ -339,7 +378,7 @@ impl Vigil {
                 .map(|(_, _, path)| Source::Codex(path))
                 .ok_or_else(|| format!("no Codex rollout for {native}"))
         } else if provider.contains("claude") {
-            let dir = self.config.claude_projects_dir.as_deref().ok_or("no Claude projects directory")?;
+            let dir = self.claude_projects_dir.as_deref().ok_or("no Claude projects directory")?;
             find_session_transcript(dir, native)
                 .map(|path| Source::Claude { path, sidechain: false })
                 .ok_or_else(|| format!("no Claude transcript for {native}"))
@@ -405,7 +444,7 @@ impl Vigil {
 
     /// The threshold overrides, or why `context.toml` could not be used.
     fn context_overrides(&self) -> Result<Overrides, String> {
-        let Some(path) = self.config.context.thresholds_file.as_deref() else { return Ok(Overrides::new()) };
+        let Some(path) = self.sources.thresholds_file.as_deref() else { return Ok(Overrides::new()) };
         let mut text = String::new();
         match std::fs::File::open(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Overrides::new()),
@@ -426,7 +465,7 @@ impl Vigil {
     /// claude_latest_input_crosses_notice_and_advice_on_both_agent_surfaces,
     /// threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate,
     /// cache_expiry_follows_the_last_write_and_the_keepalive_window].
-    pub(crate) fn context_transitions(&self, interval_s: u64) -> Vec<Advice> {
+    fn context_transitions(&self, interval_s: u64) -> Vec<Advice> {
         if self.live_runs(self.clock.now()).is_none() {
             return Vec::new();
         }
@@ -529,7 +568,7 @@ impl Vigil {
     /// the advice of every tier the session is at or above now. A snapshot:
     /// it neither consumes nor re-arms a keepalive crossing. `None` when no
     /// hold is live (the report keeps its idle shape).
-    pub(crate) fn context_snapshot(&self) -> Option<(Vec<Value>, Vec<Advice>)> {
+    fn context_snapshot(&self) -> Option<(Vec<Value>, Vec<Advice>)> {
         let now = self.clock.now();
         let live = self.live_runs(now)?;
         let readings = self.context_readings(&live.runs);
@@ -586,7 +625,12 @@ impl Vigil {
 fn tiers_of(measured: &Measured, overrides: &Overrides) -> Tiers {
     // CLAIM(context-antigravity-harness): every Antigravity session, whatever its model, gets the 100k fresh-agent tier and the 240 s cache clock; Claude's tiers apply only in Claude Code [spec ruling 1; usage_context_e2e a_claude_model_on_antigravity_gets_the_fresh_agent_rule_not_the_claude_tiers, neon_uses_latest_db_context_and_names_the_fresh_agent_rule]
     let defaults = match measured.harness {
-        Harness::Claude => Tiers { notice: Some(CLAUDE_NOTICE_TOKENS), advise: Some(CLAUDE_ADVISE_TOKENS) },
+        // tq-mutant M-281 condition assumes=A-181 replaces=4 killed-by=claude_short_context_models_require_an_explicit_threshold
+        // | Harness::Claude => Tiers { notice: Some(CLAUDE_NOTICE_TOKENS), advise: Some(CLAUDE_ADVISE_TOKENS) },
+        Harness::Claude if measured.model.as_deref().is_some_and(|model| model.ends_with("[1m]")) => {
+            Tiers { notice: Some(CLAUDE_NOTICE_TOKENS), advise: Some(CLAUDE_ADVISE_TOKENS) }
+        }
+        Harness::Claude => Tiers::default(),
         // CLAIM(context-codex-window): Codex advises at 80% of the session's recorded model window, with no tier when no window is recorded [slice 7 contract "Thresholds"; usage_context_e2e codex_uses_last_token_count_and_each_recorded_context_window]
         // ↳ CLAIM(context-codex-window)
         // tq-mutant M-222 wrong-constant assumes=A-122 replaces=1 killed-by=codex_uses_last_token_count_and_each_recorded_context_window
@@ -1104,6 +1148,6 @@ mod tests {
             watch_id: Some(watch), ..KeepaliveRequest::default()
         }), release);
         let ids: Vec<_> = envelope.unwrap().advice.unwrap_or_default().into_iter().map(|row| row.id).collect();
-        assert_eq!(ids, ["context-context-wait:notice"]);
+        assert_eq!(ids, ["context:context-wait:notice"]);
     }
 }

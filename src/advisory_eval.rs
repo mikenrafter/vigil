@@ -194,7 +194,26 @@ pub async fn advise(
         let (index, entry) = joined.expect("advisory evaluation task panicked");
         advice[index] = Some(entry);
     }
-    advice.into_iter().map(|entry| entry.expect("every advisory slot filled")).collect()
+    let mut advice: Vec<_> = advice.into_iter().map(|entry| entry.expect("every advisory slot filled")).collect();
+    // tq-mutant M-283 drop-effect assumes=A-183 replaces=7 killed-by=advice_warns_when_a_legacy_usage_probe_is_still_configured
+    // | let _ = &mut advice;
+    if set.entries.iter().any(uses_legacy_usage_probe) {
+        advice.push(Advice::unavailable(
+            "usage-legacy-advisories",
+            "Remove usage-budget-probe advisories to use the built-in provider usage readings.",
+            clock.now(),
+        ));
+    }
+    advice
+}
+
+fn uses_legacy_usage_probe(entry: &Entry) -> bool {
+    let Entry::Ready(advisory) = entry else { return false };
+    let crate::watch::Input::Cmd { argv, .. } = &advisory.spec().probe else { return false };
+    argv.iter().any(|arg| {
+        matches!(Path::new(arg).file_name().and_then(|name| name.to_str()),
+            Some("usage-budget-probe" | "usage-budget-probe.py"))
+    })
 }
 
 #[cfg(test)]

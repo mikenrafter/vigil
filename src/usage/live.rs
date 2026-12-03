@@ -339,8 +339,8 @@ fn error_of(message: &Value) -> String {
 
 impl Vigil {
     /// CLAIM(usage-keepalive-entry): a blocking call refreshes every set-up
-    /// provider before it senses, so a call that returns on its first tick
-    /// has polled too. Each refresh is gated by [`UsageStore::refresh`]
+    /// provider before the first new tick. A watch already ready at entry
+    /// can return without polling. Each refresh is gated by [`UsageStore::refresh`]
     /// (live hold, poll interval, `credit.lock`) and bounded by the probe
     /// timeout and the call's budget. Failures are recorded, never raised
     /// [spec §2, slice 5; keepalive_polls_gemini_only_while_a_hold_is_live_and_reuses_the_poll].
