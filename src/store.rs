@@ -510,8 +510,8 @@ impl Store {
     /// S11; usage::forecast::tests::concurrent_keepalives_keep_every_verdict_and_announce_each_once,
     /// usage::forecast::tests::verdict_ledger_prunes_gone_holds_and_reads_boundedly].
     ///
-    /// Mating parts: the usage verdict ledger (`usage/forecast.rs`); the
-    /// context crossings ledger of slice 7 is meant to use it too.
+    /// Mating parts: the usage verdict ledger (`usage/forecast.rs`) and the
+    /// context crossings ledger (`usage/context.rs`).
     pub(crate) fn update_ledger<T, R>(&self, name: &str, max_bytes: u64, wait: Duration, update: impl FnOnce(&mut T) -> R) -> io::Result<Option<R>>
     where
         T: Clone + Default + PartialEq + Serialize + serde::de::DeserializeOwned,

@@ -402,11 +402,13 @@ fn window_verdict(candidate: &OpenItem, (workload, note): (f64, &str), estimate:
     }
 }
 
-/// The open items of every live hold in the state root.
+/// A hold that is pending and not past its deadline.
 fn is_live_hold(watch: &WatchFile, now: Timestamp) -> bool {
     matches!(watch.spec.fire, FireRule::Hold) && watch.status == WatchStatus::Pending && watch.deadline_at > now
 }
 
+/// The open items of every live hold in the state root whose `meta.model`
+/// names a known provider.
 fn open_items(watches: &[WatchFile], now: Timestamp) -> Vec<OpenItem> {
     watches
         .iter()
