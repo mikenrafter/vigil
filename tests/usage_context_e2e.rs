@@ -1139,3 +1139,57 @@ fn t3_prefix_checks_all_distinct_bindings_and_prefers_an_exact_id() {
         "{report}",
     );
 }
+
+#[test]
+fn caller_crossing_survives_a_hold_handoff_between_keepalive_processes() {
+    // catches: M-273 prune a caller's crossing when its original hold ends while another hold is live.
+    // reaches: when a caller crosses both tiers with two live holds, then ending its own hold leaves it eligible under the other.
+    let mut rig = ContextRig::claude();
+    rig.hold();
+    rig.identity.1 = OTHER_CODEX;
+    rig.run(&["hold", "--id", "replacement", "--orchestrator", "false"]);
+    rig.run(&["hold", "add", "replacement", "--for", "none", "--label", "work"]);
+    rig.identity.1 = CLAUDE;
+    rig.claude_turn(&rig.claude_path(), 501_000, 2, 0, 0);
+    let first = rig.tick("first-crossing", "5");
+    let notice = format!("{CLAUDE}:notice");
+    let advise = format!("{CLAUDE}:advise");
+    assert_eq!(
+        thresholds(&first),
+        vec![(notice.as_str(), Some(501_000.0)), (advise.as_str(), Some(501_000.0))]
+    );
+
+    rig.run(&["cancel", "work"]);
+    assert_eq!(reading(&rig.usage(), CLAUDE)["context_tokens"], 501_000);
+    rig.identity.1 = OTHER_CODEX;
+    rig.tick("other-caller", "5");
+    rig.identity.1 = CLAUDE;
+    let repeat = rig.tick("same-reading", "5");
+    assert_eq!(thresholds(&repeat), vec![], "{repeat}");
+}
+
+#[test]
+fn t3_task_prefixes_detect_distinct_bindings_and_prefer_full_ids() {
+    // catches: M-274 omit app-owned task IDs from prefix resolution.
+    // reaches: full_task_ids_resolve_their_bound_runs_on_a_reused_child_thread
+    let rig = ContextRig::claude();
+    let prefix = "task-distinct-child-";
+    let initial = "task-distinct-child-1";
+    let followup = "task-distinct-child-10";
+    rig.hold();
+    rig.codex_turn(101_000, 125_000);
+    rig.codex_count(OTHER_CODEX, 102_000, Some(125_000));
+    sqlite_fixture("task", &rig.t3_db(), &[initial, followup, CODEX, OTHER_CODEX]);
+    rig.add_run("initial", initial);
+    rig.add_run("followup", followup);
+    rig.add_run("ambiguous", prefix);
+
+    let report = rig.usage();
+    assert_eq!(reading(&report, CODEX)["label"], "initial", "{report}");
+    assert_eq!(reading(&report, OTHER_CODEX)["label"], "followup", "{report}");
+    assert_eq!(
+        reading(&report, prefix)["error"],
+        format!("unresolved run ({prefix}): ambiguous"),
+        "{report}"
+    );
+}
