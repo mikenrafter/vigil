@@ -51,6 +51,9 @@ const CLAUDE_ADVISE_TOKENS: u64 = 500_000;
 /// Codex: advise at this share of the recorded model window.
 const CODEX_ADVISE_PERCENT: u64 = 80;
 /// Antigravity (any model, ruling 1): advise a fresh agent.
+// ↳ CLAIM(context-antigravity-harness)
+// tq-mutant M-223 wrong-constant assumes=A-123 killed-by=neon_uses_latest_db_context_and_names_the_fresh_agent_rule
+// | const ANTIGRAVITY_ADVISE_TOKENS: u64 = CLAUDE_ADVISE_TOKENS;
 const ANTIGRAVITY_ADVISE_TOKENS: u64 = 100_000;
 const CODEX_CACHE_TTL_S: u64 = 300;
 /// The conservative edge of the measured 4–5 min Antigravity cache.
@@ -510,9 +513,6 @@ fn tiers_of(measured: &Measured, overrides: &Overrides) -> Tiers {
         // tq-mutant M-222 wrong-constant assumes=A-122 replaces=1 killed-by=codex_uses_last_token_count_and_each_recorded_context_window
         // | Harness::Codex => Tiers { notice: None, advise: Some(258_000 * CODEX_ADVISE_PERCENT / 100) },
         Harness::Codex => Tiers { notice: None, advise: measured.window.map(|window| window * CODEX_ADVISE_PERCENT / 100) },
-        // ↳ CLAIM(context-antigravity-harness)
-        // tq-mutant M-223 wrong-constant assumes=A-123 killed-by=neon_uses_latest_db_context_and_names_the_fresh_agent_rule
-        // | Harness::Antigravity => Tiers { notice: None, advise: Some(CLAUDE_ADVISE_TOKENS) },
         // ↳ CLAIM(context-antigravity-harness)
         // tq-mutant M-233 condition assumes=A-133 killed-by=a_claude_model_on_antigravity_gets_the_fresh_agent_rule_not_the_claude_tiers
         // | Harness::Antigravity => if measured.model.as_deref().is_some_and(|model| model.starts_with("claude")) { Tiers { notice: Some(CLAUDE_NOTICE_TOKENS), advise: Some(CLAUDE_ADVISE_TOKENS) } } else { Tiers { notice: None, advise: Some(ANTIGRAVITY_ADVISE_TOKENS) } },
