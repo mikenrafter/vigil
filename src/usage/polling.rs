@@ -911,7 +911,7 @@ impl UsageSnapshot {
             };
             // ↳ CLAIM(unpublished-refresh-unknown)
             // tq-mutant M-246 drop-effect assumes=A-146 killed-by=a_refresh_that_cannot_publish_masks_the_provider
-            // | let unpublished = None::<&UnpublishedRefresh>;
+            // | let unpublished: Option<&UnpublishedRefresh> = None;
             let unpublished = state.unpublished(Account { provider: account.provider, id: &account.id });
             if account.windows.is_empty() {
                 let reason = unpublished.map(|mark| mark.error.clone()).or_else(|| account.outage.as_ref().map(|outage| outage.error.clone()));

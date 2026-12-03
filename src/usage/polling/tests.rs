@@ -235,7 +235,7 @@ async fn history_keeps_two_instances_per_provider_account_and_window() {
 async fn refresh_opens_at_two_hundred_forty_seconds() {
     // why: R2 shares one completed poll between callers on the same root.
     // proves: CLAIM(account-poll-cadence)
-    // catches: M-116 use a strict greater-than comparison at the 240-second boundary.
+    // catches: M-116 keep the next-due time set at the 240-second boundary.
     // reaches: when the poll ages from 239 to 240 seconds, then another caller may refresh.
     let env = environment();
     active(&env).await;
@@ -382,7 +382,7 @@ async fn race_worker(root: &Path, role: &str) {
 async fn contending_processes_share_the_credit_lock_and_persist_one_sample() {
     // why: R2 needs serialization across OS processes through the existing credit.lock.
     // proves: CLAIM(shared-usage-lock)
-    // catches: M-119 perform the refresh without taking the existing credit lock.
+    // catches: M-119 start the probe before the locked cadence check.
     // reaches: when the contender encounters A inside its probe, then only A's sample is committed.
     if let Some(root) = std::env::var_os("VIGIL_USAGE_TEST_RACE_ROOT") {
         race_worker(

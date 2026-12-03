@@ -245,7 +245,8 @@ async fn r2_contention_at_the_usage_wake_lets_a_live_sample_expire() {
     assert_eq!(current(), Some(60.0));
     assert!(!calls.exists());
 
-    let mut due = at.plus_secs(1);
+    let mut due = env.vigil.next_usage_due();
+    assert_eq!(due, at.plus_secs(1), "wake when the existing sample's account is due");
     let credit_lock = crate::store::Store::new(&root).try_lock_credit().unwrap().unwrap();
     clock.set(at.plus_secs(1));
     env.vigil.refresh_usage_when_due(&mut due, budget).await;

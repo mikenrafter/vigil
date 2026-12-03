@@ -192,6 +192,8 @@ impl CreditProbe for SystemCreditProbe {
                 Some(state) => state,
                 None => match &self.projects_dir {
                     Some(dir) => transcript_credit_state(dir, now),
+                    // tq-mutant M-257 wrong-fallback assumes=A-157 killed-by=when_neither_usage_nor_the_transcripts_can_answer_the_state_is_unknown_not_off,an_unknown_check_has_a_null_on_credits_on_the_wire
+                    // | None => CreditState { on_credits: Some(false), ..CreditState::unknown(CreditSource::Transcripts) },
                     None => CreditState::unknown(CreditSource::Transcripts),
                 },
             }
@@ -665,6 +667,7 @@ mod tests {
         //      readable but empty projects dir is evidence of nothing
         //      shifting: Some(false).
         // proves: CLAIM(S5)
+        // catches: M-257 report off when no transcripts are configured.
         let dir = tempfile::tempdir().unwrap();
         let empty = tempfile::tempdir().unwrap();
         let control = probe(dir.path(), empty.path()).check(spec_instant()).await;
@@ -685,6 +688,7 @@ mod tests {
         //      Use the production probe's unavailable-source answer, so a stub
         //      that falsely reports off fails this wire assertion too.
         // proves: CLAIM(S5), CLAIM(S9)
+        // catches: M-257 serialize off as the credit verdict when no transcripts are configured.
         let dir = tempfile::tempdir().unwrap();
         let state = SystemCreditProbe { state_root: dir.path().join("missing"), projects_dir: None, publication_failures: PublicationFailures::default() }.check(spec_instant()).await;
         let check = CreditCheck { at: at("2026-10-29T14:07:11Z"), source: state.source, on_credits: state.on_credits };

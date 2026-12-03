@@ -415,8 +415,8 @@ impl Vigil {
         let due = self.usage_store().next_due(accounts, now)
             .unwrap_or_else(|| now.plus_secs(POLL_INTERVAL_S.unsigned_abs()));
         // tq-mutant M-253 wrong-constant assumes=A-153 killed-by=r2_contention_at_the_usage_wake_lets_a_live_sample_expire
-        // | due.max(now.plus_secs(POLL_INTERVAL_S.unsigned_abs()))
-        due.max(now.plus_secs(1))
+        // | if due <= now { now.plus_secs(POLL_INTERVAL_S.unsigned_abs()) } else { due }
+        if due <= now { now.plus_secs(1) } else { due }
     }
 
     /// CLAIM(usage-keepalive-cadence) ↳ refresh when the next account is due,

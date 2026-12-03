@@ -1427,6 +1427,7 @@ fn two_real_processes_race_for_one_credit_change_and_the_lock_covers_hook_and_st
     //      At the end exactly one process reports the change, B expires with
     //      no events, the hook ran once, and the file says on.
     // proves: CLAIM(N1), CLAIM(S9)
+    // catches: M-258 release credit.lock before publishing the credit verdict.
     let sandbox = auto_sandbox(false);
     seed_claude_usage(&sandbox, 100.0);
     assert!(create_with(&sandbox, "a", serde_json::json!({})).status.success());

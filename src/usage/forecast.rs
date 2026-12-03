@@ -441,7 +441,7 @@ impl Vigil {
     /// Rows and history come from one load (CLAIM(one-usage-snapshot)).
     fn verdicts(&self, usage: &UsageSnapshot, items: &[OpenItem], candidates: &[&OpenItem], now: Timestamp) -> Vec<WindowCall> {
         // ↳ CLAIM(forecast-availability)
-        // tq-mutant M-247 wrong-argument assumes=A-147 killed-by=dispatch_ignores_a_provider_that_can_no_longer_be_polled
+        // tq-mutant M-247 wrong-fallback assumes=A-147 killed-by=dispatch_ignores_a_provider_that_can_no_longer_be_polled
         // | let rows = usage.rows(now);
         let rows = self.usage_rows_from(usage, now);
         let mut calls = Vec::new();

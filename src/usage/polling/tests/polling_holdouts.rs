@@ -4,7 +4,7 @@ use super::*;
 async fn a_failed_attempt_uses_the_same_shared_poll_interval() {
     // why: R1 applies the shared rate limit to provider errors during an outage.
     // proves: CLAIM(account-poll-cadence), CLAIM(failure-is-unknown)
-    // catches: M-123 advance the shared poll timestamp only when a probe succeeds.
+    // catches: M-123 ignore the committed attempt time while a provider is in an outage.
     // reaches: when the first poll fails, then another caller must still wait until the next interval.
     let env = environment();
     active(&env).await;
