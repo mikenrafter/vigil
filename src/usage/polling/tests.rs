@@ -803,3 +803,51 @@ async fn r3_unreadable_state_keeps_local_poll_cadence() {
     let retried = usage.refresh(ACCOUNT, due, probe).await.is_err();
     assert_eq!((scheduled, skipped, retried, calls.get()), (Some(due), Some(None), true, 2));
 }
+
+#[tokio::test]
+// why: restoring a snapshot after a failed publication must preserve the writer's mask, warning and cadence.
+// catches: M-261 treat an unreadable baseline as a decoded state without the account.
+// reaches: when state reads recover before writes, then the last committed sample stays masked in the writer.
+async fn r4_read_recovery_alone_does_not_supersede_failed_publication() {
+    let env = environment();
+    active(&env).await;
+    let root = env.root();
+    let path = root.join("usage-state.json");
+    let hidden = root.join("last-committed-state");
+    let store = Store::new(&root);
+    let first = spec_instant();
+    let failed_at = first.plus_secs(240);
+    let now = failed_at.plus_secs(1);
+    let reset = first.plus_secs(18_000);
+    let committed = UsageStore::new(store.clone());
+    committed
+        .refresh(ACCOUNT, first, || ready(payload(SHORT, first, 55.0, reset)))
+        .await
+        .unwrap();
+
+    // Restore the same committed bytes after a read failure. The injected
+    // replacement failure persists throughout.
+    fs::rename(&path, &hidden).unwrap();
+    fs::create_dir(&path).unwrap();
+    let failures = env.vigil.usage_unpublished.clone();
+    let faults = FaultPlan::parse("credit@rename:13:all:usage-state.json").unwrap();
+    let writer = UsageStore::with_failures(store.with_faults(faults.clone()), failures);
+    assert!(writer.refresh(ACCOUNT, failed_at, || ready(Err("poll failed".into()))).await.is_err());
+    assert_eq!(faults.injected(crate::fault::WriteKind::CreditState, crate::fault::Stage::Rename), 2);
+    let warning = || env.vigil.usage_advice().iter().any(|row| row.id == "usage-state-unwritable");
+    assert!(warning());
+    assert_eq!(writer.next_due(std::iter::once(ACCOUNT), now), Some(first.plus_secs(480)));
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&hidden, &path).unwrap();
+    assert_eq!(used(committed.read(ACCOUNT, &SHORT, now)), Ok(55.0));
+
+    let due = writer.next_due(std::iter::once(ACCOUNT), now);
+    let masked = matches!(writer.read(ACCOUNT, &SHORT, now), Reading::Unknown(_));
+    let shown = warning();
+    let probes = Cell::new(0);
+    let _ = writer.refresh(ACCOUNT, now, || {
+        probes.set(probes.get() + 1);
+        ready(Err("poll failed".into()))
+    }).await;
+    assert_eq!((due, masked, shown, probes.get()), (Some(first.plus_secs(480)), true, true, 0));
+}
