@@ -167,3 +167,4 @@ fn exhaustion(instance: &[WindowSample], rate: f32) -> Option<Timestamp> {
 mod tests;
 
 mod polling;
+mod session_burn;
