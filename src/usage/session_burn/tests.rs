@@ -249,3 +249,6 @@ fn an_open_hold_past_its_p80_does_not_keep_a_quiet_session_live() {
     let result = attribute_sessions(dir.path(), burn_window(Provider::Claude), &holds, now);
     assert_eq!((result.sessions, result.background_pct_per_hour), (vec![], 16.0));
 }
+
+#[path = "session_burn_holdouts.rs"]
+mod session_burn_holdouts;

@@ -169,6 +169,8 @@ fn is_live(written_s_ago: i64, session_id: &str, holds: &[SessionHold<'_>], now:
     // | let recently_written = true;
     let recently_written = written_s_ago <= ACTIVE_WRITE_S;
     // CLAIM(quiet-open-session): a quiet session counts only while an open hold on it is younger than its P80 [spec R9; session_burn::tests::lookback_and_recent_activity_use_separate_clocks, session_burn::tests::an_open_hold_past_its_p80_does_not_keep_a_quiet_session_live]
+    // tq-mutant M-142 skip-branch assumes=A-42 killed-by=ended_hold_cannot_extend_quiet_session_liveness
+    // | let held_within_p80 = holds.iter().filter(|hold| hold.session_id == session_id).any(|hold| {
     let held_within_p80 = holds.iter().filter(|hold| hold.session_id == session_id && hold.ended_at.is_none()).any(|hold| {
         let p80_s = hold.p80_s.map_or(0, |p80_s| i64::try_from(p80_s).unwrap_or(i64::MAX));
         // ↳ CLAIM(quiet-open-session)
@@ -227,6 +229,13 @@ fn is_uuid(text: &str) -> bool {
 fn tokens_in_lookback(provider: Provider, tail: &[u8], now: Timestamp) -> u64 {
     tail.split(|&byte| byte == b'\n')
         .filter(|line| !line.is_empty() && line.len() <= MAX_TRANSCRIPT_LINE_BYTES)
+        // CLAIM(transcript-append-boundary): a torn JSONL append leaves earlier complete records usable
+        // [appended_codex_record_counts_once_after_completion].
+        // tq-mutant M-141 wrong-fallback assumes=A-41 replaces=1 killed-by=appended_codex_record_counts_once_after_completion
+        // | .map(serde_json::from_slice::<Value>)
+        // | .collect::<Result<Vec<_>, _>>()
+        // | .unwrap_or_default()
+        // | .into_iter()
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
         .filter_map(|record| {
             let at = record_time(&record)?;
