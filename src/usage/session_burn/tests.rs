@@ -227,3 +227,25 @@ fn attribution_skips_stale_files_and_reads_only_the_tail() {
         "{recent_bytes} bytes read from the large transcript",
     );
 }
+
+#[test]
+fn an_open_hold_past_its_p80_does_not_keep_a_quiet_session_live() {
+    // why: R9 floor. A crashed or forgotten agent leaves its hold open; once
+    //      the hold has reached its P80 and the transcript is quiet, the
+    //      session must stop pinning the rate. A closed hold never counts.
+    // proves: CLAIM(quiet-open-session)
+    // catches: M-140 keep an open hold live regardless of its P80.
+    // reaches: when a quiet transcript's only open hold is as old as its P80, then that session contributes nothing.
+    let dir = tempfile::tempdir().unwrap();
+    let now = now();
+    let usage = |id, at| claude_usage(id, at, json!({"input_tokens": 25}));
+    claude_transcript(dir.path(), ALPHA, now.minus_secs(380), &[usage(ALPHA, now.minus_secs(380))]);
+    claude_transcript(dir.path(), BETA, now.minus_secs(380), &[usage(BETA, now.minus_secs(380))]);
+    let holds = [
+        SessionHold { session_id: ALPHA, added_at: now.minus_secs(600), p80_s: Some(600), ended_at: None },
+        SessionHold { session_id: BETA, added_at: now.minus_secs(475), p80_s: Some(600), ended_at: Some(now.minus_secs(400)) },
+    ];
+
+    let result = attribute_sessions(dir.path(), burn_window(Provider::Claude), &holds, now);
+    assert_eq!((result.sessions, result.background_pct_per_hour), (vec![], 16.0));
+}
