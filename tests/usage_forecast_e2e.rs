@@ -406,3 +406,73 @@ fn advice_compares_against_p80_only_after_the_open_items_p50_has_elapsed() {
     // 3000 - 900 = 2100 s remain and the same quota can no longer fit.
     assert_eq!((verdicts(&before), verdicts(&after)), (0, 1), "{before} / {after}");
 }
+
+#[test]
+fn an_exhausted_window_never_fits() {
+    // why: at 0% left the fitted burn is zero, so no exhaustion is projected and a run reads as fitting.
+    // proves: CLAIM(exhausted-window)
+    // catches: M-242 forecast burn and interval on a used-up window.
+    // reaches: when repeated samples or the first sample show 100% used, then a 60 s run does not fit.
+    let rig = ForecastRig::new();
+    rig.hold("work");
+    rig.seed(&[(-240, 100), (0, 100)]);
+    let repeated = rig.add("work", "repeated", 60, 120, &[]);
+    rig.run(&["hold", "done", "work", "repeated"]);
+    rig.seed(&[(0, 100)]);
+    let first = rig.add("work", "first", 60, 120, &[]);
+    assert_eq!(
+        (does_not_fit(&dispatch_lines(&repeated)), does_not_fit(&dispatch_lines(&first))),
+        (true, true),
+        "repeated {repeated}; first {first}",
+    );
+}
+
+#[test]
+fn dispatch_ignores_a_provider_that_can_no_longer_be_polled() {
+    // why: reporting shows a Claude row without a token as unknown, but dispatch still forecast from its stored number.
+    // proves: CLAIM(forecast-availability)
+    // catches: M-247 forecast from the raw store without the provider availability check.
+    // reaches: when Claude is set up without a token over a fresh low row, then usage and hold add agree it is unknown.
+    let rig = ForecastRig::new();
+    rig.hold("work");
+    rig.seed(&[(-240, 84), (0, 86)]);
+    let mut state: Value = serde_json::from_slice(&fs::read(rig.usage_state()).unwrap()).unwrap();
+    state["accounts"][0]["provider"] = json!("claude");
+    rig.save_usage(&state);
+    fs::create_dir_all(rig.sandbox.home().join(".claude")).unwrap();
+    let usage = rig.run(&["usage", "--json"]);
+    let added = rig.run(&[
+        "hold", "add", "work", "--for", "none", "--label", "claude-run",
+        "--meta", "p50=2400", "--meta", "p80=3600", "--meta", "model=claude-opus-5",
+    ]);
+    assert_eq!(
+        (&usage["windows"][0]["remaining_pct"], dispatch_lines(&added).len()),
+        (&Value::Null, 0),
+        "usage {usage}; added {added}",
+    );
+}
+
+#[test]
+fn an_overdue_item_does_not_count_its_plan_and_is_named() {
+    // why: a crashed item past its P80 adds no seconds itself but still added its linked plan's tasks.
+    // proves: CLAIM(overdue-plan-eligibility)
+    // catches: M-249 count the plan of an item past its last estimate.
+    // reaches: when a stale item links a 10000 s plan, then a 600 s dispatch fits and names the overdue item.
+    let rig = ForecastRig::new();
+    rig.hold("crashed");
+    rig.hold("dispatch");
+    let plan = rig.write_plan("orphan", 10_000);
+    rig.add("crashed", "stuck", 180, 1000, &["--meta", &plan]);
+    let path = rig.sandbox.state_root().join("watches/crashed.json");
+    let mut watch: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    watch["items"][0]["added_at"] = json!(rig.stamp(-5000));
+    fs::write(&path, watch.to_string()).unwrap();
+    rig.seed(&[(-240, 84), (0, 86)]);
+    let added = rig.add("dispatch", "next", 600, 1200, &[]);
+    let lines = dispatch_lines(&added);
+    assert_eq!(
+        (fits(&lines), lines.first().is_some_and(|line| line.contains("overdue") && line.contains("stuck"))),
+        (true, true),
+        "{added}",
+    );
+}

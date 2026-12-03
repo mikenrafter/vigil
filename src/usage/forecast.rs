@@ -494,3 +494,6 @@ impl Vigil {
         announced
     }
 }
+
+#[cfg(test)]
+mod tests;
