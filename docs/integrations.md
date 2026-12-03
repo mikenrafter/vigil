@@ -60,9 +60,11 @@ stores the latest samples in `<root>/usage-state.json`:
 
 - Claude, when `$HOME/.claude/.credentials.json` holds an OAuth access
   token: the OAuth usage endpoint through `curl`. The token goes to curl on
-  stdin, never on its command line. When `$HOME/.claude` exists but has no
-  usable token, vigil does not poll Claude, and `vigil usage` and advice show
-  Claude as `unknown` with the reason.
+  stdin, never on its command line. When `$HOME/.claude` exists, or vigil
+  runs inside a Claude Code session (`CLAUDE_CODE_SESSION_ID` is set), but
+  there is no usable token, vigil does not poll Claude. `vigil usage` and
+  advice then show Claude's 5-hour and weekly windows as `unknown` with the
+  reason.
 - Codex, when `codex` is on `PATH`: one `codex app-server` exchange.
 - Gemini, when `agy` is on `PATH`: `agy --print /usage`.
 

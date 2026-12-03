@@ -43,6 +43,19 @@ pub(crate) enum Provider {
     Gemini,
 }
 
+impl Provider {
+    /// The windows every account of this provider has, before any poll
+    /// says so: Claude's 5-hour and weekly windows, the two `decode_claude`
+    /// maps [CLAIM(claude-window-mapping)]. Empty for a provider whose
+    /// windows only its replies tell (Codex, Gemini).
+    pub(crate) fn known_windows(self) -> Vec<Window> {
+        match self {
+            Provider::Claude => vec![Window::Rolling(300), Window::Rolling(10_080)],
+            Provider::Codex | Provider::Gemini => Vec::new(),
+        }
+    }
+}
+
 /// A provider window: rolling windows by length in minutes, anything the
 /// decoder cannot place by length under the provider's own label.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

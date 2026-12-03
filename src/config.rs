@@ -61,6 +61,10 @@ pub struct Config {
     /// `HOME`: the usage probe reads `.claude/.credentials.json` under it;
     /// `None` polls no Claude usage.
     pub home: Option<PathBuf>,
+    /// `CLAUDE_CODE_SESSION_ID` is set: vigil runs inside a Claude Code
+    /// session, so Claude counts as set up on this host even without
+    /// `$HOME/.claude`.
+    pub claude_session: bool,
     /// `VIGIL_CLAUDE_USAGE_URL`, default the Claude OAuth usage endpoint. A
     /// test seam: the token goes wherever this points.
     pub claude_usage_url: String,
@@ -113,6 +117,10 @@ impl Config {
             health_timeout: Duration::from_secs(2),
             claude_projects_dir,
             home: non_empty("HOME").map(PathBuf::from),
+            // ↳ CLAIM(usable-setup-only)
+            // tq-mutant M-188 constant-result assumes=A-88 killed-by=only_providers_set_up_on_this_host_are_polled
+            // | claude_session: false,
+            claude_session: non_empty("CLAUDE_CODE_SESSION_ID").is_some(),
             claude_usage_url: non_empty("VIGIL_CLAUDE_USAGE_URL").unwrap_or_else(|| crate::usage::live::DEFAULT_CLAUDE_USAGE_URL.to_string()),
             on_credit_change: non_empty("VIGIL_ON_CREDIT_CHANGE"),
             credit_check_every: DEFAULT_CREDIT_CHECK_EVERY,

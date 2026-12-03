@@ -86,9 +86,10 @@ fn status(row: &UsageRow) -> String {
 impl Vigil {
     /// CLAIM(unusable-provider-row): the stored rows, and for each provider
     /// set up on this host that cannot be polled (Claude without a token)
-    /// its reason in place of any stored reading, or as one row of its own
-    /// when nothing is stored, so it is never left out and never shows a
-    /// number it can no longer refresh [spec R1, holdout guidance G1;
+    /// its reason in place of any stored reading, or, when nothing is
+    /// stored, as one row per window the provider is known to have (one
+    /// `window: null` row when vigil does not know its windows), so it is
+    /// never left out and never shows a number it can no longer refresh [spec R1, holdout guidance G1;
     /// a_set_up_provider_without_credentials_is_a_row_with_its_reason].
     fn usage_rows(&self) -> Vec<UsageRow> {
         let mut rows = UsageStore::new(self.store.clone()).rows(self.clock.now());
@@ -106,12 +107,17 @@ impl Vigil {
             // tq-mutant M-177 condition assumes=A-77 killed-by=a_set_up_provider_without_credentials_is_a_row_with_its_reason
             // | if false {
             if !stored {
-                rows.push(UsageRow {
+                let known = provider.known_windows();
+                // ↳ CLAIM(unusable-provider-row)
+                // tq-mutant M-187 condition assumes=A-87 killed-by=a_set_up_provider_without_credentials_is_a_row_with_its_reason
+                // | let windows: Vec<Option<Window>> = if true { vec![None] } else { known.into_iter().map(Some).collect() };
+                let windows: Vec<Option<Window>> = if known.is_empty() { vec![None] } else { known.into_iter().map(Some).collect() };
+                rows.extend(windows.into_iter().map(|window| UsageRow {
                     provider: Some(provider),
                     account: Some(DEFAULT_ACCOUNT.to_owned()),
-                    window: None,
-                    reading: Reading::Unknown(reason),
-                });
+                    window,
+                    reading: Reading::Unknown(reason.clone()),
+                }));
             }
         }
         rows

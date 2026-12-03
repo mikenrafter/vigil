@@ -37,6 +37,7 @@ pub fn default_config() -> Config {
         health_timeout: Duration::from_secs(2),
         claude_projects_dir: None,
         home: None,
+        claude_session: false,
         claude_usage_url: "http://127.0.0.1:9/usage".into(),
         on_credit_change: None,
         credit_check_every: Duration::from_secs(240),

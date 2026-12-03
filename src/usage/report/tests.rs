@@ -14,7 +14,10 @@ async fn a_set_up_provider_without_credentials_is_a_row_with_its_reason() {
     //      still show it, with the reason, and a number stored while it still
     //      had a token must give way to that reason.
     // proves: CLAIM(unusable-provider-row), CLAIM(usable-setup-only)
-    // catches: M-177 leave out a set-up provider that has nothing stored; M-178 keep a stored number for a provider that can no longer be polled.
+    //      With nothing stored, Claude shows one row per window it is known
+    //      to have (5-hour and weekly), not one row with no window
+    //      (orchestrator ruling G1b).
+    // catches: M-177 leave out a set-up provider that has nothing stored; M-178 keep a stored number for a provider that can no longer be polled; M-187 show an unusable provider with known windows as one row with no window.
     // reaches: when nothing is stored, a live call refreshes, and then a fresh Claude reading is stored, then every read shows the token error and curl never runs.
     let home = tempfile::tempdir().unwrap();
     write_file(&home.path().join(".claude/.credentials.json"), r#"{"claudeAiOauth": {"subscriptionType": "max"}}"#);
@@ -41,18 +44,23 @@ async fn a_set_up_provider_without_credentials_is_a_row_with_its_reason() {
         (nothing_stored, env.vigil.usage_report(), curl_log.exists()),
         (
             (
-                json!({"windows": [{"provider": "claude", "account": "default", "window": null, "remaining_pct": null, "resets_at": null, "error": reason}]}),
-                vec![Advice {
-                    id: "usage-claude-default-usage".into(),
-                    kind: AdviceKind::Unavailable,
-                    message: format!("claude default usage: unknown ({reason})"),
-                    checked_at: spec_instant(),
-                    value: None,
-                    resets_at: None,
-                    resets_error: None,
-                    window: Some("usage".into()),
-                    unit: None,
-                }],
+                json!({"windows": [
+                    {"provider": "claude", "account": "default", "window": {"rolling": 300}, "remaining_pct": null, "resets_at": null, "error": reason},
+                    {"provider": "claude", "account": "default", "window": {"rolling": 10080}, "remaining_pct": null, "resets_at": null, "error": reason},
+                ]}),
+                ["5h", "7d"]
+                    .map(|window| Advice {
+                        id: format!("usage-claude-default-{window}"),
+                        kind: AdviceKind::Unavailable,
+                        message: format!("claude default {window}: unknown ({reason})"),
+                        checked_at: spec_instant(),
+                        value: None,
+                        resets_at: None,
+                        resets_error: None,
+                        window: Some(window.into()),
+                        unit: None,
+                    })
+                    .to_vec(),
             ),
             json!({"windows": [{"provider": "claude", "account": "default", "window": {"rolling": 300}, "remaining_pct": null, "resets_at": null, "error": reason}]}),
             false,

@@ -18,6 +18,7 @@ fn probes(home: Option<&std::path::Path>, path: Option<&std::path::Path>, url: &
     LiveProbes {
         home: home.map(std::path::Path::to_path_buf),
         path: path.map(|dir| dir.display().to_string()),
+        claude_session: false,
         claude_url: url.to_owned(),
     }
 }
@@ -32,9 +33,12 @@ fn only_providers_set_up_on_this_host_are_polled() {
     // why: a host or test without credentials or tools must start nothing;
     //      the unit-test engine relies on it (no HOME, no PATH: no probe).
     //      Claude set up without a token is listed with its reason but never
-    //      polled (holdout guidance G1).
+    //      polled (holdout guidance G1). Running inside a Claude Code session
+    //      (`CLAUDE_CODE_SESSION_ID`, read through the real config) sets
+    //      Claude up even with no `~/.claude` and even with no HOME
+    //      (orchestrator ruling G1a).
     // proves: CLAIM(usage-keepalive-entry), CLAIM(usable-setup-only)
-    // catches: M-179 poll Claude without usable credentials.
+    // catches: M-179 poll Claude without usable credentials; M-186 ignore the Claude Code session when deciding set-up; M-188 never read CLAUDE_CODE_SESSION_ID.
     let empty = tempfile::tempdir().unwrap();
     assert_eq!(probes(None, None, "http://127.0.0.1:9").providers(), Vec::<Provider>::new());
     assert_eq!(probes(Some(empty.path()), Some(empty.path()), "http://127.0.0.1:9").providers(), Vec::<Provider>::new());
@@ -45,6 +49,18 @@ fn only_providers_set_up_on_this_host_are_polled() {
         (unusable.providers(), unusable.setup()),
         (Vec::<Provider>::new(), vec![(Provider::Claude, Err("Claude credentials have no OAuth access token".into()))])
     );
+    let in_session = |home: Option<&std::path::Path>| {
+        let home = home.map(|dir| dir.display().to_string());
+        let config = crate::config::Config::from_lookup(|name| match name {
+            "CLAUDE_CODE_SESSION_ID" => Some("session-fixture".to_owned()),
+            "HOME" => home.clone(),
+            _ => None,
+        });
+        let probes = LiveProbes::from_config(&config);
+        (probes.providers(), probes.setup())
+    };
+    let no_credentials = (Vec::<Provider>::new(), vec![(Provider::Claude, Err("no Claude credentials".into()))]);
+    assert_eq!((in_session(Some(empty.path())), in_session(None)), (no_credentials.clone(), no_credentials));
     let home = home_with_credentials();
     let tools = tempfile::tempdir().unwrap();
     write_script(&tools.path().join("codex"), "exit 0");

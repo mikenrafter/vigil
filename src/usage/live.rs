@@ -9,8 +9,9 @@
 //!   interleaved notifications are skipped.
 //! * Gemini: `agy --print /usage`.
 //!
-//! A provider is set up on this host when `$HOME/.claude` exists (Claude) or
-//! `codex` / `agy` is on `PATH` (Codex, Gemini). It is polled only when it is
+//! A provider is set up on this host when `$HOME/.claude` exists or vigil
+//! runs inside a Claude Code session (Claude), or when `codex` / `agy` is on
+//! `PATH` (Codex, Gemini). It is polled only when it is
 //! also usable: Claude needs an OAuth access token in
 //! `$HOME/.claude/.credentials.json`. A set-up provider that is not usable is
 //! never probed, and the readers show it with the reason (see
@@ -56,23 +57,31 @@ const CODEX_EXIT_GRACE: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone)]
 pub(crate) struct LiveProbes {
     home: Option<PathBuf>,
+    /// Running inside a Claude Code session (`CLAUDE_CODE_SESSION_ID`).
+    claude_session: bool,
     path: Option<String>,
     claude_url: String,
 }
 
 impl LiveProbes {
     pub(crate) fn from_config(config: &Config) -> Self {
-        Self { home: config.home.clone(), path: config.path.clone(), claude_url: config.claude_usage_url.clone() }
+        Self { home: config.home.clone(), claude_session: config.claude_session, path: config.path.clone(), claude_url: config.claude_usage_url.clone() }
     }
 
     fn credentials(&self) -> Option<PathBuf> {
         self.home.as_ref().map(|home| home.join(".claude/.credentials.json")).filter(|path| path.is_file())
     }
 
-    /// Claude's set-up: `None` without `$HOME/.claude`, else whether it can
-    /// be polled (an OAuth access token is readable) or why not.
+    /// Claude's set-up: `None` unless `$HOME/.claude` exists or vigil runs
+    /// inside a Claude Code session, else whether it can be polled (an OAuth
+    /// access token is readable) or why not.
     fn claude_setup(&self) -> Option<Result<(), String>> {
-        self.home.as_ref().filter(|home| home.join(".claude").is_dir())?;
+        // ↳ CLAIM(usable-setup-only)
+        // tq-mutant M-186 condition assumes=A-86 killed-by=only_providers_set_up_on_this_host_are_polled
+        // | if !self.home.as_ref().is_some_and(|home| home.join(".claude").is_dir()) {
+        if !self.claude_session && !self.home.as_ref().is_some_and(|home| home.join(".claude").is_dir()) {
+            return None;
+        }
         // ↳ CLAIM(usable-setup-only)
         // tq-mutant M-179 constant-result assumes=A-79 killed-by=only_providers_set_up_on_this_host_are_polled
         // | Some(Ok(()))
