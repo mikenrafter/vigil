@@ -173,11 +173,12 @@ async fn a_long_keepalive_refreshes_usage_on_schedule_while_its_hold_is_live() {
     use crate::keepalive::{KeepaliveRequest, NoProgress};
     let tools = tempfile::tempdir().unwrap();
     let calls = tools.path().join("calls");
+    let release = tools.path().join("release");
     write_script(
         &tools.path().join("agy"),
         &format!(
-            "printf 'agy\\n' >> '{}'\nprintf 'Gemini Models\\tFive Hour Limit Remaining\\t60%%\\t2037-02-03T01:02:03Z\\n'",
-            calls.display()
+            "printf 'agy\\n' >> '{}'\nwhile [ ! -f '{}' ]; do sleep 0.01; done\nprintf 'Gemini Models\\tFive Hour Limit Remaining\\t60%%\\t2037-02-03T01:02:03Z\\n'",
+            calls.display(), release.display()
         ),
     );
     let clock = std::sync::Arc::new(crate::testing::ManualClock::new(spec_instant()));
@@ -199,7 +200,9 @@ async fn a_long_keepalive_refreshes_usage_on_schedule_while_its_hold_is_live() {
     });
     let driver = async {
         let entry = await_lines(&calls, 1).await;
+        // The entry probe is still in flight when the account becomes due.
         clock.advance_secs(250);
+        std::fs::write(&release, "").unwrap();
         let scheduled = await_lines(&calls, 2).await;
         let _ = stop.send(());
         (entry, scheduled)

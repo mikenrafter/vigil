@@ -407,16 +407,13 @@ impl Vigil {
 }
 
 impl Vigil {
-    /// A due account left after the sweep lost the shared lock or ran out
-    /// of budget. Retry from the sensing loop, within the same call budget.
+    /// The earliest account due time, or the discovery interval when no
+    /// configured account can poll while a hold is live.
     pub(crate) fn next_usage_due(&self) -> Timestamp {
         let now = self.clock.now();
         let accounts = self.usage_probes.providers().into_iter().map(|provider| Account { provider, id: DEFAULT_ACCOUNT });
-        let due = self.usage_store().next_due(accounts, now)
-            .unwrap_or_else(|| now.plus_secs(POLL_INTERVAL_S.unsigned_abs()));
-        // tq-mutant M-253 wrong-constant assumes=A-153 killed-by=r2_contention_at_the_usage_wake_lets_a_live_sample_expire
-        // | if due <= now { now.plus_secs(POLL_INTERVAL_S.unsigned_abs()) } else { due }
-        if due <= now { now.plus_secs(1) } else { due }
+        self.usage_store().next_due(accounts, now)
+            .unwrap_or_else(|| now.plus_secs(POLL_INTERVAL_S.unsigned_abs()))
     }
 
     /// CLAIM(usage-keepalive-cadence) ↳ refresh when the next account is due,
@@ -430,7 +427,12 @@ impl Vigil {
             return Vec::new();
         }
         let notices = self.refresh_usage(budget_end).await;
-        *due = self.next_usage_due();
+        // If a due account could not get the lock, leave time for that poll
+        // or credit check to finish before retrying within the same budget.
+        // tq-mutant M-253 wrong-constant assumes=A-153 killed-by=r2_contention_at_the_usage_wake_lets_a_live_sample_expire
+        // | let retry_at = now.plus_secs(POLL_INTERVAL_S.unsigned_abs());
+        let retry_at = now.plus_secs(1);
+        *due = self.next_usage_due().max(retry_at);
         notices
     }
 }
