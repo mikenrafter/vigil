@@ -204,7 +204,7 @@ pub(crate) async fn codex_dialogue(command: &mut tokio::process::Command, timeou
         Ok(limits.to_string())
     };
     // ↳ CLAIM(codex-live-rpc)
-    // tq-mutant M-177 drop-effect assumes=A-77 replaces=3 killed-by=keepalive_reads_the_codex_rate_limit_reply_after_initializing
+    // tq-mutant M-172 drop-effect assumes=A-72 replaces=3 killed-by=keepalive_reads_the_codex_rate_limit_reply_after_initializing
     // | let outcome = probe_command(command, timeout).await;
     let outcome = tokio::time::timeout(timeout, run)
         .await
