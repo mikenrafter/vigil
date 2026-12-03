@@ -172,7 +172,7 @@ fn is_live(written_s_ago: i64, session_id: &str, holds: &[SessionHold<'_>], now:
     // | let recently_written = true;
     let recently_written = written_s_ago <= ACTIVE_WRITE_S;
     let has_items = holds.iter().any(|hold| hold.session_id == session_id);
-    // tq-mutant M-142 skip-branch assumes=A-42 killed-by=ended_hold_cannot_extend_quiet_session_liveness
+    // tq-mutant M-142 skip-branch assumes=A-42 killed-by=ended_hold_cannot_extend_quiet_session_liveness,a_closed_hold_ends_liveness_despite_a_recent_transcript
     // | let open: Vec<&SessionHold<'_>> = holds.iter().filter(|hold| hold.session_id == session_id).collect();
     let open: Vec<&SessionHold<'_>> = holds.iter().filter(|hold| hold.session_id == session_id && hold.ended_at.is_none()).collect();
     // CLAIM(closed-hold-ends-liveness): when every hold item on a session is closed, the session leaves the live set at once, overriding the five-minute transcript window, so an ended agent leaves the forecast within one poll [spec R3 floor, liveness override 07:0xZ; session_burn::tests::a_closed_hold_ends_liveness_despite_a_recent_transcript]
