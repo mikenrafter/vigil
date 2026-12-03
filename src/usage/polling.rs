@@ -414,7 +414,13 @@ impl UnpublishedRefresh {
 #[derive(Debug)]
 struct LocalFailure {
     mark: UnpublishedRefresh,
-    polled_at: Option<Timestamp>,
+    baseline: PollBaseline,
+}
+
+#[derive(Debug)]
+enum PollBaseline {
+    Decoded(Option<Timestamp>),
+    Unreadable,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -708,15 +714,15 @@ impl UsageStore {
         // | let Some(lock) = self.store.try_lock_credit()? else { return Ok(None) };
         // | let snapshot = self.snapshot();
         // | if snapshot.next_due(account, now).is_some() { return Ok(None) }
-        // | let state = snapshot.state.unwrap_or_default();
+        // | let state = snapshot.state;
         let Some(lock) = self.store.try_lock_credit()? else { return Ok(None) };
         let snapshot = self.snapshot();
         if snapshot.next_due(account, now).is_some() {
             return Ok(None);
         }
-        let state = snapshot.state.unwrap_or_default();
+        let state = snapshot.state;
         let outcome = probe().await;
-        let mut next = state.clone();
+        let mut next = state.as_ref().cloned().unwrap_or_default();
         next.unpublished.get_or_insert_default().retain(|mark| !mark.is(account));
         let notice = next.record(account, now, outcome);
         let mut local = self.failures.lock();
@@ -738,13 +744,16 @@ impl UsageStore {
                     at: now,
                     error: truncated(error.clone(), MAX_ERROR_BYTES),
                 };
-                let polled_at = state.account(account).map(|state| state.polled_at);
-                let mut masked = state;
+                let baseline = match &state {
+                    Ok(state) => PollBaseline::Decoded(state.account(account).map(|state| state.polled_at)),
+                    Err(_) => PollBaseline::Unreadable,
+                };
+                let mut masked = state.unwrap_or_default();
                 masked.mark_unpublished(mark.clone());
                 if masked.encode().and_then(|bytes| {
                     self.store.save_usage_failure(&lock, &bytes).map_err(io::Error::other)
                 }).is_err() {
-                    local.push(LocalFailure { mark, polled_at });
+                    local.push(LocalFailure { mark, baseline });
                 }
                 Err(io::Error::other(error))
             }
@@ -799,7 +808,13 @@ impl UsageStore {
                 let account = failure.mark.account();
                 let polled_at = state.account(account).map(|state| state.polled_at);
                 let no_newer_failure = state.unpublished(account).is_none_or(|mark| mark.at < failure.mark.at);
-                if polled_at != failure.polled_at || !no_newer_failure {
+                let superseded_by_poll = match failure.baseline {
+                    PollBaseline::Decoded(previous_poll) => polled_at != previous_poll,
+                    // tq-mutant M-261 wrong-fallback assumes=A-161 killed-by=r4_read_recovery_alone_does_not_supersede_failed_publication
+                    // | PollBaseline::Unreadable => polled_at.is_some(),
+                    PollBaseline::Unreadable => polled_at.is_some_and(|at| at > failure.mark.at),
+                };
+                if superseded_by_poll || !no_newer_failure {
                     continue;
                 }
                 state.mark_unpublished(failure.mark.clone());
