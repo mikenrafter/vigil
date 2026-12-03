@@ -26,6 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -42,6 +43,7 @@ use crate::{
 /// keepalive, and which cache write was last warned about.
 const CROSSINGS_FILE: &str = "context-crossings.json";
 const MAX_CROSSINGS_BYTES: u64 = 1024 * 1024;
+const CROSSINGS_WAIT: Duration = Duration::from_secs(1);
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 /// At most this many `gen_metadata` rows are decoded, newest first.
 const MAX_GEN_METADATA_ROWS: usize = 256;
@@ -175,6 +177,11 @@ impl Vigil {
         // tq-mutant M-229 skip-branch assumes=A-129 killed-by=an_unheld_session_stays_quiet_and_a_finished_child_is_no_longer_measured
         // | if false {
         if live.is_empty() {
+            // CLAIM(context-hold-gates-transcript-io): the hold check precedes
+            // transcript I/O on both surfaces [slice 7 contract "no polling
+            // without a hold"; usage_context_e2e idle_cli_and_keepalive_do_not_open_the_context_transcript].
+            // tq-mutant M-231 wrong-fallback assumes=A-131 killed-by=idle_cli_and_keepalive_do_not_open_the_context_transcript
+            // | let _ = self.context_readings(&[]); return None;
             return None;
         }
         Some(
@@ -350,26 +357,16 @@ impl Vigil {
         targets
     }
 
-    /// The readings of every target; `None` when no hold is live, in which
-    /// case no transcript or database is opened.
-    fn context_readings(&self, now: Timestamp) -> Option<Vec<Reading>> {
-        // ↳ CLAIM(context-live-hold-gate)
-        // CLAIM(context-hold-gates-transcript-io): the hold check comes before any source is opened, not after the advice is built [slice 7 contract "no polling without a hold"; usage_context_e2e idle_cli_and_keepalive_do_not_open_the_context_transcript]
-        // ↳ CLAIM(context-hold-gates-transcript-io)
-        // tq-mutant M-231 wrong-fallback assumes=A-131 killed-by=idle_cli_and_keepalive_do_not_open_the_context_transcript
-        // | let runs = self.live_runs(now).unwrap_or_else(|| { let _ = self.own_targets().into_iter().filter_map(|t| t.source.ok()).map(|s| measure(&s)).count(); Vec::new() });
-        let runs = self.live_runs(now)?;
-        Some(
-            self.context_targets(&runs)
-                .into_iter()
-                .map(|target| Reading {
-                    session_id: target.session_id,
-                    label: target.label,
-                    own: target.own,
-                    result: target.source.and_then(|source| measure(&source).map_err(|message| ("unknown", message))),
-                })
-                .collect(),
-        )
+    fn context_readings(&self, runs: &[(String, String)]) -> Vec<Reading> {
+        self.context_targets(runs)
+            .into_iter()
+            .map(|target| Reading {
+                session_id: target.session_id,
+                label: target.label,
+                own: target.own,
+                result: target.source.and_then(|source| measure(&source).map_err(|message| ("unknown", message))),
+            })
+            .collect()
     }
 
     /// The threshold overrides, or why `context.toml` could not be used.
@@ -396,55 +393,58 @@ impl Vigil {
     /// threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate,
     /// cache_expiry_follows_the_last_write_and_the_keepalive_window].
     pub(crate) fn context_transitions(&self, interval_s: u64) -> Vec<Advice> {
-        let now = self.clock.now();
-        let Some(readings) = self.context_readings(now) else { return Vec::new() };
-        let mut advice = Vec::new();
-        let overrides = self.context_overrides().unwrap_or_else(|error| {
-            advice.push(config_advice(&error, now));
-            Overrides::new()
-        });
-        let path = self.store.root().join(CROSSINGS_FILE);
-        let previous = load_states(&path);
-        let mut next = previous.clone();
-        for reading in &readings {
-            let measured = match &reading.result {
-                Ok(measured) => measured,
-                Err((event, message)) => {
-                    advice.push(failure_advice(&reading.session_id, event, message, now));
-                    continue;
+        let Some(runs) = self.live_runs(self.clock.now()) else { return Vec::new() };
+        let collect = |mut states: Option<&mut BTreeMap<String, SessionState>>| {
+            let now = self.clock.now();
+            let mut advice = Vec::new();
+            let overrides = self.context_overrides().unwrap_or_else(|error| {
+                advice.push(config_advice(&error, now));
+                Overrides::new()
+            });
+            for reading in &self.context_readings(&runs) {
+                let measured = match &reading.result {
+                    Ok(measured) => measured,
+                    Err((event, message)) => {
+                        advice.push(failure_advice(&reading.session_id, event, message, now));
+                        continue;
+                    }
+                };
+                let Some(states) = states.as_deref_mut() else { continue };
+                let state = states.entry(reading.session_id.clone()).or_default();
+                let active = active_tiers(tiers_of(measured, &overrides), measured.tokens);
+                for (tier, threshold) in &active {
+                    // ↳ CLAIM(context-agent-delivery)
+                    // tq-mutant M-226 constant-result assumes=A-126 killed-by=threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate
+                    // | if true {
+                    if !state.above.contains(*tier) {
+                        advice.push(threshold_advice(reading, measured, tier, *threshold, now));
+                    }
                 }
-            };
-            let before = previous.get(&reading.session_id).cloned().unwrap_or_default();
-            let mut state = before.clone();
-            let active = active_tiers(tiers_of(measured, &overrides), measured.tokens);
-            for (tier, threshold) in &active {
-                // ↳ CLAIM(context-agent-delivery)
-                // tq-mutant M-226 constant-result assumes=A-126 killed-by=threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate
-                // | if true {
-                if !before.above.contains(*tier) {
-                    advice.push(threshold_advice(reading, measured, tier, *threshold, now));
+                // CLAIM(context-crossing-rearm): a tier re-arms only once the session is below that tier's own threshold [slice 7 contract "Who it reaches"; usage_context_e2e threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate]
+                state.above = active.iter().map(|(tier, _)| (*tier).to_owned()).collect();
+                if let Some(left) = measured.expires_in_s(now) {
+                    let write = measured.written_at.map(super::report::rfc3339);
+                    // ↳ CLAIM(context-agent-delivery)
+                    if left < interval_s && state.cache_warned != write {
+                        advice.push(cache_advice(reading, left, now));
+                        state.cache_warned = write;
+                    }
+                }
+                if *state == SessionState::default() {
+                    states.remove(&reading.session_id);
                 }
             }
-            // CLAIM(context-crossing-rearm): a tier re-arms only once the session is below that tier's own threshold [slice 7 contract "Who it reaches"; usage_context_e2e threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate]
-            state.above = active.iter().map(|(tier, _)| (*tier).to_owned()).collect();
-            if let Some(left) = measured.expires_in_s(now) {
-                let write = measured.written_at.map(super::report::rfc3339);
-                // ↳ CLAIM(context-agent-delivery)
-                if left < interval_s && state.cache_warned != write {
-                    advice.push(cache_advice(reading, left, now));
-                    state.cache_warned = write;
-                }
-            }
-            if state == SessionState::default() {
-                next.remove(&reading.session_id);
-            } else {
-                next.insert(reading.session_id.clone(), state);
-            }
-        }
-        if next != previous {
-            save_states(&path, &next);
-        }
-        advice
+            advice
+        };
+
+        // Measure under the lock too. A delayed low reading could otherwise
+        // re-arm a tier after another keepalive has claimed the next crossing.
+        // ↳ CLAIM(context-agent-delivery)
+        // tq-mutant M-262 skip-branch assumes=A-162 killed-by=concurrent_keepalives_claim_a_context_crossing_once
+        // | let claimed = Ok::<_, std::io::Error>(Some(collect(Some(&mut BTreeMap::new()))));
+        let claimed = self.store.update_ledger(CROSSINGS_FILE, MAX_CROSSINGS_BYTES, CROSSINGS_WAIT, |states| collect(Some(states)));
+        // Only diagnostics can be returned without a committed claim.
+        claimed.ok().flatten().unwrap_or_else(|| collect(None))
     }
 
     /// `vigil usage`'s view while a hold is live: one row per session and
@@ -453,7 +453,8 @@ impl Vigil {
     /// hold is live (the report keeps its idle shape).
     pub(crate) fn context_snapshot(&self) -> Option<(Vec<Value>, Vec<Advice>)> {
         let now = self.clock.now();
-        let readings = self.context_readings(now)?;
+        let runs = self.live_runs(now)?;
+        let readings = self.context_readings(&runs);
         let mut advice = Vec::new();
         let overrides = self.context_overrides().unwrap_or_else(|error| {
             advice.push(config_advice(&error, now));
@@ -884,21 +885,3 @@ fn parse_overrides(text: &str) -> Result<Overrides, String> {
     }
     Ok(overrides)
 }
-
-fn load_states(path: &Path) -> BTreeMap<String, SessionState> {
-    let mut bytes = Vec::new();
-    let read = std::fs::File::open(path).and_then(|file| file.take(MAX_CROSSINGS_BYTES + 1).read_to_end(&mut bytes));
-    if read.is_err() || bytes.len() as u64 > MAX_CROSSINGS_BYTES {
-        return BTreeMap::new();
-    }
-    serde_json::from_slice(&bytes).unwrap_or_default()
-}
-
-fn save_states(path: &Path, states: &BTreeMap<String, SessionState>) {
-    let Ok(bytes) = serde_json::to_vec(states) else { return };
-    let temporary = path.with_extension("json.tmp");
-    if std::fs::write(&temporary, bytes).is_ok() {
-        let _ = std::fs::rename(&temporary, path);
-    }
-}
-
