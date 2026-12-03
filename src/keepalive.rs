@@ -144,6 +144,8 @@ struct CallRecord {
     /// AI2': the newest credit check of this call.
     credit_check: Option<CreditCheck>,
     pipeline_alarms: Vec<crate::pipeline::AlarmDelivery>,
+    /// One-time usage lines of the refreshes this call made while sensing.
+    usage_notices: Vec<crate::advisory_eval::Advice>,
 }
 
 impl CallRecord {
@@ -416,8 +418,10 @@ impl crate::engine::Vigil {
         let mut registration = self.register_call(&covered, plan.orchestrator, plan.window.interval_s).ok();
         let finish = async {
             // ↳ CLAIM(usage-keepalive-entry)
+            let usage_from = self.clock.now();
             let mut usage_advice = self.refresh_usage(budget_end).await;
-            let call = self.sense(&mut covered, request.session, &mut registration, budget_end, progress, &plan).await?;
+            let mut call = self.sense(&mut covered, request.session, &mut registration, (budget_end, usage_from), progress, &plan).await?;
+            usage_advice.append(&mut call.usage_notices);
             let answer = self.keepalive_envelope(&covered, &call, &plan, waited_secs(started.elapsed()))?;
             // ↳ CLAIM(DF1a-hold): the one pacing for MCP and CLI keepalive [spec DF1a revised, review T1; disk_full_tests a_quiet_tick_that_cannot_save_is_held_for_one_interval_and_not_ticked_again, mcp::tests the_mcp_call_is_held_one_interval_after_a_quiet_failed_save_and_a_cancel_ends_the_hold]
             let mut answer = match self.hold_after_unsaved_quiet_tick(&answer.0, &call, budget_end) {
@@ -494,13 +498,21 @@ impl crate::engine::Vigil {
     /// At most one tick per watch runs at a time, starting only with its
     /// reserve (X4), except the first due tick of the call. Expiry needs no
     /// sensing reserve (C7).
-    async fn sense(&self, covered: &mut Vec<WatchId>, session_scope: bool, registration: &mut Option<crate::peers::CallGuard>, budget_end: Instant, progress: &dyn ProgressSink, plan: &CallPlan) -> Result<CallRecord, VigilError> {
+    /// `usage_from` is when the call's entry refresh began.
+    async fn sense(&self, covered: &mut Vec<WatchId>, session_scope: bool, registration: &mut Option<crate::peers::CallGuard>, (budget_end, usage_from): (Instant, Timestamp), progress: &dyn ProgressSink, plan: &CallPlan) -> Result<CallRecord, VigilError> {
         let mut call = CallRecord::default();
         let mut ticks_in_call = 0u64;
         let mut first_pass = true;
         let mut credit = plan.orchestrator.then(|| self.credit_plan(plan.window.interval_s));
         let mut reminder_check = Instant::now();
         let mut attention_retries: BTreeMap<WatchId, Instant> = BTreeMap::new();
+        // CLAIM(usage-keepalive-cadence): a call that outlives the poll
+        // interval refreshes usage again each POLL_INTERVAL_S of the vigil
+        // clock, counted from its entry refresh's start, through the same gates (live hold,
+        // shared cadence, credit.lock), as a wake of its own; a cancel drops
+        // a refresh in flight with the rest of the call [module review S5;
+        // a_long_keepalive_refreshes_usage_on_schedule_while_its_hold_is_live].
+        let mut usage_due = usage_from.plus_secs(crate::usage::polling::POLL_INTERVAL_S.unsigned_abs());
         // Active membership ends on completion. Retained slots protect reports
         // during cancelled saves; they must never forbid a later due tick.
         let mut active = BTreeSet::new();
@@ -599,6 +611,13 @@ impl crate::engine::Vigil {
                 for id in covered.iter() {
                     any_finished |= self.load_watch(id)?.wakes_wait();
                 }
+                // ↳ CLAIM(usage-keepalive-cadence)
+                // tq-mutant M-245 skip-branch assumes=A-145 killed-by=a_long_keepalive_refreshes_usage_on_schedule_while_its_hold_is_live
+                // | if false {
+                if self.clock.now() >= usage_due {
+                    usage_due = self.clock.now().plus_secs(crate::usage::polling::POLL_INTERVAL_S.unsigned_abs());
+                    call.usage_notices.extend(self.refresh_usage(budget_end).await);
+                }
                 // ↳ CLAIM(S3-credit): every normal return still owes its due
                 // credit check, including an immediate completion or attention.
                 let credit_changed = self.due_credit_check(&mut credit, covered, budget_end, &mut call).await?;
@@ -634,6 +653,8 @@ impl crate::engine::Vigil {
                 if let Some(due) = credit.as_ref().and_then(CreditPlan::next_due_at) {
                     wake_at = wake_at.min(Instant::now() + due.duration_since(now));
                 }
+                // ↳ CLAIM(usage-keepalive-cadence)
+                wake_at = wake_at.min(Instant::now() + usage_due.duration_since(now));
                 // CLAIM(R2-discovery): discovery and deadline wakes preserve
                 // unfinished reads and judges [quiet_hold_tests::repeated_discovery_preserves_a_slow_session_tick].
                 for_each_completed(&mut pending, wake_at, |output| {

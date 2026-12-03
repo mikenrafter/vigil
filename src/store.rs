@@ -482,6 +482,77 @@ impl Store {
             .map_err(|error| StoreError::write_failed(&error, WriteContext { path: path.clone(), state_root: Some(self.root.clone()), first_error: None }))
     }
 
+    /// Commit a small usage bookkeeping file `<root>/<name>` atomically under
+    /// the credit lock, as [`Store::save_usage_state`] does.
+    pub(crate) fn save_usage_marks(&self, _held: &CreditLock, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        let path = self.root.join(name);
+        let attempt = self.faults.begin(WriteKind::CreditState, &path);
+        write_staged(&path, bytes, &attempt)
+            .map_err(|error| StoreError::write_failed(&error, WriteContext { path: path.clone(), state_root: Some(self.root.clone()), first_error: None }))
+    }
+
+    /// CLAIM(json-ledger-lock): one locked read-modify-write of the small JSON
+    /// ledger `<root>/<name>`: `<root>/<name>.lock` is held (an exclusive
+    /// `flock`) across the bounded read, `update` and the atomic replace, so
+    /// two processes cannot both load the same ledger and lose one's write.
+    /// Contention is retried for at most `wait`, then the update is skipped
+    /// (`Ok(None)`, `update` not called). The read stops at `max_bytes` + 1
+    /// bytes; an oversized, unreadable or foreign ledger starts from
+    /// `T::default()`. A changed ledger whose JSON exceeds `max_bytes` is not
+    /// written (the error says so) and the old file stays [module review S1,
+    /// S11; usage::forecast::tests::concurrent_keepalives_keep_every_verdict_and_announce_each_once,
+    /// usage::forecast::tests::verdict_ledger_prunes_gone_holds_and_reads_boundedly].
+    ///
+    /// Mating parts: the usage verdict ledger (`usage/forecast.rs`); the
+    /// context crossings ledger of slice 7 is meant to use it too.
+    pub(crate) fn update_ledger<T, R>(&self, name: &str, max_bytes: u64, wait: Duration, update: impl FnOnce(&mut T) -> R) -> io::Result<Option<R>>
+    where
+        T: Clone + Default + PartialEq + Serialize + serde::de::DeserializeOwned,
+    {
+        use std::io::Read as _;
+        let path = self.root.join(name);
+        let lock = self.open_lock_file_once(&self.root.join(format!("{name}.lock")))?;
+        let deadline = Instant::now() + wait;
+        loop {
+            // ↳ CLAIM(json-ledger-lock)
+            // tq-mutant M-240 skip-branch assumes=A-140 killed-by=concurrent_keepalives_keep_every_verdict_and_announce_each_once
+            // | let attempt: Result<(), std::fs::TryLockError> = Ok(());
+            let attempt = lock.try_lock();
+            match attempt {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
+        let outcome = (|| {
+            let mut bytes = Vec::new();
+            let read = match crate::meter::MeteredFile::open(&path) {
+                // ↳ CLAIM(json-ledger-lock)
+                // tq-mutant M-251 wrong-constant assumes=A-151 killed-by=verdict_ledger_prunes_gone_holds_and_reads_boundedly
+                // | Ok(file) => file.take(u64::MAX).read_to_end(&mut bytes).map(drop),
+                Ok(file) => file.take(max_bytes + 1).read_to_end(&mut bytes).map(drop),
+                Err(error) => Err(error),
+            };
+            let previous: T = match read {
+                Ok(()) if bytes.len() as u64 <= max_bytes => serde_json::from_slice(&bytes).unwrap_or_default(),
+                _ => T::default(),
+            };
+            let mut next = previous.clone();
+            let answer = update(&mut next);
+            if next != previous {
+                let bytes = serde_json::to_vec(&next).map_err(io::Error::other)?;
+                if bytes.len() as u64 > max_bytes {
+                    return Err(io::Error::other(format!("{name} of {} bytes exceeds its {max_bytes}-byte limit", bytes.len())));
+                }
+                write_staged(&path, &bytes, &FaultPlan::none().begin(WriteKind::Watch, &path))?;
+            }
+            Ok(Some(answer))
+        })();
+        let _ = lock.unlock();
+        outcome
+    }
+
     /// Best-effort save of `watch` for bookkeeping that must never cost the
     /// call its answer or spend the disk-full reserve (AI4 `last_call_at`,
     /// S6 acknowledgements): one write attempt through the fault seam, no

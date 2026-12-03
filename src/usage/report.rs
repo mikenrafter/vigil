@@ -1,13 +1,13 @@
 //! Readers of the stored usage windows: `vigil usage [--json]` and the usage
 //! lines of advice. Both read `<root>/usage-state.json` once through
-//! [`UsageStore::rows`] and never start a probe.
+//! [`Vigil::usage_snapshot`] and never start a probe.
 //!
 //! Mating parts: `main.rs` (the `usage` subcommand), `engine.rs`
 //! (`envelope_advice_until` appends [`Vigil::usage_advice`]).
 
 use super::{
     live::DEFAULT_ACCOUNT,
-    polling::{Provider, Reading, UsageRow, UsageStore, Window},
+    polling::{Provider, Reading, UsageRow, UsageSnapshot, Window},
 };
 use crate::{
     advisory_eval::{Advice, AdviceKind},
@@ -95,7 +95,15 @@ impl Vigil {
     /// never left out and never shows a number it can no longer refresh [spec R1, holdout guidance G1;
     /// a_set_up_provider_without_credentials_is_a_row_with_its_reason].
     fn usage_rows(&self) -> Vec<UsageRow> {
-        let mut rows = UsageStore::new(self.store.clone()).rows(self.clock.now());
+        self.usage_rows_from(&self.usage_snapshot(), self.clock.now())
+    }
+
+    /// [`Vigil::usage_rows`] over an already loaded snapshot, so a reader
+    /// that also needs history takes both from one load
+    /// (CLAIM(one-usage-snapshot)); the forecast reads its rows here
+    /// (CLAIM(forecast-availability)).
+    pub(super) fn usage_rows_from(&self, snapshot: &UsageSnapshot, now: Timestamp) -> Vec<UsageRow> {
+        let mut rows = snapshot.rows(now);
         for (provider, usable) in self.usage_probes.setup() {
             // CLAIM(usage-prepoll-row): a usable provider with nothing stored
             // yet is listed as unknown, "not polled yet", one row per known

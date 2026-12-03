@@ -180,6 +180,9 @@ pub struct Vigil {
     pub(crate) hook_runner: Arc<dyn crate::credit::CreditHookRunner>,
     /// The provider usage probes a live call refreshes (`usage/live.rs`).
     pub(crate) usage_probes: crate::usage::live::LiveProbes,
+    /// Refreshes this process polled but could not publish; they mask their
+    /// accounts for this process's readers (CLAIM(unpublished-refresh-unknown)).
+    pub(crate) usage_unpublished: Mutex<Vec<crate::usage::polling::UnpublishedRefresh>>,
 }
 
 impl Vigil {
@@ -205,6 +208,7 @@ impl Vigil {
             credit_probe,
             hook_runner: Arc::new(crate::credit::ProcessHookRunner),
             usage_probes,
+            usage_unpublished: Mutex::new(Vec::new()),
         }
     }
 

@@ -97,6 +97,13 @@ const INSTANCES_KEPT: usize = 2;
 /// the whole-instance rate's anchor; the newest cover the short lookback.
 const SAMPLES_PER_INSTANCE: usize = 12;
 
+/// `<root>/usage-unpublished.json`: refreshes whose outcome could not be
+/// written to the state file.
+const UNPUBLISHED_FILE: &str = "usage-unpublished.json";
+
+/// The largest unpublished-refresh file read.
+const MAX_UNPUBLISHED_BYTES: u64 = 16 * 1024;
+
 /// The longest probe error kept in the state file.
 const MAX_ERROR_BYTES: usize = 300;
 
@@ -381,6 +388,17 @@ struct AccountState {
     windows: Vec<WindowHistory>,
 }
 
+/// A refresh whose outcome could not be written to the state file. While the
+/// account's stored poll is older than `at`, its windows read as unknown
+/// with `error` (CLAIM(unpublished-refresh-unknown)).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct UnpublishedRefresh {
+    pub(crate) provider: Provider,
+    pub(crate) id: String,
+    pub(crate) at: Timestamp,
+    pub(crate) error: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Outage {
     /// The first failed poll of the run.
@@ -433,7 +451,17 @@ impl AccountState {
         // ↳ CLAIM(cache-freshness)
         // tq-mutant M-117 wrong-constant assumes=A-17 killed-by=a_cache_read_expires_only_after_two_poll_intervals
         // | if age <= i64::MAX {
-        if age <= CACHE_LIFETIME_S {
+        // CLAIM(reset-ends-reading): a sample describes its window instance
+        // only until that instance's reset; at or after the recorded reset the
+        // window reads as unknown until a new sample arrives, however fresh
+        // the sample [module review S2;
+        // a_sample_read_after_its_own_reset_is_unknown].
+        // ↳ CLAIM(reset-ends-reading)
+        // tq-mutant M-241 skip-branch assumes=A-141 killed-by=a_sample_read_after_its_own_reset_is_unknown
+        // | if false {
+        if let Some(reset) = latest.resets_at.filter(|reset| now >= *reset) {
+            Reading::Unknown(format!("window reset at {}; no sample since", rfc3339(reset)))
+        } else if age <= CACHE_LIFETIME_S {
             Reading::Known(*latest)
         } else {
             Reading::Unknown(format!(
@@ -645,16 +673,49 @@ impl UsageStore {
         let outcome = probe().await;
         let notice = state.record(account, now, outcome);
         let bytes = serde_json::to_vec(&state).map_err(io::Error::other)?;
-        if bytes.len() as u64 > MAX_STATE_BYTES {
-            return Err(io::Error::other(format!(
-                "usage state of {} bytes exceeds the {MAX_STATE_BYTES}-byte read limit",
-                bytes.len()
-            )));
+        let saved = if bytes.len() as u64 > MAX_STATE_BYTES {
+            Err(format!("usage state of {} bytes exceeds the {MAX_STATE_BYTES}-byte read limit", bytes.len()))
+        } else {
+            self.store.save_usage_state(&lock, &bytes).map_err(|error| error.to_string())
+        };
+        // CLAIM(unpublished-refresh-unknown): a refresh whose outcome cannot
+        // be written is recorded, where the disk allows, in
+        // `usage-unpublished.json`, so every later reader shows that
+        // account's windows as unknown until a newer poll is stored; the
+        // error is returned so the polling call masks them too [module
+        // review S6; a_refresh_that_cannot_publish_masks_the_provider].
+        let mut marks: Vec<UnpublishedRefresh> = self.load_unpublished();
+        marks.retain(|mark| !(mark.provider == account.provider && mark.id == account.id));
+        if let Err(error) = &saved {
+            marks.push(UnpublishedRefresh { provider: account.provider, id: account.id.to_owned(), at: now, error: format!("usage refresh at {} was not saved: {error}", rfc3339(now)) });
         }
-        self.store
-            .save_usage_state(&lock, &bytes)
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        if saved.is_err() || self.store.root().join(UNPUBLISHED_FILE).exists() {
+            let _ = self.store.save_usage_marks(&lock, UNPUBLISHED_FILE, &serde_json::to_vec(&marks).unwrap_or_default());
+        }
+        saved.map_err(|error| io::Error::other(format!("usage refresh at {} was not saved: {error}", rfc3339(now))))?;
         Ok(notice)
+    }
+
+    /// The recorded unpublished refreshes; none when the file is missing,
+    /// oversized or not a list.
+    fn load_unpublished(&self) -> Vec<UnpublishedRefresh> {
+        let Ok(file) = MeteredFile::open(&self.store.root().join(UNPUBLISHED_FILE)) else { return Vec::new() };
+        let mut bytes = Vec::new();
+        if file.take(MAX_UNPUBLISHED_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_UNPUBLISHED_BYTES {
+            return Vec::new();
+        }
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    /// One bounded load of the state file (and the unpublished marks) that
+    /// every row and history of one reader comes from.
+    ///
+    /// CLAIM(one-usage-snapshot): a reader that needs both a window's
+    /// current reading and its history takes them from one load, so a
+    /// refresh committed between the two cannot mix samples [module review
+    /// S8; usage::forecast::tests::a_verdict_reads_usage_state_once].
+    pub(crate) fn snapshot(&self) -> UsageSnapshot {
+        UsageSnapshot { state: self.load(), unpublished: self.load_unpublished() }
     }
 
     /// The window's latest sample, or why there is none to show: no sample,
@@ -667,39 +728,15 @@ impl UsageStore {
         }
     }
 
-    /// Every stored window's [`UsageStore::read`] answer, from one bounded
-    /// load: per account its windows in stored order, and an account with no
-    /// window yet as one row with no window. An unreadable state file is one
-    /// row with no provider. Never probes.
+    /// Every stored window's reading; see [`UsageSnapshot::rows`].
     pub(crate) fn rows(&self, now: Timestamp) -> Vec<UsageRow> {
-        let state = match self.load() {
-            Ok(state) => state,
-            Err(reason) => return vec![UsageRow { provider: None, account: None, window: None, reading: Reading::Unknown(reason) }],
-        };
-        let mut rows = Vec::new();
-        for account in &state.accounts {
-            let row = |window: Option<&Window>, reading| UsageRow {
-                provider: Some(account.provider),
-                account: Some(account.id.clone()),
-                window: window.cloned(),
-                reading,
-            };
-            if account.windows.is_empty() {
-                let reason = account.outage.as_ref().map_or_else(|| "no sample".to_owned(), |outage| outage.error.clone());
-                rows.push(row(None, Reading::Unknown(reason)));
-            }
-            for history in &account.windows {
-                rows.push(row(Some(&history.window), account.reading(&history.window, now)));
-            }
-        }
-        rows
+        self.snapshot().rows(now)
     }
 
     /// Up to `limit` newest retained observations, oldest first.
+    #[cfg(test)]
     pub(crate) fn history(&self, account: Account<'_>, window: &Window, limit: usize) -> Vec<WindowSample> {
-        let state = self.load().unwrap_or_default();
-        let samples = state.account(account).map_or(&[][..], |state| state.samples(window));
-        samples[samples.len().saturating_sub(limit)..].to_vec()
+        self.snapshot().history(account, window, limit)
     }
 
     fn has_live_hold(&self, now: Timestamp) -> bool {
@@ -739,6 +776,65 @@ impl UsageStore {
         }
         serde_json::from_slice(&bytes).map_err(|error| format!("usage state is not valid: {error}"))
     }
+}
+
+/// One load of the usage state; see [`UsageStore::snapshot`].
+pub(crate) struct UsageSnapshot {
+    state: Result<UsageState, String>,
+    unpublished: Vec<UnpublishedRefresh>,
+}
+
+impl UsageSnapshot {
+    /// Also mask the accounts of `marks` (refreshes this process could not
+    /// publish), as the shared marks are.
+    pub(crate) fn with_unpublished(mut self, marks: impl IntoIterator<Item = UnpublishedRefresh>) -> Self {
+        self.unpublished.extend(marks);
+        self
+    }
+
+    /// Every stored window's [`UsageStore::read`] answer: per account its
+    /// windows in stored order, and an account with no window yet as one row
+    /// with no window. An unreadable state file is one row with no provider.
+    /// An account with an unpublished refresh newer than its stored poll
+    /// reads as unknown with that refresh's error. Never probes.
+    pub(crate) fn rows(&self, now: Timestamp) -> Vec<UsageRow> {
+        let state = match &self.state {
+            Ok(state) => state,
+            Err(reason) => return vec![UsageRow { provider: None, account: None, window: None, reading: Reading::Unknown(reason.clone()) }],
+        };
+        let mut rows = Vec::new();
+        for account in &state.accounts {
+            let row = |window: Option<&Window>, reading| UsageRow {
+                provider: Some(account.provider),
+                account: Some(account.id.clone()),
+                window: window.cloned(),
+                reading,
+            };
+            // ↳ CLAIM(unpublished-refresh-unknown)
+            // tq-mutant M-246 drop-effect assumes=A-146 killed-by=a_refresh_that_cannot_publish_masks_the_provider
+            // | let unpublished = None::<&UnpublishedRefresh>;
+            let unpublished = self.unpublished.iter().rev().find(|mark| mark.provider == account.provider && mark.id == account.id && mark.at > account.polled_at);
+            if account.windows.is_empty() {
+                let reason = unpublished.map(|mark| mark.error.clone()).or_else(|| account.outage.as_ref().map(|outage| outage.error.clone()));
+                rows.push(row(None, Reading::Unknown(reason.unwrap_or_else(|| "no sample".to_owned()))));
+            }
+            for history in &account.windows {
+                let reading = unpublished.map_or_else(|| account.reading(&history.window, now), |mark| Reading::Unknown(mark.error.clone()));
+                rows.push(row(Some(&history.window), reading));
+            }
+        }
+        rows
+    }
+
+    /// Up to `limit` newest retained observations, oldest first.
+    pub(crate) fn history(&self, account: Account<'_>, window: &Window, limit: usize) -> Vec<WindowSample> {
+        let samples = self.state.as_ref().ok().and_then(|state| state.account(account)).map_or(&[][..], |state| state.samples(window));
+        samples[samples.len().saturating_sub(limit)..].to_vec()
+    }
+}
+
+fn rfc3339(at: Timestamp) -> String {
+    at.0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 #[cfg(test)]

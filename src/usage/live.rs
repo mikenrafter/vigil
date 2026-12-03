@@ -7,7 +7,8 @@
 //! * Codex: one `codex app-server` dialogue: `initialize`, `initialized`,
 //!   `account/read`, `account/rateLimits/read`, each reply matched by id so
 //!   interleaved notifications are skipped.
-//! * Gemini: `agy --print /usage`.
+//! * Gemini: `agy --print /usage`, set up as the donor sets it up
+//!   (CLAIM(agy-invocation)).
 //!
 //! A provider is set up on this host when `$HOME/.claude` exists or vigil
 //! runs inside a Claude Code session (Claude), or when `codex` / `agy` is on
@@ -22,8 +23,8 @@
 //! call senses; `decode` in `polling.rs` turns each body into samples.
 
 use super::polling::{
-    Account, MAX_PROBE_OUTPUT_BYTES, ProbeResult, Provider, UsageStore, decode, probe_command,
-    probe_command_fed,
+    Account, MAX_PROBE_OUTPUT_BYTES, ProbeResult, Provider, UnpublishedRefresh, UsageStore, decode,
+    probe_command, probe_command_fed,
 };
 use crate::{
     advisory_eval::{Advice, AdviceKind},
@@ -128,10 +129,39 @@ impl LiveProbes {
             }
             Provider::Gemini => {
                 let agy = self.tool("agy").ok_or("agy is not on PATH")?;
-                probe_command(tokio::process::Command::new(agy).args(["--print", "/usage"]), timeout).await?
+                probe_command(&mut self.agy_command(agy), timeout).await?
             }
         };
         decode(provider, &body, now)
+    }
+
+    /// CLAIM(agy-invocation): `agy` runs as the donor runs it: `--print
+    /// /usage` from the temporary directory, without any
+    /// inherited `ANTIGRAVITY_*` variable (inside an authenticated ACP
+    /// session they make agy ignore its stored token and wait for interactive
+    /// OAuth), with `GEMINI_HOME` set to the Antigravity profile and
+    /// `AGY_ACP_FORCE_FILE_STORAGE=1`, `AGY_CLI_DISABLE_AUTO_UPDATE=1`. The
+    /// donor's `--print-timeout 15s` is left out: [`PROBE_TIMEOUT`] bounds
+    /// the probe first [usagewindow 4d46bb27 docs/research-gemini.md, uw-adapters
+    /// antigravity.rs `AgyCliUsageReader`; module review S4;
+    /// keepalive_probes_gemini_with_the_donor_profile_and_without_acp_variables].
+    fn agy_command(&self, agy: PathBuf) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(agy);
+        command.args(["--print", "/usage"]).current_dir(std::env::temp_dir());
+        // ↳ CLAIM(agy-invocation)
+        // tq-mutant M-243 drop-effect assumes=A-143 killed-by=keepalive_probes_gemini_with_the_donor_profile_and_without_acp_variables
+        // | for key in Vec::<std::ffi::OsString>::new() {
+        for key in std::env::vars_os().map(|(key, _)| key).filter(|key| key.to_str().is_some_and(|name| name.starts_with("ANTIGRAVITY_"))) {
+            command.env_remove(key);
+        }
+        // ↳ CLAIM(agy-invocation)
+        // tq-mutant M-244 drop-effect assumes=A-144 killed-by=keepalive_probes_gemini_with_the_donor_profile_and_without_acp_variables
+        // | if let Some(profile) = None::<PathBuf> {
+        if let Some(profile) = antigravity_profile(self.home.as_deref()) {
+            command.env("GEMINI_HOME", profile);
+        }
+        command.env("AGY_ACP_FORCE_FILE_STORAGE", "1").env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+        command
     }
 
     /// CLAIM(claude-token-on-stdin): the usage request runs through curl
@@ -165,6 +195,28 @@ impl LiveProbes {
             Err(_) => Err("Claude usage response has no HTTP status".into()),
         }
     }
+}
+
+/// The Antigravity profile for `GEMINI_HOME`, as the donor finds it: the
+/// first T3 Antigravity profile (by name) holding a stored OAuth token, else
+/// the first with an `antigravity-acp` directory, else `~/.gemini` when it
+/// exists [uw-adapters antigravity.rs `discover_profile_dir` at 4d46bb27].
+fn antigravity_profile(home: Option<&std::path::Path>) -> Option<PathBuf> {
+    let home = home?;
+    let mut profiles: Vec<PathBuf> = std::fs::read_dir(home.join(".t3/userdata/providers/antigravity"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    profiles.sort();
+    profiles
+        .iter()
+        .find(|dir| dir.join("antigravity-acp/antigravity-oauth-token").is_file())
+        .or_else(|| profiles.iter().find(|dir| dir.join("antigravity-acp").is_dir()))
+        .cloned()
+        .or_else(|| Some(home.join(".gemini")).filter(|path| path.is_dir()))
 }
 
 /// `claudeAiOauth.accessToken`, from a bounded read.
@@ -316,11 +368,33 @@ impl Vigil {
             // | let _ = self.usage_probes.probe(provider, now, timeout).await;
             // | let notice = usage.refresh(account, now, || self.usage_probes.probe(provider, now, timeout)).await;
             let notice = usage.refresh(account, now, || self.usage_probes.probe(provider, now, timeout)).await;
+            // ↳ CLAIM(unpublished-refresh-unknown): this call shows the
+            // provider unavailable, and this process masks its rows.
+            if let Err(error) = &notice {
+                let head = format!("{} {DEFAULT_ACCOUNT}", provider_label(provider));
+                self.usage_unpublished.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(UnpublishedRefresh {
+                    provider,
+                    id: DEFAULT_ACCOUNT.to_owned(),
+                    at: now,
+                    error: error.to_string(),
+                });
+                notices.push(Advice {
+                    id: format!("usage-{}-unpublished", head.replace(' ', "-")),
+                    kind: AdviceKind::Unavailable,
+                    message: format!("{head}: {error}"),
+                    checked_at: now,
+                    value: None,
+                    resets_at: None,
+                    resets_error: None,
+                    window: None,
+                    unit: None,
+                });
+            }
             // ↳ CLAIM(probe-outage-delivery)
             // tq-mutant M-207 drop-effect assumes=A-107 killed-by=keepalive_announces_the_third_failed_poll_once_across_processes
             // | if let Ok(Some(line)) = notice.map(|_| None::<String>) {
             if let Ok(Some(line)) = notice {
-                let head = format!("{} {DEFAULT_ACCOUNT}", serde_json::to_value(provider).ok().and_then(|name| name.as_str().map(str::to_owned)).unwrap_or_default());
+                let head = format!("{} {DEFAULT_ACCOUNT}", provider_label(provider));
                 notices.push(Advice {
                     id: format!("usage-{}-outage", head.replace(' ', "-")),
                     kind: AdviceKind::Unavailable,
@@ -335,6 +409,20 @@ impl Vigil {
             }
         }
         notices
+    }
+}
+
+/// `claude`, `codex`, `gemini`.
+fn provider_label(provider: Provider) -> String {
+    serde_json::to_value(provider).ok().and_then(|name| name.as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+impl Vigil {
+    /// One load of the usage state for this process's readers, with the
+    /// refreshes this process could not publish masked.
+    pub(crate) fn usage_snapshot(&self) -> super::polling::UsageSnapshot {
+        let marks = self.usage_unpublished.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        UsageStore::new(self.store.clone()).snapshot().with_unpublished(marks)
     }
 }
 

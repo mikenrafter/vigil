@@ -15,15 +15,24 @@
 //! keepalive announces a covered item's verdict only when it changes
 //! (`<root>/usage-verdicts.json`).
 //!
+//! Deferred (module review S10, against UWT-4b and UWT-5a): no live session
+//! is attributed yet, so every observed point is background and decays as
+//! background. Slices 3 and 4 supply the attribution and the live-rate sum,
+//! but no tokens-per-percent conversion is configured, and with none
+//! attribution assigns every session 0 points; wiring it would change no
+//! verdict until the owner sets a conversion (or R6 learns one).
+//!
 //! Mating parts: [`super::burst::estimate_burst`] supplies the burn and its
-//! interval; [`UsageStore`] the stored windows; `hold.rs`, `advisory_ops.rs`
-//! and `keepalive.rs` the three readers.
+//! interval; [`Vigil::usage_snapshot`] the stored windows, read once per
+//! pass with the readers' availability rules; `hold.rs`, `advisory_ops.rs`
+//! and `keepalive.rs` the three readers; [`crate::store::Store::update_ledger`]
+//! the verdict ledger.
 
 use super::{
     WindowSample,
     burst::{BurstEstimate, BurstSample, PriorBackground, estimate_burst},
     live::DEFAULT_ACCOUNT,
-    polling::{Account, Provider, Reading, UsageStore},
+    polling::{Account, Provider, Reading},
     report::{remaining_pct, rfc3339, subject},
     same_instance,
 };
@@ -63,6 +72,16 @@ const MAX_PLAN_BYTES: u64 = 1024 * 1024;
 const SPEND_PENDING: &str = "spend: pending agentpace curves";
 
 const VERDICTS_FILE: &str = "usage-verdicts.json";
+
+/// The largest verdict ledger read or written.
+const MAX_VERDICT_BYTES: u64 = 1024 * 1024;
+
+/// The most verdicts the ledger keeps; only open items' verdicts are kept,
+/// so this is a backstop far above any real count.
+const MAX_VERDICT_KEYS: usize = 2048;
+
+/// How long a verdict pass waits for another process's pass to finish.
+const LEDGER_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -176,13 +195,35 @@ fn workload_s(items: &[&OpenItem], now: Timestamp) -> f64 {
     // | let open: f64 = items.iter().take(1).map(|item| remaining_s(&target(item, now), now)).sum();
     let open: f64 = items.iter().map(|item| remaining_s(&target(item, now), now)).sum();
     let mut plans: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
-    for (path, task) in items.iter().filter_map(|item| plan_link(item)) {
+    // ↳ CLAIM(overdue-plan-eligibility)
+    // tq-mutant M-249 condition assumes=A-149 killed-by=an_overdue_item_does_not_count_its_plan_and_is_named
+    // | for (path, task) in items.iter().filter_map(|item| plan_link(item)) {
+    for (path, task) in items.iter().filter(|item| !is_overdue(item, now)).filter_map(|item| plan_link(item)) {
         plans.entry(path).or_default().insert(task);
     }
     // ↳ CLAIM(dispatch-live-plan-sum)
     // tq-mutant M-200 drop-effect assumes=A-100 killed-by=dispatch_sums_open_items_and_only_the_remaining_tasks_of_live_plans
     // | open + plans.iter().take(1).map(|(path, linked)| plan_remaining_s(path, linked)).sum::<f64>()
     open + plans.iter().map(|(path, linked)| plan_remaining_s(path, linked)).sum::<f64>()
+}
+
+/// CLAIM(overdue-plan-eligibility): an open item past its last estimate (a
+/// crashed or forgotten agent, R9) adds neither its own seconds nor the
+/// tasks of the plan it links; it is named in the verdict instead, so the
+/// gap is visible [module review S9;
+/// an_overdue_item_does_not_count_its_plan_and_is_named].
+fn is_overdue(item: &OpenItem, now: Timestamp) -> bool {
+    matches!(target(item, now), Target::Overdue)
+}
+
+/// `; not counted, past their last estimate: a, b`, or empty.
+fn overdue_note(items: &[&OpenItem], candidate: &OpenItem, now: Timestamp) -> String {
+    let overdue: Vec<&str> = items
+        .iter()
+        .filter(|item| !(item.watch == candidate.watch && item.label == candidate.label) && is_overdue(item, now))
+        .map(|item| item.label.as_str())
+        .collect();
+    if overdue.is_empty() { String::new() } else { format!("; not counted, overdue past their last estimate: {}", overdue.join(", ")) }
 }
 
 /// The estimates of a plan's unstarted tasks, from a bounded read; 0 for an
@@ -316,8 +357,18 @@ fn details(estimate: &BurstEstimate) -> String {
 }
 
 /// One window's verdict for `candidate` and its line.
-fn window_verdict(candidate: &OpenItem, workload: f64, estimate: &BurstEstimate, latest: WindowSample, head: &str, now: Timestamp) -> (Verdict, String) {
+fn window_verdict(candidate: &OpenItem, (workload, note): (f64, &str), estimate: &BurstEstimate, latest: WindowSample, head: &str, now: Timestamp) -> (Verdict, String) {
     let quota = format!("{}% left, resets {}", remaining_pct(latest.used_pct), latest.resets_at.map_or_else(|| "unknown".to_owned(), rfc3339));
+    // CLAIM(exhausted-window): a window with nothing left fits no run until
+    // it resets, whatever burn the samples fit (zero on repeated 100%
+    // samples, none on the first one) [module review S3;
+    // an_exhausted_window_never_fits].
+    // ↳ CLAIM(exhausted-window)
+    // tq-mutant M-242 skip-branch assumes=A-142 killed-by=an_exhausted_window_never_fits
+    // | if false {
+    if latest.used_pct >= 100.0 {
+        return (Verdict::DoesNotFit, format!("{head}: run does not fit: {quota}; the window is used up until its reset{note}"));
+    }
     if estimate.window.burn_pct_per_hour.is_none() {
         return (Verdict::Unknown, format!("{head}: forecast unknown (no burn rate yet): {quota}"));
     }
@@ -339,14 +390,14 @@ fn window_verdict(candidate: &OpenItem, workload: f64, estimate: &BurstEstimate,
         // | let flag = "forecast";
         let flag = "does not fit";
         let line = format!(
-            "{head}: run {flag}: {quota}; {}, run ends {} ({:.0}% likely to run out first); {SPEND_PENDING}",
+            "{head}: run {flag}: {quota}; {}, run ends {} ({:.0}% likely to run out first); {SPEND_PENDING}{note}",
             details(estimate),
             rfc3339(run_end),
             p * 100.0,
         );
         (Verdict::DoesNotFit, line)
     } else {
-        (Verdict::Fits, format!("{head}: run fits: {quota}"))
+        (Verdict::Fits, format!("{head}: run fits: {quota}{note}"))
     }
 }
 
@@ -377,9 +428,18 @@ struct WindowCall {
 impl Vigil {
     /// The verdicts of `candidates` (each an item of `items`), one per window
     /// below the reserve on the candidate's provider account.
+    ///
+    /// CLAIM(forecast-availability): the rows are the readers' rows, so a
+    /// provider set up but no longer usable (Claude without a token) or a
+    /// refresh that was not published is unknown here too and gets no
+    /// verdict [module review S7; dispatch_ignores_a_provider_that_can_no_longer_be_polled].
+    /// Rows and history come from one load (CLAIM(one-usage-snapshot)).
     fn verdicts(&self, items: &[OpenItem], candidates: &[&OpenItem], now: Timestamp) -> Vec<WindowCall> {
-        let usage = UsageStore::new(self.store.clone());
-        let rows = usage.rows(now);
+        let usage = self.usage_snapshot();
+        // ↳ CLAIM(forecast-availability)
+        // tq-mutant M-247 wrong-argument assumes=A-147 killed-by=dispatch_ignores_a_provider_that_can_no_longer_be_polled
+        // | let rows = usage.rows(now);
+        let rows = self.usage_rows_from(&usage, now);
         let mut calls = Vec::new();
         for candidate in candidates {
             // ↳ CLAIM(dispatch-live-plan-sum)
@@ -387,6 +447,7 @@ impl Vigil {
             // | let account: Vec<&OpenItem> = items.iter().collect();
             let account: Vec<&OpenItem> = items.iter().filter(|item| item.provider == candidate.provider).collect();
             let workload = workload_s(&account, now);
+            let note = overdue_note(&account, candidate, now);
             for row in rows.iter().filter(|row| row.provider == Some(candidate.provider) && row.account.as_deref() == Some(DEFAULT_ACCOUNT)) {
                 let (Reading::Known(latest), Some(window)) = (&row.reading, &row.window) else { continue };
                 // ↳ CLAIM(dispatch-reserve)
@@ -400,9 +461,12 @@ impl Vigil {
                     continue;
                 }
                 let account = Account { provider: candidate.provider, id: DEFAULT_ACCOUNT };
+                // ↳ CLAIM(one-usage-snapshot)
+                // tq-mutant M-248 wrong-argument assumes=A-148 killed-by=a_verdict_reads_usage_state_once
+                // | let Some(estimate) = forecast(&super::polling::UsageStore::new(self.store.clone()).snapshot().history(account, window, HISTORY_LIMIT)) else { continue };
                 let Some(estimate) = forecast(&usage.history(account, window, HISTORY_LIMIT)) else { continue };
                 let head = subject(row);
-                let (verdict, message) = window_verdict(candidate, workload, &estimate, *latest, &head, now);
+                let (verdict, message) = window_verdict(candidate, (workload, &note), &estimate, *latest, &head, now);
                 calls.push(WindowCall {
                     key: format!("{}/{}|{head}", candidate.watch, candidate.label),
                     verdict,
@@ -455,43 +519,47 @@ impl Vigil {
     /// verdict on a window only when it differs from the verdict last
     /// announced for that item and window, across processes; a changed burn
     /// or end alone is not a new verdict [spec R5 ceiling, ruling 8].
+    ///
+    /// CLAIM(verdict-ledger-bound): the compare and the write are one
+    /// locked pass over the ledger (CLAIM(json-ledger-lock)); a pass that
+    /// cannot get the lock within [`LEDGER_WAIT`] announces nothing, and the
+    /// next one does. The ledger keeps only verdicts of items still open on a
+    /// live hold, at most [`MAX_VERDICT_KEYS`] of them in
+    /// [`MAX_VERDICT_BYTES`] [module review S1, S11;
+    /// verdict_ledger_prunes_gone_holds_and_reads_boundedly].
     pub(crate) fn forecast_transitions(&self, covered: &[String]) -> Vec<Advice> {
         let now = self.clock.now();
         let items = self.live_items(now);
         let candidates: Vec<&OpenItem> = items.iter().filter(|item| covered.contains(&item.watch)).collect();
         let calls = self.verdicts(&items, &candidates, now);
-        let path = self.store.root().join(VERDICTS_FILE);
-        let previous: BTreeMap<String, Verdict> = std::fs::read(&path)
-            .ok()
-            .filter(|bytes| bytes.len() as u64 <= MAX_PLAN_BYTES)
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        let mut next: BTreeMap<String, Verdict> = previous
-            .iter()
-            .filter(|(key, _)| !covered.iter().any(|watch| key.starts_with(&format!("{watch}/"))))
-            .map(|(key, verdict)| (key.clone(), *verdict))
-            .collect();
-        let mut announced = Vec::new();
-        for call in calls {
-            // ↳ CLAIM(verdict-transition)
-            if previous.get(&call.key) != Some(&call.verdict) {
-                // tq-mutant M-210 drop-effect assumes=A-110 killed-by=a_probe_jump_is_announced_once_even_when_the_next_poll_also_exhausts_the_window
-                // | if call.verdict != Verdict::DoesNotFit { announced.push(call.advice); }
-                announced.push(call.advice);
-            }
-            // tq-mutant M-211 drop-effect assumes=A-111 killed-by=a_probe_jump_is_announced_once_even_when_the_next_poll_also_exhausts_the_window
-            // | if call.verdict != Verdict::DoesNotFit { next.insert(call.key, call.verdict); }
-            next.insert(call.key, call.verdict);
+        if calls.is_empty() && !self.store.root().join(VERDICTS_FILE).exists() {
+            return Vec::new();
         }
-        if next != previous
-            && let Ok(bytes) = serde_json::to_vec(&next)
-        {
-            let temporary = path.with_extension("json.tmp");
-            if std::fs::write(&temporary, bytes).is_ok() {
-                let _ = std::fs::rename(&temporary, &path);
+        let open: BTreeSet<String> = items.iter().map(|item| format!("{}/{}", item.watch, item.label)).collect();
+        let pass = |next: &mut BTreeMap<String, Verdict>| {
+            let previous = next.clone();
+            // ↳ CLAIM(verdict-ledger-bound)
+            // tq-mutant M-250 drop-effect assumes=A-150 killed-by=verdict_ledger_prunes_gone_holds_and_reads_boundedly
+            // | next.retain(|key, _| !covered.iter().any(|watch| key.starts_with(&format!("{watch}/"))));
+            next.retain(|key, _| !covered.iter().any(|watch| key.starts_with(&format!("{watch}/"))) && key.rsplit_once('|').is_some_and(|(item, _)| open.contains(item)));
+            let mut announced = Vec::new();
+            for call in calls {
+                // ↳ CLAIM(verdict-transition)
+                if previous.get(&call.key) != Some(&call.verdict) {
+                    // tq-mutant M-210 drop-effect assumes=A-110 killed-by=a_probe_jump_is_announced_once_even_when_the_next_poll_also_exhausts_the_window
+                    // | if call.verdict != Verdict::DoesNotFit { announced.push(call.advice); }
+                    announced.push(call.advice);
+                }
+                // tq-mutant M-211 drop-effect assumes=A-111 killed-by=a_probe_jump_is_announced_once_even_when_the_next_poll_also_exhausts_the_window
+                // | if call.verdict != Verdict::DoesNotFit { next.insert(call.key, call.verdict); }
+                next.insert(call.key, call.verdict);
             }
-        }
-        announced
+            while next.len() > MAX_VERDICT_KEYS {
+                next.pop_first();
+            }
+            announced
+        };
+        self.store.update_ledger(VERDICTS_FILE, MAX_VERDICT_BYTES, LEDGER_WAIT, pass).ok().flatten().unwrap_or_default()
     }
 }
 
