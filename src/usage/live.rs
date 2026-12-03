@@ -368,7 +368,7 @@ impl Vigil {
             // | let _ = self.usage_probes.probe(provider, now, timeout).await;
             // | let notice = usage.refresh(account, now, || self.usage_probes.probe(provider, now, timeout)).await;
             let notice = usage.refresh(account, now, || self.usage_probes.probe(provider, now, timeout)).await;
-            // ↳ CLAIM(unpublished-refresh-unknown): UsageStore masks failed
+            // ↳ CLAIM(failure-is-unknown): UsageStore masks failed
             // publications, and the call surfaces the refresh error.
             if let Err(error) = &notice {
                 let head = format!("{} {DEFAULT_ACCOUNT}", provider_label(provider));
@@ -450,7 +450,7 @@ impl Vigil {
     }
 
     fn usage_store(&self) -> UsageStore {
-        UsageStore::with_failures(self.store.clone(), self.usage_unpublished.clone())
+        UsageStore::with_unwritable(self.store.clone(), self.usage_unwritable.clone())
     }
 }
 

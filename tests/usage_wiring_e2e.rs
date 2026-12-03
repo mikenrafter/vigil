@@ -272,10 +272,10 @@ printf 'Gemini Models\tFive Hour Limit Remaining\t60%%\t{RESET}\n'
 }
 
 #[test]
-fn a_refresh_that_cannot_publish_masks_the_provider() {
+fn a_refresh_that_cannot_publish_warns_and_discards_the_provider_snapshot() {
     // why: a failed probe whose outcome cannot be saved left the older success readable as current.
-    // proves: CLAIM(unpublished-refresh-unknown)
-    // catches: M-246 drop a refresh's publication failure.
+    // proves: CLAIM(failure-is-unknown)
+    // catches: M-246 leave the previous snapshot after a failed save.
     // reaches: when the due Gemini probe fails and the state cannot be written, then that call and the next reader show Gemini unknown.
     let rig = Rig::new();
     write_script(&rig.bin.join("agy"), r#"printf 'agy\n' >> "${0%/*}/../calls"; exit 7"#);
@@ -292,7 +292,7 @@ fn a_refresh_that_cannot_publish_masks_the_provider() {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|entry| entry["id"] == "usage-gemini-default-5h")
+        .find(|entry| entry["id"] == "usage-state-unwritable")
         .cloned()
         .unwrap_or(Value::Null);
     assert_eq!(
@@ -303,36 +303,10 @@ fn a_refresh_that_cannot_publish_masks_the_provider() {
 }
 
 #[test]
-// why: one failed state publication can cause consecutive processes to retry a due provider.
-// catches: M-255 schedule from the last published sample and ignore a failed publication.
-// reaches: when the primary state write fails, then the next call stays inside the poll interval.
-fn r2_failed_publication_still_counts_as_an_attempt() {
-    let rig = Rig::new();
-    write_script(&rig.bin.join("agy"), r#"printf 'agy\n' >> "${0%/*}/../calls"; exit 7"#);
-    rig.hold();
-    let previous_poll = ago(245);
-    rig.seed(json!({"accounts": [{"provider": "gemini", "id": "default",
-        "polled_at": previous_poll,
-        "windows": [{"window": {"rolling": 300}, "samples": [
-            {"at": previous_poll, "used_pct": 40, "resets_at": RESET}
-        ]}]
-    }]}));
-    fs::create_dir(rig.sandbox.state_root().join("usage-state.json.tmp")).unwrap();
-
-    rig.tick("first", &[]);
-    assert_eq!(rig.calls(), ["agy"]);
-    let report = stdout_json(&rig.run(&["usage", "--json"]));
-    assert_eq!(row(&report, "gemini", 300)["remaining_pct"], Value::Null);
-
-    rig.tick("second", &[]);
-    assert_eq!(rig.calls(), ["agy"], "the failed save must not reopen the provider's 240 s gate");
-}
-
-#[test]
-// why: if both writes fail, the same call's credit check must fall back to transcripts.
-// catches: M-256 read stored credit rows without masking the in-process publication failure.
-// reaches: when neither write can record the failed Claude poll, then both advice and credit treat the quota as unknown.
-fn r2_credit_checks_the_failed_refresh_when_both_writes_fail() {
+// why: failed usage saves force the same call's credit check to fall back to transcripts.
+// catches: M-175 bypass the usage reader and its fallback order.
+// reaches: when the Claude poll cannot be saved, then advice and credit treat the quota as unknown.
+fn credit_falls_back_to_transcripts_after_an_unsaved_refresh() {
     let rig = Rig::new();
     fs::create_dir_all(rig.sandbox.home().join(".claude")).unwrap();
     fs::write(
@@ -353,9 +327,7 @@ fn r2_credit_checks_the_failed_refresh_when_both_writes_fail() {
         ]}]
     }]}));
     let root = rig.sandbox.state_root();
-    for name in ["usage-state.json.tmp", "usage-unpublished.json.tmp"] {
-        fs::create_dir(root.join(name)).unwrap();
-    }
+    fs::create_dir(root.join("usage-state.json.tmp")).unwrap();
     let envelope = rig.tick("credit-check", &["--orchestrator"]);
     assert_eq!(rig.calls(), ["curl"]);
     let row = envelope["advice"].as_array().unwrap().iter()

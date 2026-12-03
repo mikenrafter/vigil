@@ -180,18 +180,17 @@ pub struct Vigil {
     pub(crate) hook_runner: Arc<dyn crate::credit::CreditHookRunner>,
     /// The provider usage probes a live call refreshes (`usage/live.rs`).
     pub(crate) usage_probes: crate::usage::live::LiveProbes,
-    /// Refreshes this process polled but could not publish; they mask their
-    /// accounts for this process's readers (CLAIM(unpublished-refresh-unknown)).
-    pub(crate) usage_unpublished: crate::usage::polling::PublicationFailures,
+    /// When this process could not save usage, shared by its usage readers (CLAIM(failure-is-unknown)).
+    pub(crate) usage_unwritable: crate::usage::polling::UnwritableUsage,
 }
 
 impl Vigil {
     /// The creating cwd is the process's current directory.
     pub fn new(root: impl Into<PathBuf>, clock: Arc<dyn Clock>, judge: Arc<dyn Judge>, config: Config) -> Vigil {
         let root = root.into();
-        let usage_unpublished = crate::usage::polling::PublicationFailures::default();
+        let usage_unwritable = crate::usage::polling::UnwritableUsage::default();
         let credit_probe = Arc::new(crate::credit::SystemCreditProbe::new(&root, &config)
-            .with_publication_failures(usage_unpublished.clone()));
+            .with_unwritable_usage(usage_unwritable.clone()));
         let usage_probes = crate::usage::live::LiveProbes::from_config(&config);
         Vigil {
             reminder_refresh: Mutex::new(None),
@@ -210,7 +209,7 @@ impl Vigil {
             credit_probe,
             hook_runner: Arc::new(crate::credit::ProcessHookRunner),
             usage_probes,
-            usage_unpublished,
+            usage_unwritable,
         }
     }
 

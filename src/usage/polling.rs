@@ -19,8 +19,8 @@
 //!
 //! Mating parts: the estimator in `usage.rs` consumes [`UsageStore::history`];
 //! `Store::save_usage_state` publishes poll outcomes, and
-//! `Store::save_usage_failure` publishes a masked generation through a
-//! second staging path. `live.rs` supplies the probes. Usage, advice and
+//! `Store::discard_usage_state` removes a snapshot after a failed save.
+//! `live.rs` supplies the probes. Usage, advice and
 //! credit all read through [`UsageStore::snapshot`].
 
 use super::{WindowSample, same_instance};
@@ -97,17 +97,13 @@ const INSTANCES_KEPT: usize = 2;
 /// the whole-instance rate's anchor; the newest cover the short lookback.
 const SAMPLES_PER_INSTANCE: usize = 12;
 
-/// The legacy marker file, read only for pre-migration state.
-const UNPUBLISHED_FILE: &str = "usage-unpublished.json";
-
-/// The largest unpublished-refresh file read.
-const MAX_UNPUBLISHED_BYTES: u64 = 16 * 1024;
-
 /// The longest probe error kept in the state file.
 const MAX_ERROR_BYTES: usize = 300;
 
 /// Why a window that the latest successful poll left out has no reading.
 const UNREPORTED: &str = "the latest poll did not report this window";
+
+const UNWRITABLE: &str = "the latest usage refresh could not be saved";
 
 /// Decode one provider response, observed at `now`.
 ///
@@ -376,15 +372,8 @@ pub(crate) struct UsageRow {
 /// `<root>/usage-state.json`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct UsageState {
-    /// Ledgers written before generation tracking decode as generation zero.
-    #[serde(default)]
-    generation: u64,
     #[serde(default)]
     accounts: Vec<AccountState>,
-    /// Absent in the legacy format. An empty list is a committed generation
-    /// with no publication failures, even if the old marker file remains.
-    #[serde(default)]
-    unpublished: Option<Vec<UnpublishedRefresh>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -400,57 +389,12 @@ struct AccountState {
     windows: Vec<WindowHistory>,
 }
 
-/// A refresh whose outcome could not be written to the state file. Its windows read as unknown with `error` until a poll is published
-/// (CLAIM(unpublished-refresh-unknown)).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct UnpublishedRefresh {
-    provider: Provider,
-    id: String,
-    at: Timestamp,
-    error: String,
-}
-
-impl UnpublishedRefresh {
-    fn account(&self) -> Account<'_> {
-        Account { provider: self.provider, id: &self.id }
-    }
-
-    fn is(&self, account: Account<'_>) -> bool {
-        self.provider == account.provider && self.id == account.id
-    }
-}
-
-#[derive(Debug, Default)]
-struct PublicationState {
-    highest_generation: Option<u64>,
-    failures: Vec<UnpublishedRefresh>,
-}
-
-impl PublicationState {
-    fn observe(&mut self, state: &UsageState) {
-        // With no prior observation, the first readable generation establishes
-        // the baseline [S22; r5_missing_path_recovery_does_not_supersede_failed_publication].
-        // tq-mutant M-261 condition assumes=A-161 killed-by=r4_read_recovery_alone_does_not_supersede_failed_publication,r5_missing_path_recovery_does_not_supersede_failed_publication,r5_clock_rollback_recovery_does_not_supersede_failed_publication
-        // | if self.highest_generation.is_none_or(|seen| state.generation > seen) {
-        if self.highest_generation.is_some_and(|seen| state.generation > seen) {
-            self.failures.clear();
-        } else {
-            self.failures.retain(|failure| state.unpublished(failure.account()) != Some(failure));
-        }
-        self.highest_generation = self.highest_generation.max(Some(state.generation));
-    }
-
-    fn published(&mut self, generation: u64) {
-        self.highest_generation = Some(generation);
-        self.failures.clear();
-    }
-}
-
+/// The last failed save in this process, shared with the credit reader.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct PublicationFailures(Arc<Mutex<PublicationState>>);
+pub(crate) struct UnwritableUsage(Arc<Mutex<Option<Timestamp>>>);
 
-impl PublicationFailures {
-    fn lock(&self) -> std::sync::MutexGuard<'_, PublicationState> {
+impl UnwritableUsage {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Timestamp>> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
@@ -515,7 +459,7 @@ impl AccountState {
         // inclusive, then unknown [spec R2 ceiling;
         // a_cache_read_expires_only_after_two_poll_intervals].
         // ↳ CLAIM(cache-freshness)
-        // tq-mutant M-117 wrong-constant assumes=A-17 killed-by=a_cache_read_expires_only_after_two_poll_intervals,r3_unwritable_state_warns_the_writer_and_bounds_other_readers
+        // tq-mutant M-117 wrong-constant assumes=A-17 killed-by=a_cache_read_expires_only_after_two_poll_intervals
         // | if now <= latest.at.plus_secs(u64::MAX) {
         if now <= latest.at.plus_secs(CACHE_LIFETIME_S.unsigned_abs()) {
             Reading::Known(*latest)
@@ -536,9 +480,7 @@ impl AccountState {
 }
 
 impl UsageState {
-    fn encode_next(&mut self) -> io::Result<Vec<u8>> {
-        self.generation = self.generation.checked_add(1)
-            .ok_or_else(|| io::Error::other("usage state generation exhausted"))?;
+    fn encode(&self) -> io::Result<Vec<u8>> {
         let bytes = serde_json::to_vec(self)?;
         if bytes.len() as u64 > MAX_STATE_BYTES {
             return Err(io::Error::other(format!("usage state of {} bytes exceeds the {MAX_STATE_BYTES}-byte read limit", bytes.len())));
@@ -550,24 +492,11 @@ impl UsageState {
         self.accounts.iter().find(|state| state.is(account))
     }
 
-    fn unpublished(&self, account: Account<'_>) -> Option<&UnpublishedRefresh> {
-        self.unpublished.iter().flatten().find(|mark| mark.is(account))
-    }
-
     fn last_attempt(&self, account: Account<'_>) -> Option<Timestamp> {
         // ↳ CLAIM(account-poll-cadence)
         // tq-mutant M-123 skip-branch assumes=A-23 killed-by=a_failed_attempt_uses_the_same_shared_poll_interval
-        // | let polled_at = self.account(account).filter(|state| state.outage.is_none()).map(|state| state.polled_at);
-        let polled_at = self.account(account).map(|state| state.polled_at);
-        // tq-mutant M-255 wrong-argument assumes=A-155 killed-by=r2_failed_publication_still_counts_as_an_attempt
-        // | polled_at
-        self.unpublished(account).map(|mark| mark.at).or(polled_at)
-    }
-
-    fn mark_unpublished(&mut self, mark: UnpublishedRefresh) {
-        let marks = self.unpublished.get_or_insert_default();
-        marks.retain(|older| !older.is(mark.account()));
-        marks.push(mark);
+        // | self.account(account).filter(|state| state.outage.is_none()).map(|state| state.polled_at)
+        self.account(account).map(|state| state.polled_at)
     }
 
     /// Record one poll's outcome. Returns the outage line on the poll that
@@ -692,17 +621,17 @@ fn truncated(mut text: String, limit: usize) -> String {
 /// than [`MAX_STATE_BYTES`] + 1 bytes of it.
 pub(crate) struct UsageStore {
     store: Store,
-    failures: PublicationFailures,
+    unwritable: UnwritableUsage,
 }
 
 impl UsageStore {
     #[cfg(test)]
     pub(crate) fn new(store: Store) -> Self {
-        Self::with_failures(store, PublicationFailures::default())
+        Self::with_unwritable(store, UnwritableUsage::default())
     }
 
-    pub(crate) fn with_failures(store: Store, failures: PublicationFailures) -> Self {
-        Self { store, failures }
+    pub(crate) fn with_unwritable(store: Store, unwritable: UnwritableUsage) -> Self {
+        Self { store, unwritable }
     }
 
     /// Makes a due poll while a hold is live. Returns a one-time outage line
@@ -747,45 +676,27 @@ impl UsageStore {
         }
         let state = snapshot.state;
         let outcome = probe().await;
-        let mut local = self.failures.lock();
-        let mut base = state.unwrap_or_else(|_| UsageState {
-            unpublished: Some(local.failures.clone()),
-            ..UsageState::default()
-        });
-        base.generation = local.highest_generation.unwrap_or_default();
-        let mut next = base.clone();
-        next.unpublished.get_or_insert_default().retain(|mark| !mark.is(account));
+        let mut local = self.unwritable.lock();
+        let mut next = state.unwrap_or_default();
         let notice = next.record(account, now, outcome);
-        let saved = next.encode_next().and_then(|bytes| {
+        let saved = next.encode().and_then(|bytes| {
             self.store.save_usage_state(&lock, &bytes).map_err(io::Error::other)
         });
         match saved {
             Ok(()) => {
-                local.published(next.generation);
+                *local = None;
                 Ok(notice)
             }
             Err(error) => {
-                // CLAIM(unpublished-refresh-unknown): a failed publication
-                // masks the older sample in the same atomic file; if that
-                // write also fails, this process still masks it [S6, S15–17;
-                // a_refresh_that_cannot_publish_masks_the_provider].
-                let error = format!("usage refresh at {} was not saved: {error}", rfc3339(now));
-                let mark = UnpublishedRefresh {
-                    provider: account.provider,
-                    id: account.id.to_owned(),
-                    at: now,
-                    error: truncated(error.clone(), MAX_ERROR_BYTES),
-                };
-                base.mark_unpublished(mark.clone());
-                if base.encode_next().and_then(|bytes| {
-                    self.store.save_usage_failure(&lock, &bytes).map_err(io::Error::other)
-                }).is_ok() {
-                    local.published(base.generation);
-                } else {
-                    local.failures.retain(|failure| !failure.is(account));
-                    local.failures.push(mark);
-                }
-                Err(io::Error::other(error))
+                // ↳ CLAIM(failure-is-unknown): remove the old snapshot if
+                // possible. The writer masks its readings even if unlink fails
+                // [an_unsaved_refresh_unlinks_the_previous_usage_snapshot,
+                // r3_unwritable_state_warns_the_writer_and_bounds_other_readers].
+                // tq-mutant M-246 drop-effect assumes=A-146 killed-by=an_unsaved_refresh_unlinks_the_previous_usage_snapshot
+                // | let _ = &lock;
+                self.store.discard_usage_state(&lock);
+                *local = Some(now);
+                Err(io::Error::other(format!("usage refresh at {} was not saved: {error}", rfc3339(now))))
             }
         }
     }
@@ -802,55 +713,21 @@ impl UsageStore {
         accounts.map(|account| usage.next_due(account, now).unwrap_or(now)).min()
     }
 
-    /// The recorded unpublished refreshes; none when the file is missing,
-    /// oversized or not a list.
-    fn load_legacy_unpublished(&self, state: &UsageState) -> Vec<UnpublishedRefresh> {
-        let Ok(file) = MeteredFile::open(&self.store.root().join(UNPUBLISHED_FILE)) else { return Vec::new() };
-        let mut bytes = Vec::new();
-        if file.take(MAX_UNPUBLISHED_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_UNPUBLISHED_BYTES {
-            return Vec::new();
-        }
-        let mut marks: Vec<UnpublishedRefresh> = serde_json::from_slice(&bytes).unwrap_or_default();
-        marks.retain(|mark| state.account(mark.account()).is_none_or(|account| mark.at > account.polled_at));
-        marks
-    }
-
-    /// CLAIM(one-usage-snapshot): samples, publication failures and history
-    /// come from one load of the current state [S8, S15;
-    /// a_verdict_reads_usage_state_once;
-    /// r2_recovery_cannot_unmask_a_pre_failure_snapshot].
+    /// CLAIM(one-usage-snapshot): rows and history come from one load of
+    /// usage state [S8; a_verdict_reads_usage_state_once].
     pub(crate) fn snapshot(&self) -> UsageSnapshot {
-        let mut local = self.failures.lock();
-        let loaded = self.load();
-        #[cfg(test)]
-        tests::r2_after_state_read();
-        if let Ok(Some(state)) = &loaded {
-            local.observe(state);
-        }
-        let mut state = loaded.map(Option::unwrap_or_default);
-        if let Ok(state) = &mut state {
-            // The legacy sidecar is immutable for new writers, even after migration.
-            // tq-mutant M-254 condition assumes=A-154 killed-by=r2_recovery_cannot_unmask_a_pre_failure_snapshot
-            // | if true {
-            if state.unpublished.is_none() {
-                state.unpublished = Some(self.load_legacy_unpublished(state));
-            }
-            for failure in &local.failures {
-                state.mark_unpublished(failure.clone());
-            }
-        }
-        UsageSnapshot { state, unpublished_locally: local.failures.clone() }
+        let local = self.unwritable.lock();
+        UsageSnapshot { state: self.load().map(Option::unwrap_or_default), unwritable_since: *local }
     }
 
     #[cfg(test)]
     pub(crate) fn read(&self, account: Account<'_>, window: &Window, now: Timestamp) -> Reading {
-        match self.snapshot().state {
-            Ok(state) => {
-                if let Some(mark) = state.unpublished(account) {
-                    return Reading::Unknown(mark.error.clone());
-                }
-                state.account(account).map_or_else(|| Reading::Unknown("no sample".into()), |account| account.reading(window, now))
-            }
+        let snapshot = self.snapshot();
+        if snapshot.unwritable_since(now).is_some() {
+            return Reading::Unknown(UNWRITABLE.into());
+        }
+        match snapshot.state {
+            Ok(state) => state.account(account).map_or_else(|| Reading::Unknown("no sample".into()), |account| account.reading(window, now)),
             Err(reason) => Reading::Unknown(reason),
         }
     }
@@ -909,23 +786,21 @@ impl UsageStore {
 #[derive(PartialEq)]
 pub(crate) struct UsageSnapshot {
     state: Result<UsageState, String>,
-    unpublished_locally: Vec<UnpublishedRefresh>,
+    unwritable_since: Option<Timestamp>,
 }
 
 impl UsageSnapshot {
     /// CLAIM(account-poll-cadence): each account's latest attempt sets its
-    /// next due time, including a local attempt when state is unreadable.
-    /// A clock that went backwards allows a new poll [spec R1, R2, review S19;
-    /// refresh_opens_at_two_hundred_forty_seconds;
+    /// next due time. When the root cannot be written, the writer backs off
+    /// for the same interval before retrying any provider. A backwards clock
+    /// allows a new poll [R1, R2; refresh_opens_at_two_hundred_forty_seconds;
     /// r3_unreadable_state_keeps_local_poll_cadence].
     fn next_due(&self, account: Account<'_>, now: Timestamp) -> Option<Timestamp> {
-        let attempt = match &self.state {
-            Ok(state) => state.last_attempt(account),
-            // ↳ CLAIM(account-poll-cadence)
-            // tq-mutant M-260 wrong-fallback assumes=A-160 killed-by=r3_unreadable_state_keeps_local_poll_cadence
-            // | Err(_) => None,
-            Err(_) => self.unpublished_locally.iter().find(|mark| mark.is(account)).map(|mark| mark.at),
-        }?;
+        let stored = self.state.as_ref().ok().and_then(|state| state.last_attempt(account));
+        // ↳ CLAIM(account-poll-cadence)
+        // tq-mutant M-260 wrong-fallback assumes=A-160 killed-by=r3_unreadable_state_keeps_local_poll_cadence
+        // | let attempt = stored.filter(|at| *at <= now)?;
+        let attempt = stored.into_iter().chain(self.unwritable_since).filter(|at| *at <= now).max()?;
         let elapsed = now.secs_since(attempt);
         // ↳ CLAIM(account-poll-cadence)
         // tq-mutant M-116 boundary assumes=A-16 killed-by=refresh_opens_at_two_hundred_forty_seconds
@@ -937,20 +812,21 @@ impl UsageSnapshot {
         }
     }
 
-    pub(super) fn last_unpublished_attempt(&self) -> Option<Timestamp> {
-        self.unpublished_locally.iter().map(|mark| mark.at).max()
+    pub(super) fn unwritable_since(&self, now: Timestamp) -> Option<Timestamp> {
+        self.unwritable_since.filter(|at| now < at.plus_secs(CACHE_LIFETIME_S.unsigned_abs()))
     }
 
     /// Every stored window's reading: per account its
     /// windows in stored order, and an account with no window yet as one row
     /// with no window. An unreadable state file is one row with no provider.
-    /// An account with an unpublished refresh reads as unknown with
-    /// that refresh's error. Never probes.
+    /// The writer reports unknown after an unsaved refresh. Never probes.
     pub(crate) fn rows(&self, now: Timestamp) -> Vec<UsageRow> {
         let state = match &self.state {
             Ok(state) => state,
             Err(reason) => return vec![UsageRow { provider: None, account: None, window: None, reading: Reading::Unknown(reason.clone()) }],
         };
+        // ↳ CLAIM(failure-is-unknown)
+        let unwritable = self.unwritable_since(now).is_some();
         let mut rows = Vec::new();
         for account in &state.accounts {
             let row = |window: Option<&Window>, reading| UsageRow {
@@ -959,27 +835,17 @@ impl UsageSnapshot {
                 window: window.cloned(),
                 reading,
             };
-            // ↳ CLAIM(unpublished-refresh-unknown)
-            // tq-mutant M-246 drop-effect assumes=A-146 killed-by=a_refresh_that_cannot_publish_masks_the_provider
-            // | let unpublished: Option<&UnpublishedRefresh> = None;
-            let unpublished = state.unpublished(Account { provider: account.provider, id: &account.id });
             if account.windows.is_empty() {
-                let reason = unpublished.map(|mark| mark.error.clone()).or_else(|| account.outage.as_ref().map(|outage| outage.error.clone()));
-                rows.push(row(None, Reading::Unknown(reason.unwrap_or_else(|| "no sample".to_owned()))));
+                let reason = account.outage.as_ref().map_or("no sample", |outage| outage.error.as_str());
+                rows.push(row(None, Reading::Unknown(reason.into())));
             }
             for history in &account.windows {
-                let reading = unpublished.map_or_else(|| account.reading(&history.window, now), |mark| Reading::Unknown(mark.error.clone()));
+                let reading = if unwritable {
+                    Reading::Unknown(UNWRITABLE.into())
+                } else {
+                    account.reading(&history.window, now)
+                };
                 rows.push(row(Some(&history.window), reading));
-            }
-        }
-        for mark in state.unpublished.iter().flatten() {
-            if state.account(Account { provider: mark.provider, id: &mark.id }).is_none() {
-                rows.push(UsageRow {
-                    provider: Some(mark.provider),
-                    account: Some(mark.id.clone()),
-                    window: None,
-                    reading: Reading::Unknown(mark.error.clone()),
-                });
             }
         }
         rows

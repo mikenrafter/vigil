@@ -179,10 +179,8 @@ pub fn write_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreErr
 /// each stage, see `fault.rs`). `Err` is the failing stage's own error; a
 /// failed cleanup of the `.tmp` never replaces it (N3).
 fn write_staged(path: &Path, bytes: &[u8], attempt: &Attempt) -> io::Result<()> {
-    write_from_stage(path, &tmp_path(path), bytes, attempt)
-}
-
-fn write_from_stage(path: &Path, tmp: &Path, bytes: &[u8], attempt: &Attempt) -> io::Result<()> {
+    let stage = tmp_path(path);
+    let tmp = stage.as_path();
     use std::io::Write;
     attempt.at(Stage::Create)?;
     let mut file = File::create(tmp)?;
@@ -478,8 +476,8 @@ impl Store {
     /// it takes as a witness: only the poll that holds `credit.lock` writes
     /// the usage history (CLAIM(shared-usage-lock)). The fault seam sees it as
     /// `WriteKind::CreditState` on the usage path, because both files are
-    /// committed under the same lock. No reserve and no retry: on failure the
-    /// previous file stays and the next due poll writes again.
+    /// committed under the same lock. On failure the usage store tries to
+    /// discard the old file under that lock.
     pub(crate) fn save_usage_state(&self, _held: &CreditLock, bytes: &[u8]) -> Result<(), StoreError> {
         let path = self.usage_state_path();
         std::fs::create_dir_all(&self.root).map_err(io_error)?;
@@ -488,14 +486,10 @@ impl Store {
             .map_err(|error| StoreError::write_failed(&error, WriteContext { path: path.clone(), state_root: Some(self.root.clone()), first_error: None }))
     }
 
-    /// Publish the masked generation to the same state path under the credit
-    /// lock, even if the primary staging path is unusable.
-    pub(crate) fn save_usage_failure(&self, _held: &CreditLock, bytes: &[u8]) -> Result<(), StoreError> {
-        let path = self.usage_state_path();
-        let stage = self.root.join("usage-unpublished.json.tmp");
-        let attempt = self.faults.begin(WriteKind::CreditState, &path);
-        write_from_stage(&path, &stage, bytes, &attempt)
-            .map_err(|error| StoreError::write_failed(&error, WriteContext { path: path.clone(), state_root: Some(self.root.clone()), first_error: None }))
+    /// Invalidate the stored quota under the same credit lock as the save.
+    /// If the directory refuses unlink, readers still enforce sample expiry.
+    pub(crate) fn discard_usage_state(&self, _held: &CreditLock) {
+        let _ = std::fs::remove_file(self.usage_state_path());
     }
 
     /// CLAIM(json-ledger-lock): one locked read-modify-write of the small JSON

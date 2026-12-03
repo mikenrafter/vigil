@@ -239,12 +239,12 @@ impl Vigil {
             })
             .collect();
         // CLAIM(usage-state-unwritable): the process that could not publish
-        // either generation warns until the snapshot supersedes its failure
+        // warns until it saves again or the failure reaches the cache limit
         // [review S18; r3_unwritable_state_warns_the_writer_and_bounds_other_readers].
         // ↳ CLAIM(usage-state-unwritable)
         // tq-mutant M-259 drop-effect assumes=A-159 killed-by=r3_unwritable_state_warns_the_writer_and_bounds_other_readers
-        // | if let Some(at) = snapshot.last_unpublished_attempt().filter(|_| false) {
-        if let Some(at) = snapshot.last_unpublished_attempt() {
+        // | if let Some(at) = snapshot.unwritable_since(now).filter(|_| false) {
+        if let Some(at) = snapshot.unwritable_since(now) {
             let path = self.store.usage_state_path();
             advice.push(Advice::unavailable(
                 "usage-state-unwritable",
