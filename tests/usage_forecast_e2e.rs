@@ -334,3 +334,75 @@ fn a_research_run_without_a_p50_gets_the_forecast_only_below_the_reserve() {
         "boundary {boundary}; below {below}",
     );
 }
+
+fn wait_for_gate(rig: &ForecastRig, hold: &str, gate: &str) -> Value {
+    rig.run(&["hold", "add", hold, "--for", "until:2020-01-01T00:00:00Z", "--label", gate]);
+    let path = rig.sandbox.state_root().join("watches").join(format!("{hold}.json"));
+    let mut watch: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // Advance sensing cadence without changing the age of the run itself.
+    watch["last_tick_at"] = json!(rig.stamp(-245));
+    fs::write(path, watch.to_string()).unwrap();
+    let reply = rig.run(&["keepalive", hold, "--max-s", "30"]);
+    assert_eq!(reply["status"], "pending");
+    assert!(reply["events"].to_string().contains(gate), "{reply}");
+    reply
+}
+
+#[test]
+fn a_probe_jump_is_announced_once_even_when_the_next_poll_also_exhausts_the_window() {
+    // why: R5 requires a fresh warning after a changed verdict and silence across repeated polls with that verdict.
+    // proves: CLAIM(usage-verdict-transition)
+    // catches: M-210 drop the fit-to-nonfit transition; M-211 repeat an unchanged nonfit verdict on each actual poll.
+    // reaches: when the candidate fits under the first pace, then two live probe calls both project exhaustion before its P50.
+    let rig = ForecastRig::new();
+    rig.hold("session");
+    rig.seed(&[(-3600, 85), (-240, 86)]);
+    let path = rig.usage_state();
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["accounts"][0]["provider"] = json!("gemini");
+    rig.save_usage(&state);
+    let initial = rig.run(&[
+        "hold", "add", "session", "--for", "none", "--label", "worker",
+        "--meta", "p50=5000", "--meta", "p80=6000", "--meta", "model=gemini-3-pro",
+    ]);
+
+    write_script(&rig.bin.join("agy"), &format!(
+        "printf 'agy\\n' >> \"${{0%/*}}/../calls\"\nprintf 'Gemini Models\\tFive Hour Limit Remaining\\t5%%\\t{}\\n'\n",
+        rig.reset(),
+    ));
+    let mut warnings = Vec::new();
+    for gate in ["first-poll", "next-poll"] {
+        let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        state["accounts"][0]["polled_at"] = json!(rig.stamp(-245));
+        rig.save_usage(&state);
+        let report = wait_for_gate(&rig, "session", gate);
+        warnings.push(dispatch_lines(&report).iter().filter(|line| line.contains("does not fit")).count());
+    }
+    let calls = fs::read_to_string(rig.bin.join("../calls")).unwrap();
+    assert_eq!((calls.lines().count(), fits(&dispatch_lines(&initial)), warnings), (2, true, vec![1, 0]));
+}
+
+#[test]
+fn advice_compares_against_p80_only_after_the_open_items_p50_has_elapsed() {
+    // why: keeping P50 after it elapses hides the projected exhaustion of a still-running item.
+    // proves: CLAIM(usage-next-quantile)
+    // catches: M-212 compare against P50 forever; M-213 use P80 from the start.
+    // reaches: when the item passes its 600 s target, then its unelapsed P80 exposes the projected exhaustion.
+    let rig = ForecastRig::new();
+    rig.hold("work");
+    rig.seed(&[(-240, 84), (0, 86)]);
+    rig.add("work", "candidate", 600, 3000, &[]);
+
+    let before = rig.run(&["advice", "--json"]);
+    let watch_path = rig.sandbox.state_root().join("watches/work.json");
+    let mut watch: Value = serde_json::from_slice(&fs::read(&watch_path).unwrap()).unwrap();
+    assert_eq!(watch["items"][0]["label"], "candidate");
+    watch["items"][0]["added_at"] = json!(rig.stamp(-900));
+    fs::write(watch_path, watch.to_string()).unwrap();
+    let after = rig.run(&["advice", "--json"]);
+    let verdicts = |report: &Value| dispatch_lines(report).iter().filter(|line| line.contains("does not fit")).count();
+
+    // The projected 1680 s wins against P50=600 s. Once P50 passes,
+    // 3000 - 900 = 2100 s remain and the same quota can no longer fit.
+    assert_eq!((verdicts(&before), verdicts(&after)), (0, 1), "{before} / {after}");
+}

@@ -124,6 +124,8 @@ fn target(item: &OpenItem, now: Timestamp) -> Target {
         // | return Target::Unknown;
         return if item.meta.get("kind").is_some_and(|kind| kind == "research") { Target::Research } else { Target::Unknown };
     };
+    // tq-mutant M-213 wrong-argument assumes=A-113 killed-by=advice_compares_against_p80_only_after_the_open_items_p50_has_elapsed
+    // | let at_p50 = item.added_at.plus_secs(quantile(&item.meta, "p80").unwrap_or(p50));
     let at_p50 = item.added_at.plus_secs(p50);
     // ↳ CLAIM(dispatch-run-target)
     // tq-mutant M-199 condition assumes=A-99 killed-by=decaying_exhaustion_discloses_details_at_sixty_percent_instead_of_fifty
@@ -131,6 +133,8 @@ fn target(item: &OpenItem, now: Timestamp) -> Target {
     if now < at_p50 {
         return Target::At(at_p50);
     }
+    // tq-mutant M-212 wrong-fallback assumes=A-112 killed-by=advice_compares_against_p80_only_after_the_open_items_p50_has_elapsed replaces=4
+    // | Target::At(at_p50)
     match quantile(&item.meta, "p80").map(|p80| item.added_at.plus_secs(p80)) {
         Some(at_p80) if now < at_p80 => Target::At(at_p80),
         _ => Target::Overdue,
@@ -471,8 +475,12 @@ impl Vigil {
         for call in calls {
             // ↳ CLAIM(verdict-transition)
             if previous.get(&call.key) != Some(&call.verdict) {
+                // tq-mutant M-210 drop-effect assumes=A-110 killed-by=a_probe_jump_is_announced_once_even_when_the_next_poll_also_exhausts_the_window
+                // | if call.verdict != Verdict::DoesNotFit { announced.push(call.advice); }
                 announced.push(call.advice);
             }
+            // tq-mutant M-211 drop-effect assumes=A-111 killed-by=a_probe_jump_is_announced_once_even_when_the_next_poll_also_exhausts_the_window
+            // | if call.verdict != Verdict::DoesNotFit { next.insert(call.key, call.verdict); }
             next.insert(call.key, call.verdict);
         }
         if next != previous
