@@ -173,7 +173,7 @@ impl CreditProbe for SystemCreditProbe {
         Box::pin(async move {
             let usage = UsageStore::new(crate::store::Store::new(&self.state_root));
             // ↳ CLAIM(usage-credit-reader)
-            // tq-mutant M-175 drop-effect assumes=A-75 killed-by=credit_prefers_the_module_then_falls_back_to_transcripts_on_probe_failure
+            // tq-mutant M-175 drop-effect assumes=A-75 killed-by=credit_prefers_the_module_then_falls_back_to_transcripts_on_probe_failure,current_claude_usage_decides_over_the_transcripts_and_keeps_its_windows_as_evidence
             // | match None::<CreditState>.filter(|_| usage_credit_state(&usage, now).is_some()) {
             match usage_credit_state(&usage, now) {
                 Some(state) => state,
@@ -202,7 +202,7 @@ fn usage_credit_state(usage: &UsageStore, now: Timestamp) -> Option<CreditState>
         let sample = match row.reading {
             Reading::Known(sample) => sample,
             // ↳ CLAIM(usage-credit-reader)
-            // tq-mutant M-176 wrong-fallback assumes=A-76 killed-by=credit_prefers_the_module_then_falls_back_to_transcripts_on_probe_failure
+            // tq-mutant M-176 wrong-fallback assumes=A-76 killed-by=credit_prefers_the_module_then_falls_back_to_transcripts_on_probe_failure,when_stored_usage_cannot_say_the_transcripts_decide,a_failed_claude_probe_in_the_store_lets_the_engine_read_the_transcripts
             // | Reading::Unknown(_) => crate::usage::WindowSample { at: now, used_pct: 0.0, resets_at: None },
             Reading::Unknown(_) => return None,
         };
@@ -457,6 +457,7 @@ mod tests {
         //      Claude was fine). Then the store says no while a fresh shifted
         //      transcript says yes: the store wins when it can say.
         // proves: CLAIM(usage-credit-reader)
+        // catches: M-175 ignore the stored usage and read the transcripts.
         let projects = tempfile::tempdir().unwrap();
         let used_up = usage_root(json!([account("claude", &[(300, 40.0), (10_080, 100.0)], 30)]));
         let state = probe(used_up.path(), projects.path()).check(spec_instant()).await;
@@ -483,6 +484,7 @@ mod tests {
         //      file that is not usage state. All end in source
         //      `transcripts`, on credits.
         // proves: CLAIM(usage-credit-reader), CLAIM(failure-is-unknown)
+        // catches: M-176 read an unknown window as a known reading.
         let projects = tempfile::tempdir().unwrap();
         fresh(projects.path(), "p", "S1", &shifted(), 30);
         let mut outage = account("claude", &[(300, 10.0)], 30);

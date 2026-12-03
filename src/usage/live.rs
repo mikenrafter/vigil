@@ -118,11 +118,14 @@ impl LiveProbes {
         let mut command = tokio::process::Command::new(curl);
         // ↳ CLAIM(claude-token-on-stdin)
         // tq-mutant M-180 wrong-argument assumes=A-80 killed-by=the_claude_token_reaches_curl_on_stdin_and_nowhere_else
-        // | command.args(["--silent", "--show-error", "--config", "-", "--oauth2-bearer", &token]);
+        // | command.args(["--silent", "--show-error", "--config", "-", "--oauth2-bearer", token.as_str()]);
         command.args(["--silent", "--show-error", "--config", "-"]);
         let output = probe_command_fed(&mut command, Some(config.as_bytes()), timeout).await?;
         let (body, status) = output.rsplit_once('\n').ok_or("Claude usage response has no HTTP status")?;
         match status.trim().parse::<u16>() {
+            // ↳ CLAIM(claude-token-on-stdin)
+            // tq-mutant M-182 boundary assumes=A-82 killed-by=claude_usage_is_read_over_http_through_the_endpoint_override
+            // | Ok(200..=599) => Ok(body.to_owned()),
             Ok(200..=299) => Ok(body.to_owned()),
             // ↳ CLAIM(claude-token-on-stdin)
             // tq-mutant M-181 wrong-argument assumes=A-81 killed-by=the_claude_token_reaches_curl_on_stdin_and_nowhere_else
@@ -154,6 +157,9 @@ fn claude_token(path: &std::path::Path) -> Result<String, String> {
 /// and the HTTP status. Refuses a URL or token that would need quoting, so
 /// neither can add a curl option.
 fn curl_config(url: &str, token: &str) -> Result<String, String> {
+    // ↳ CLAIM(claude-token-on-stdin)
+    // tq-mutant M-183 condition assumes=A-83 killed-by=a_url_or_token_that_would_need_quoting_is_refused
+    // | let plain = |text: &str| !text.is_empty();
     let plain = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_graphic() && c != '"' && c != '\\');
     if !plain(url) {
         return Err("Claude usage URL has characters a curl config cannot hold".into());
@@ -239,8 +245,6 @@ async fn rpc<R: tokio::io::AsyncBufRead + Unpin>(
         }
         let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
         // ↳ CLAIM(codex-live-rpc)
-        // tq-mutant M-178 condition assumes=A-78 killed-by=keepalive_reads_the_codex_rate_limit_reply_after_initializing
-        // | if message.get("id").is_none_or(|_| true) {
         if message.get("id").and_then(Value::as_u64) == Some(id) {
             return Ok(message);
         }
@@ -260,6 +264,9 @@ impl Vigil {
     /// [spec §2, slice 5; keepalive_polls_gemini_only_while_a_hold_is_live_and_reuses_the_poll].
     pub(crate) async fn refresh_usage(&self, budget_end: Instant) {
         let usage = UsageStore::new(self.store.clone());
+        // ↳ CLAIM(usage-keepalive-entry)
+        // tq-mutant M-170 drop-effect assumes=A-70 killed-by=keepalive_polls_gemini_only_while_a_hold_is_live_and_reuses_the_poll,cancelling_a_call_during_a_usage_probe_leaves_no_probe_descendants
+        // | for provider in Vec::<Provider>::new() {
         for provider in self.usage_probes.providers() {
             let left = budget_end.saturating_duration_since(Instant::now()).saturating_sub(crate::credit::CALL_MARGIN);
             if left.is_zero() {

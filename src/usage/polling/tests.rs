@@ -590,3 +590,31 @@ async fn reading_state_stops_before_consuming_an_oversized_file() {
 }
 
 mod polling_holdouts;
+
+#[tokio::test]
+async fn rows_list_every_window_and_a_failed_poll_hides_its_numbers() {
+    // why: `vigil usage`, advice and credit read only `rows`; a failed poll
+    //      must reach every window there, and an account that never had a
+    //      sample still shows its error.
+    // proves: CLAIM(failure-is-unknown)
+    // catches: M-114 leave the last successful reading current on a probe error.
+    // reaches: when one account's second poll fails and another's first poll fails, then both show their errors and no number.
+    let env = environment();
+    active(&env).await;
+    let store = UsageStore::new(Store::new(env.root()));
+    let first = spec_instant();
+    let second = first.plus_secs(AFTER_POLL);
+    let fresh = Account { provider: Provider::Codex, id: "default" };
+    store.refresh(ACCOUNT, first, || ready(payload(SHORT, first, 63.0, first.plus_secs(18_000)))).await.unwrap();
+    store.refresh(fresh, first, || ready(Err("codex is not signed in".into()))).await.unwrap();
+    let healthy: Vec<_> = store.rows(first).into_iter().map(|row| (row.provider, row.window, used(row.reading))).collect();
+    store.refresh(ACCOUNT, second, || ready(Err("HTTP 401".into()))).await.unwrap();
+    let failed: Vec<_> = store.rows(second).into_iter().map(|row| (row.provider, row.window, used(row.reading))).collect();
+    assert_eq!(
+        (healthy, failed),
+        (
+            vec![(Some(Provider::Claude), Some(SHORT), Ok(63.0)), (Some(Provider::Codex), None, Err("codex is not signed in".into()))],
+            vec![(Some(Provider::Claude), Some(SHORT), Err("HTTP 401".into())), (Some(Provider::Codex), None, Err("codex is not signed in".into()))],
+        )
+    );
+}

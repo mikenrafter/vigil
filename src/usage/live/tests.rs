@@ -90,6 +90,7 @@ async fn claude_usage_is_read_over_http_through_the_endpoint_override() {
     //      samples. A 500 from the same server is a failed probe naming
     //      the status. Needs curl on the test PATH.
     // proves: CLAIM(claude-token-on-stdin), CLAIM(claude-window-mapping)
+    // catches: M-182 accept an HTTP error status as a usage body.
     let curl_dir = real_curl_dir().expect("this test needs curl on PATH");
     let home = home_with_credentials();
     let body = json!({
@@ -116,6 +117,7 @@ fn a_url_or_token_that_would_need_quoting_is_refused() {
     //      override or the token could add curl options (a second URL, an
     //      output file). Both are refused and the error never echoes them.
     // proves: CLAIM(claude-token-on-stdin)
+    // catches: M-183 accept a URL or token with quotes or newlines.
     assert!(curl_config("https://usage.invalid/u", TOKEN).is_ok());
     for (url, token) in [("https://x\"\noutput = \"/tmp/x", TOKEN), ("https://usage.invalid/u", "abc\"\nurl = \"http://evil"), ("", TOKEN)] {
         let error = curl_config(url, token).unwrap_err();

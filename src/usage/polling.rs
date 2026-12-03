@@ -395,7 +395,7 @@ impl AccountState {
         // last sample is within the cache lifetime [spec §1, R1;
         // failed_refresh_replaces_a_fresh_reading_with_its_error].
         // ↳ CLAIM(failure-is-unknown)
-        // tq-mutant M-114 wrong-fallback assumes=A-14 killed-by=failed_refresh_replaces_a_fresh_reading_with_its_error
+        // tq-mutant M-114 wrong-fallback assumes=A-14 killed-by=failed_refresh_replaces_a_fresh_reading_with_its_error,rows_list_every_window_and_a_failed_poll_hides_its_numbers
         // | if let Some(outage) = self.outage.as_ref().filter(|_| self.samples(window).is_empty()) {
         if let Some(outage) = &self.outage {
             return Reading::Unknown(outage.error.clone());

@@ -2038,6 +2038,7 @@ async fn cancelling_a_call_during_a_usage_probe_leaves_no_probe_descendants() {
     //      gives up after 5 s so a missing probe ends the test as a failed
     //      assertion, not a hang.)
     // proves: CLAIM(usage-probe-process-group), CLAIM(usage-keepalive-entry)
+    // catches: M-170 omit the usage refresh from a live call.
     let scratch = tempfile::tempdir().unwrap();
     let pid_file = scratch.path().join("pid");
     write_script(&scratch.path().join("agy"), &format!("sleep 60 &\necho $! > '{}'\nwait", pid_file.display()));
@@ -2650,6 +2651,7 @@ async fn a_failed_claude_probe_in_the_store_lets_the_engine_read_the_transcripts
     //      transcripts), and the state file records it. The healthy-store
     //      control is `credit::tests::when_stored_usage_cannot_say_the_transcripts_decide`.
     // proves: CLAIM(usage-credit-reader), CLAIM(failure-is-unknown)
+    // catches: M-176 read an unknown window as a known reading.
     let run = || async move {
         let rig = Rig::real_time(|_| {});
         rig.transcript(&[assistant_line(900, 0), assistant_line(0, 500)]);

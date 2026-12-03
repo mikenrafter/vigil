@@ -410,8 +410,6 @@ impl crate::engine::Vigil {
         let mut registration = self.register_call(&covered, plan.orchestrator, plan.window.interval_s).ok();
         let finish = async {
             // ↳ CLAIM(usage-keepalive-entry)
-            // tq-mutant M-170 drop-effect assumes=A-70 killed-by=keepalive_polls_gemini_only_while_a_hold_is_live_and_reuses_the_poll
-            // | // No usage refresh.
             self.refresh_usage(budget_end).await;
             let call = self.sense(&mut covered, request.session, &mut registration, budget_end, progress, &plan).await?;
             let answer = self.keepalive_envelope(&covered, &call, &plan, waited_secs(started.elapsed()))?;
