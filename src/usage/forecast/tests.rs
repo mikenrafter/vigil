@@ -204,6 +204,7 @@ async fn antigravity_dispatch_keeps_model_families_in_separate_pools() {
     // why: both pools are below reserve, so an account-wide filter reports
     // too many windows and model-only routing misses Claude on Antigravity.
     // catches: M-277 ignore the explicit harness; M-278 use the entire Antigravity account.
+    // catches: M-214 add work from the other pool to the Gemini run.
     let env = environment();
     let reset = stamp(3600);
     let samples = |older, newer| json!([
@@ -219,19 +220,21 @@ async fn antigravity_dispatch_keeps_model_families_in_separate_pools() {
         ],
     }]}).to_string()).unwrap();
     env.vigil.hold(HoldRequest { id: Some("work".into()), orchestrator: Some(false), ..HoldRequest::default() }).await.unwrap();
-    for (model, expected) in [
-        ("claude-opus-5-5", "forecast-gemini-default-Claude-and-GPT-models:-Five-Hour-Limit-Remaining"),
-        ("gpt-6-sol", "forecast-gemini-default-Claude-and-GPT-models:-Five-Hour-Limit-Remaining"),
-        ("gemini-3-pro", "forecast-gemini-default-5h"),
+    for (model, p50, expected, fits) in [
+        ("claude-opus-5-5", "1800", "forecast-gemini-default-Claude-and-GPT-models:-Five-Hour-Limit-Remaining", false),
+        ("gpt-6-sol", "1800", "forecast-gemini-default-Claude-and-GPT-models:-Five-Hour-Limit-Remaining", false),
+        ("gemini-3-pro", "120", "forecast-gemini-default-5h", true),
     ] {
         let meta = BTreeMap::from([
             ("model".into(), model.into()),
             ("harness".into(), "antigravity".into()),
-            ("p50".into(), "1800".into()),
+            ("p50".into(), p50.into()),
         ]);
         let request = HoldItemRequest { meta, work: "none".into(), expect_s: None, label: Some(model.into()), cap: None };
         let report = env.vigil.hold_add(&WatchId::parse("work").unwrap(), request).await.unwrap();
-        let windows: Vec<_> = report.advice.unwrap_or_default().into_iter().map(|entry| entry.id).collect();
-        assert_eq!(windows, [expected], "{model}");
+        let windows: Vec<_> = report.advice.unwrap_or_default().into_iter()
+            .map(|entry| (entry.id, entry.message.contains(": run fits:")))
+            .collect();
+        assert_eq!(windows, [(expected.to_owned(), fits)], "{model}");
     }
 }

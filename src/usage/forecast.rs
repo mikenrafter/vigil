@@ -238,7 +238,7 @@ fn plan_link(item: &OpenItem) -> Option<(PathBuf, String)> {
 }
 
 /// CLAIM(dispatch-live-plan-sum): the workload behind a verdict is every
-/// open item on a live hold of the same provider account, each to its active
+/// open item on a live hold drawing on the same quota pool, each to its active
 /// target, plus the estimates of the unstarted (`todo`) tasks of each plan
 /// those items link, each plan once; a task an open item stands for, done,
 /// removed and running tasks, plans no live item links and unreadable plans
@@ -501,7 +501,7 @@ impl Vigil {
         let mut calls = Vec::new();
         for candidate in candidates {
             // ↳ CLAIM(dispatch-live-plan-sum)
-            // tq-mutant M-214 condition assumes=A-114 killed-by=dispatch_sums_open_items_and_only_the_remaining_tasks_of_live_plans
+            // tq-mutant M-214 condition assumes=A-114 killed-by=dispatch_sums_open_items_and_only_the_remaining_tasks_of_live_plans,antigravity_dispatch_keeps_model_families_in_separate_pools
             // | let account: Vec<&OpenItem> = items.iter().filter(|_| true).collect();
             let account: Vec<&OpenItem> = items.iter().filter(|item| item.pool == candidate.pool).collect();
             let workload = workload_s(&account, now);

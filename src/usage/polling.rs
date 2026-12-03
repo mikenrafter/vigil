@@ -497,7 +497,7 @@ impl UsageState {
 
     fn last_attempt(&self, account: Account<'_>) -> Option<Timestamp> {
         // ↳ CLAIM(account-poll-cadence)
-        // tq-mutant M-123 skip-branch assumes=A-23 killed-by=a_failed_attempt_uses_the_same_shared_poll_interval
+        // tq-mutant M-123 skip-branch assumes=A-23 killed-by=a_failed_attempt_uses_the_same_shared_poll_interval,failed_refresh_replaces_a_fresh_reading_with_its_error
         // | self.account(account).filter(|state| state.outage.is_none()).map(|state| state.polled_at)
         self.account(account).map(|state| state.polled_at)
     }

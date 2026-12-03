@@ -112,6 +112,20 @@ vigil uses these only when they are installed. [docs/integrations.md](docs/integ
 | T3 Code | Delegated runs with nothing to sense join a hold as `none` items and end with `vigil hold done`. |
 | BabelTele | Set `VIGIL_COLD_SUMMARY` to change the summary `vigil cold` asks for. |
 
+### Claude context thresholds
+
+For Claude Code models with a `[1m]` suffix, Vigil reports a notice at 400,000
+context tokens and advises at 500,000. For other Claude Code models, set the
+tiers you want in `$XDG_CONFIG_HOME/vigil/context.toml` (default
+`~/.config/vigil/context.toml`). The section uses the exact model name from
+`vigil usage --json`:
+
+```toml
+[claude."claude-haiku-5-5"]
+notice_tokens = 150000
+advise_tokens = 180000
+```
+
 ## Limits
 
 - Nothing watches between calls. If the agent stops calling `keepalive`, nothing wakes it.
@@ -149,17 +163,3 @@ records its first end, including when a sensed job later retries; cancellation,
 outside keepalive, make one append attempt, and log errors to stderr. This is
 best-effort history: a crash, shutdown timeout, or failed state save can lose a
 record; it is not a transactional audit log.
-
-### Claude context thresholds
-
-For Claude Code models with a `[1m]` suffix, Vigil reports a notice at 400,000
-context tokens and advises at 500,000. For other Claude Code models, set the
-tiers you want in `$XDG_CONFIG_HOME/vigil/context.toml` (default
-`~/.config/vigil/context.toml`). The section uses the exact model name from
-`vigil usage --json`:
-
-```toml
-[claude."claude-haiku-5-5"]
-notice_tokens = 150000
-advise_tokens = 180000
-```

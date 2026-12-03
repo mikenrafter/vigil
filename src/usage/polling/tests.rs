@@ -147,7 +147,7 @@ async fn active(env: &Env) -> crate::watch::WatchId {
 async fn failed_refresh_replaces_a_fresh_reading_with_its_error() {
     // why: R1 requires the next reader to see the failed probe even inside the cache lifetime.
     // proves: CLAIM(failure-is-unknown)
-    // catches: M-114 leave the last successful reading current on a probe error.
+    // catches: M-114 leave the last success current; M-123 reopen the gate after a recorded outage.
     // reaches: when the second probe fails, then the reader reports its error.
     let env = environment();
     active(&env).await;
@@ -166,9 +166,15 @@ async fn failed_refresh_replaces_a_fresh_reading_with_its_error() {
         .refresh(ACCOUNT, second, || ready(Err(failure.into())))
         .await
         .unwrap();
+    let early = second.plus_secs(1);
+    let called = Cell::new(false);
+    store.refresh(ACCOUNT, early, || {
+        called.set(true);
+        ready(payload(SHORT, early, 1.0, early.plus_secs(18_000)))
+    }).await.unwrap();
     assert_eq!(
-        (before, used(store.read(ACCOUNT, &SHORT, second))),
-        (Ok(63.0), Err(failure.into()))
+        (before, used(store.read(ACCOUNT, &SHORT, early)), called.get()),
+        (Ok(63.0), Err(failure.into()), false),
     );
 }
 
@@ -277,7 +283,7 @@ async fn a_cache_read_expires_only_after_two_poll_intervals() {
     assert_eq!(
         (
             used(store.read(ACCOUNT, &SHORT, start.plus_secs(480))),
-            used(store.read(ACCOUNT, &SHORT, start.plus_secs(481))).is_err()
+            used(store.read(ACCOUNT, &SHORT, start.plus_secs(480).plus_duration(Duration::from_nanos(1)))).is_err()
         ),
         (Ok(48.0), true)
     );
@@ -746,8 +752,9 @@ async fn r3_unreadable_state_keeps_local_poll_cadence() {
     assert!(usage.refresh(ACCOUNT, first, probe).await.is_err());
     let early = first.plus_secs(1);
     let due = first.plus_secs(AFTER_POLL);
-    let scheduled = usage.next_due(std::iter::once(ACCOUNT), early);
-    let skipped = usage.refresh(ACCOUNT, early, probe).await.ok();
+    let other = Account { provider: Provider::Gemini, id: "default" };
+    let scheduled = usage.next_due([ACCOUNT, other].into_iter(), early);
+    let skipped = usage.refresh(other, early, probe).await.ok();
     let retried = usage.refresh(ACCOUNT, due, probe).await.is_err();
     assert_eq!((scheduled, skipped, retried, calls.get()), (Some(due), Some(None), true, 2));
 }
@@ -791,7 +798,7 @@ async fn an_unsaved_refresh_unlinks_the_previous_usage_snapshot() {
     // catches: M-246 keep the previous file after failing to replace it.
     let env = environment();
     active(&env).await;
-    let store = Store::new(&env.root());
+    let store = Store::new(env.root());
     let first = spec_instant();
     let due = first.plus_secs(AFTER_POLL);
     let reader = UsageStore::new(store.clone());
