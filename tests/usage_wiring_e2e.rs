@@ -225,3 +225,6 @@ fn credit_prefers_the_module_then_falls_back_to_transcripts_on_probe_failure() {
     assert_eq!(healthy["source"], "usage");
     assert_eq!((healthy_calls, failed_calls), (Vec::<String>::new(), Vec::<String>::new()));
 }
+
+#[path = "usage_wiring/usage_wiring_holdouts.rs"]
+mod holdouts;

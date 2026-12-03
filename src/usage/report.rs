@@ -104,7 +104,7 @@ impl Vigil {
                 row.reading = Reading::Unknown(reason.clone());
             }
             // ↳ CLAIM(unusable-provider-row)
-            // tq-mutant M-177 condition assumes=A-77 killed-by=a_set_up_provider_without_credentials_is_a_row_with_its_reason
+            // tq-mutant M-177 condition assumes=A-77 killed-by=a_set_up_provider_without_credentials_is_a_row_with_its_reason,missing_claude_credentials_are_unknown_without_an_http_probe
             // | if false {
             if !stored {
                 let known = provider.known_windows();

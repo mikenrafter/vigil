@@ -502,7 +502,7 @@ impl UsageState {
                 // sample until that expires [spec R1, holdout guidance G2;
                 // a_window_the_latest_poll_left_out_is_unknown_at_once].
                 // ↳ CLAIM(unreported-is-unknown)
-                // tq-mutant M-184 drop-effect assumes=A-84 killed-by=a_window_the_latest_poll_left_out_is_unknown_at_once
+                // tq-mutant M-184 drop-effect assumes=A-84 killed-by=a_window_the_latest_poll_left_out_is_unknown_at_once,a_successful_refresh_marks_a_dropped_window_unknown_before_cache_expiry
                 // | let _ = &state.windows;
                 state.windows.iter_mut().for_each(|history| history.unreported = true);
                 for (window, sample) in rows {
