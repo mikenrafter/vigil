@@ -983,3 +983,27 @@ fn antigravity_untouched_pool_has_no_reset() {
         WindowSample { at, used_pct: 0.0, resets_at: None },
     ));
 }
+
+#[tokio::test]
+async fn an_unsaved_refresh_unlinks_the_previous_usage_snapshot() {
+    // why: a separate reader cannot use a cached number after an unsaved poll
+    // if the directory still permits unlinking the previous snapshot.
+    // proves: CLAIM(failure-is-unknown)
+    // catches: M-246 keep the previous file after failing to replace it.
+    let env = environment();
+    active(&env).await;
+    let store = Store::new(&env.root());
+    let first = spec_instant();
+    let due = first.plus_secs(AFTER_POLL);
+    let reader = UsageStore::new(store.clone());
+    reader.refresh(ACCOUNT, first, || ready(payload(SHORT, first, 55.0, first.plus_secs(18_000)))).await.unwrap();
+    assert_eq!(used(reader.read(ACCOUNT, &SHORT, due)), Ok(55.0));
+
+    let faults = FaultPlan::parse("credit@rename:28:all:usage-state.json").unwrap();
+    let writer = UsageStore::new(store.clone().with_faults(faults));
+    assert!(writer.refresh(ACCOUNT, due, || ready(Err("poll failed".into()))).await.is_err());
+    assert_eq!(
+        (store.usage_state_path().exists(), used(reader.read(ACCOUNT, &SHORT, due))),
+        (false, Err("no sample".into())),
+    );
+}
