@@ -47,6 +47,8 @@ pub mod testing;
 #[doc(hidden)]
 pub mod t3_panel;
 pub mod tick;
+#[allow(dead_code)] // Slice 2 wires the estimator into the usage state.
+mod usage;
 pub mod watch;
 
 pub use advisory::{Advisory, AdvisoryError, AdvisoryId, AdvisorySpec};
