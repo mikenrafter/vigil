@@ -258,6 +258,7 @@ fn a_closed_hold_ends_liveness_despite_a_recent_transcript() {
     //      only evidence; with an open hold, R9's either-or still applies.
     // proves: CLAIM(closed-hold-ends-liveness), CLAIM(transcript-activity)
     // catches: M-159 let a recent transcript keep a session live after its only hold item closed.
+    // catches: M-142 treat a closed hold item as open.
     // reaches: when three recently written sessions have a closed hold, no hold, and an open hold past its P80, then only the closed one contributes nothing.
     let dir = tempfile::tempdir().unwrap();
     let now = now();
