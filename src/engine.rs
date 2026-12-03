@@ -156,6 +156,7 @@ pub struct Vigil {
     // Owns the one in-flight reminder refresh for this engine.
     pub(crate) reminder_refresh: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub(crate) store: Store,
+    pub(crate) panel_writer: Option<crate::t3_panel::PanelWriter>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) judge: Arc<dyn Judge>,
     pub(crate) config: Config,
@@ -186,6 +187,7 @@ impl Vigil {
         Vigil {
             reminder_refresh: Mutex::new(None),
             store: Store::new(root),
+            panel_writer: None,
             clock,
             judge,
             config,
@@ -393,6 +395,10 @@ impl Vigil {
         }
 
         self.session.lock().expect("session mutex poisoned").created.insert(id.clone());
+        drop(_watch_lock);
+        if matches!(watch.spec.fire, FireRule::Hold) {
+            self.publish_waiting_panel(Some(&watch), watch.created_at, None);
+        }
         Ok(Created {
             watch_id: id,
             status: watch.status,
@@ -480,6 +486,7 @@ impl Vigil {
             }
         }
         let pending = self.list().await?.into_iter().filter(|w| w.status == WatchStatus::Pending).map(|w| w.id).collect();
+        self.publish_waiting_panel(None, self.clock.now(), None);
         Ok(ColdReport { cancelled, pending, next: cold_next(&self.config.cold_summary), warnings, errors })
     }
 
@@ -493,6 +500,7 @@ impl Vigil {
     async fn cancel_with_outcome(&self, id: &WatchId, outcome: &str) -> Result<Envelope, VigilError> {
         let (_lock, mut watch) = self.lock_and_load(id).await?;
         let now = self.clock.now();
+        let was_pending = !watch.status.is_finished();
         // DF5a: a cancel that cannot be saved is still answered; the envelope
         // says so, never a silent success. Nothing needed writing: `Saved`.
         let mut persisted = Persisted::Saved;
@@ -517,6 +525,12 @@ impl Vigil {
         let mut envelope = self.envelope_for(&watch, now)?;
         // A cancel's envelope always has a terminal status: at risk if unsaved.
         envelope.persist = persisted.note(true);
+        drop(_lock);
+        if outcome != "cold" && matches!(watch.spec.fire, FireRule::Hold)
+            && was_pending && !matches!(persisted, Persisted::NotSaved(_))
+        {
+            self.publish_waiting_panel(Some(&watch), now, None);
+        }
         Ok(envelope)
     }
 

@@ -307,6 +307,14 @@ enum AdvisoryCommand {
 }
 
 fn main() {
+    if let Some(update) = std::env::args_os().nth(1).filter(|arg| arg == vigil::t3_panel::WORKER)
+        .and_then(|_| std::env::args().nth(2))
+    {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .expect("cannot start the publisher runtime")
+            .block_on(vigil::t3_panel::run_worker(&update, |name| std::env::var(name).ok()));
+        return;
+    }
     let cli = Cli::parse();
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("cannot start the async runtime");
     let code = runtime.block_on(async_main(cli));
@@ -347,9 +355,10 @@ async fn async_main(cli: Cli) -> i32 {
 /// values): `XDG_STATE_HOME`, `HOME` and the `VIGIL_*` variables (including the
 /// test-only `VIGIL_TEST_FAULT`).
 fn build_vigil(root: Option<PathBuf>) -> anyhow::Result<Vigil> {
+    let default_root = state_root(std::env::var("XDG_STATE_HOME").ok().as_deref(), std::env::var("HOME").ok().as_deref());
     let root = match root {
         Some(root) => root,
-        None => state_root(std::env::var("XDG_STATE_HOME").ok().as_deref(), std::env::var("HOME").ok().as_deref())
+        None => default_root.clone()
             .ok_or_else(|| anyhow::anyhow!("cannot find a state directory: set XDG_STATE_HOME or HOME, or pass --root"))?,
     };
     let config = Config::from_lookup(|name| std::env::var(name).ok());
@@ -363,7 +372,10 @@ fn build_vigil(root: Option<PathBuf>) -> anyhow::Result<Vigil> {
         .with_antigravity_signal(vigil::peers::antigravity_in_ancestry(std::path::Path::new("/proc"), std::process::id()));
     let session = vigil::peers::session_key_from_lookup(|name| std::env::var(name).ok());
     let notice_sessions = vigil::notice_ops::session_keys_from_lookup::<&str>(|name| std::env::var(name).ok(), &[]);
-    Ok(Vigil::new(root, Arc::new(SystemClock), Arc::new(judge), config).with_write_faults(faults).with_agent_env(agent).with_session_key(session).with_notice_session_keys(notice_sessions))
+    let panel_writer = default_root.as_deref().and_then(|root| {
+        vigil::t3_panel::PanelWriter::from_lookup(std::env::current_exe().ok()?, root, |name| std::env::var(name).ok())
+    });
+    Ok(Vigil::new(root, Arc::new(SystemClock), Arc::new(judge), config).with_write_faults(faults).with_agent_env(agent).with_session_key(session).with_notice_session_keys(notice_sessions).with_panel_writer(panel_writer))
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> anyhow::Result<()> {

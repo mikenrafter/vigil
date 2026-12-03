@@ -480,6 +480,8 @@ impl Vigil {
         watch.next_item_sequence += 1;
         watch.items.get_or_insert_with(Vec::new).push(item.clone());
         self.store.save_async(&watch).await?;
+        drop(_lock);
+        self.publish_waiting_panel(Some(&watch), now, None);
         Ok(ItemReport::of(&watch, &item))
     }
 
@@ -514,6 +516,8 @@ impl Vigil {
         crate::items::compact_history(&mut watch, false);
         self.store.save_async(&watch).await?;
         ledger.publish();
+        drop(_lock);
+        self.publish_waiting_panel(Some(&watch), now, None);
         Ok(ItemReport::of(&watch, &item))
     }
 }

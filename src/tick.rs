@@ -142,7 +142,13 @@ impl Vigil {
             let ledger = self.record_items(&mut expired, Some("released"));
             let report = |persisted| TickReport::wrote(TickOutcome::Finished(expired.status), expired.clone(), persisted);
             let persisted = self.persist_retaining(retained, budget_end, &expired, report).await?;
-            if !matches!(persisted, crate::engine::Persisted::NotSaved(_)) { ledger.publish(); }
+            if !matches!(persisted, Persisted::NotSaved(_)) {
+                ledger.publish();
+                drop(_lock);
+                if matches!(expired.spec.fire, FireRule::Hold) {
+                    self.publish_waiting_panel(Some(&expired), now, budget_end);
+                }
+            }
             return Ok(TickReport::wrote(TickOutcome::Finished(expired.status), expired, persisted));
         }
         if !is_due(&watch, now) {
@@ -192,7 +198,13 @@ impl Vigil {
             let ledger = self.record_items(&mut expired, Some("released"));
             let report = |persisted| TickReport::wrote(TickOutcome::Finished(expired.status), expired.clone(), persisted);
             let persisted = self.persist_retaining(retained, budget_end, &expired, report).await?;
-            if !matches!(persisted, crate::engine::Persisted::NotSaved(_)) { ledger.publish(); }
+            if !matches!(persisted, Persisted::NotSaved(_)) {
+                ledger.publish();
+                drop(_lock);
+                if matches!(expired.spec.fire, FireRule::Hold) {
+                    self.publish_waiting_panel(Some(&expired), now, budget_end);
+                }
+            }
             return Ok(TickReport::wrote(TickOutcome::Finished(expired.status), expired, persisted));
         }
 
@@ -225,7 +237,13 @@ impl Vigil {
             raised_attention,
         };
         let persisted = self.persist_retaining(retained, budget_end, &watch, report).await?;
-        if !matches!(persisted, crate::engine::Persisted::NotSaved(_)) { ledger.publish(); }
+        if !matches!(persisted, Persisted::NotSaved(_)) {
+            ledger.publish();
+            drop(_lock);
+            if self.panel_writer.is_some() && crate::t3_panel::changed(&unticked, &watch) {
+                self.publish_waiting_panel(Some(&watch), after, budget_end);
+            }
+        }
         Ok(TickReport { outcome: TickOutcome::Ticked, changed, after: Some(watch), persisted, redelivered, raised_attention })
     }
 

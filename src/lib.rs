@@ -44,6 +44,8 @@ pub mod keepalive;
 pub mod mcp;
 pub mod store;
 pub mod testing;
+#[doc(hidden)]
+pub mod t3_panel;
 pub mod tick;
 pub mod watch;
 

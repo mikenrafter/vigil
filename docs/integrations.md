@@ -197,13 +197,14 @@ vigil hold --for qex:build --expect-s 600
 
 ## T3 Code
 
-T3 Code runs agent threads and delegate tasks. vigil has no T3 Code code, and
-the state of a delegate task lives in the T3 Code server, where vigil cannot
-see it.
+T3 Code can show a thread's current hold item and the next item in its waiting
+panel. Vigil sends updates in the background when T3 supplies all three
+variables, `T3_PANEL_URL`, `T3_THREAD_ID`, and `T3_PANEL_TOKEN`. The panel links
+to an HTML board for the hold. A released hold or `vigil cold` puts the panel
+in its idle state.
 
-**What vigil does with it.** Nothing directly. To keep a session's cache warm
-while a delegate task runs, hold on a `none` item: a delegated run with no pid
-or file to watch. It ends only when you say so.
+To keep a session's cache warm while a delegate task runs, use a `none` item
+when there is no process or completion file to watch.
 
 ```sh
 vigil hold --id work --for none --label review --expect-s 900

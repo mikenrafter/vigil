@@ -189,7 +189,7 @@ fn board_advice(entry: Advice, advisories: Option<&AdvisorySet>) -> BoardAdvice 
     BoardAdvice { entry, triggered, percent }
 }
 
-fn board_hold(watch: &WatchFile, now: Timestamp, limits: &CapLimits) -> BoardHold {
+pub(crate) fn board_hold(watch: &WatchFile, now: Timestamp, limits: &CapLimits) -> BoardHold {
     let items: &[HoldItem] = watch.items.as_deref().unwrap_or_default();
     BoardHold {
         id: watch.spec.id.to_string(),

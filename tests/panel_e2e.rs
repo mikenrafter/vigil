@@ -361,3 +361,82 @@ async fn a_hanging_panel_put_does_not_delay_the_keepalive_answer() {
     assert_eq!(serde_json::from_slice::<Value>(&answer).unwrap()["status"], "fired");
     assert_idle(&panel.expect("release must still send idle"));
 }
+
+#[tokio::test]
+async fn one_hundred_unchanged_keepalive_ticks_make_no_puts() {
+    // WHY: A running hold can tick repeatedly without any visible panel change.
+    // catches: Refreshing activeUntil or rewriting the board and PUTting on every quiet tick.
+    use std::sync::Arc;
+    use vigil::testing::{ManualClock, ScriptedJudge, default_config, spec_instant};
+    use vigil::{HoldRequest, Vigil, WatchId};
+
+    let sandbox = Sandbox::new();
+    let stub = Stub::new().await;
+    let url = format!("http://{}", stub.listener.local_addr().unwrap());
+    let writer =
+        vigil::t3_panel::PanelWriter::from_lookup(std::path::PathBuf::from(common::vigil_bin()), &sandbox.state_root(), |name| {
+            match name {
+                "T3_PANEL_URL" => Some(url.clone()),
+                "T3_THREAD_ID" => Some("fixture-thread".into()),
+                "T3_PANEL_TOKEN" => Some("fixture-bearer".into()),
+                _ => None,
+            }
+        });
+    let clock = Arc::new(ManualClock::new(spec_instant()));
+    let vigil = Vigil::new(
+        sandbox.state_root(),
+        clock.clone(),
+        Arc::new(ScriptedJudge::new()),
+        default_config(),
+    )
+    .with_panel_writer(writer);
+    let id = WatchId::parse("quiet").unwrap();
+    vigil
+        .hold(HoldRequest {
+            id: Some("quiet".into()),
+            work: vec!["none".into()],
+            label: Some("Long task".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let initial = tokio::time::timeout(Duration::from_secs(5), stub.request(Some("204 No Content")))
+        .await
+        .unwrap();
+    assert_eq!(initial["data"]["label"], "Long task");
+    for _ in 0..100 {
+        clock.advance_secs(30);
+        let outcome = vigil.tick_due(&id).await.unwrap();
+        assert_eq!(outcome, vigil::TickOutcome::Ticked);
+    }
+    assert_eq!(vigil.store().load(&id).unwrap().tick, 100);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(2250), stub.listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn too_many_requests_defers_the_next_put_until_retry_after() {
+    // WHY: A rate-limited writer must respect the server's backoff across CLI processes.
+    // catches: Treating 429 as an ordinary failure and sending again after the two-second throttle.
+    let sandbox = Sandbox::new();
+    let stub = Stub::new().await;
+    let started = Instant::now();
+    let (output, panel) = stub
+        .run(
+            &sandbox,
+            &["hold", "--id", "limited", "--for", "none", "--label", "Build"],
+            Some("429 Too Many Requests\r\nRetry-After: 3"),
+        )
+        .await;
+    assert_eq!(panel["data"]["label"], "Build");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "vigil: T3 waiting panel: server returned 429\n"
+    );
+    let (_, panel) = stub.run(&sandbox, &["cold", "limited"], Some("204 No Content")).await;
+    assert!(started.elapsed() >= Duration::from_millis(2900));
+    assert_idle(&panel);
+}
