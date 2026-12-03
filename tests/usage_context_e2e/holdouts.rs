@@ -5,7 +5,7 @@ fn concurrent_keepalive_returns_deliver_one_crossing_between_them() {
     // why: two processes finishing independent watches can both see the same crossing.
     // proves: CLAIM(context-agent-delivery)
     // catches: M-226 persist crossing state per invocation or per watch, or consume it without delivery.
-    // reaches: when both keepalives finish sensing after the same threshold crossing, one envelope carries it.
+    // reaches: when both keepalives finish sensing after the same threshold crossing, then one envelope carries it.
     use common::{finish_within, wait_until};
     use std::process::Stdio;
 
@@ -86,8 +86,8 @@ fn concurrent_keepalive_returns_deliver_one_crossing_between_them() {
 fn t3_run_uses_its_bound_provider_thread_after_the_child_switches() {
     // why: a child can move to another provider thread while a hold still refers to a specific run.
     // proves: CLAIM(context-t3-provider-resolution)
-    // catches: M-225 substitute the child thread's active binding, or provider_session_id, for the run's native reference.
-    // reaches: when the run and child references point to different live rollouts, each reads its own count.
+    // catches: M-271 substitute the child thread's active binding, or provider_session_id, for the run's native reference.
+    // reaches: when the run and child references point to different live rollouts, then each reads its own count.
     const RUN: &str = "run:4ed47f49-5161-4d2d-bc9e-720aefa70046";
     const THREAD: &str = "thread:delegated-task:binding-switch";
     const ACTIVE: &str = "00000000-0000-4000-8000-000000000013";
@@ -185,8 +185,8 @@ with sqlite3.connect(path) as db:
 fn unreadable_context_reports_the_io_error_on_both_agent_surfaces() {
     // why: a valid but inaccessible transcript must be distinguishable from zero context and an unknown format.
     // proves: CLAIM(context-unknown-diagnostic)
-    // catches: M-228 swallow the open error or report it as zero or as an unrecognised format.
-    // reaches: when the same transcript goes from readable to permission denied, the row retains its identity and reports the reason.
+    // catches: M-272 swallow the open error or report it as zero or as an unrecognised format.
+    // reaches: when the same transcript goes from readable to permission denied, then the row retains its identity and reports the reason.
     use std::io::ErrorKind;
     use std::os::unix::fs::PermissionsExt;
 

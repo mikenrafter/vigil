@@ -349,6 +349,8 @@ impl Vigil {
             let profile = binding.instance.as_deref().and_then(|instance| {
                 Some(db.parent()?.join("providers/antigravity").join(crate::inputs::hash_hex(instance)).join("antigravity-acp/conversations"))
             });
+            // tq-mutant M-264 wrong-fallback assumes=A-164 killed-by=delegated_antigravity_uses_its_bound_profile
+            // | let dir = sources.antigravity_conversations_dir.as_deref().or(profile.as_deref()).ok_or("no Antigravity conversations directory")?;
             let dir = profile.as_deref().or(sources.antigravity_conversations_dir.as_deref()).ok_or("no Antigravity conversations directory")?;
             listed(dir, ".db")
                 .into_iter()
@@ -445,6 +447,8 @@ impl Vigil {
                 states.retain(|id, state| {
                     state.own_holds.retain(|hold| live.ids.contains(hold));
                     state.run_refs.retain(|run| active_runs.contains(run.as_str()));
+                    // tq-mutant M-266 condition assumes=A-166 killed-by=a_nearly_full_crossing_ledger_retires_old_claims_and_keeps_live_claims
+                    // | !state.own_holds.is_empty() || !state.run_refs.is_empty() || live.owners.contains(id) || active_sessions.contains(id.as_str()) || !id.is_empty()
                     !state.own_holds.is_empty() || !state.run_refs.is_empty() || live.owners.contains(id) || active_sessions.contains(id.as_str())
                 });
             }
@@ -460,6 +464,8 @@ impl Vigil {
                 let state = states.entry(reading.session_id.clone()).or_default();
                 let tiers = tiers_of(measured, &overrides);
                 for (tier, threshold) in [(NOTICE, tiers.notice), (ADVISE, tiers.advise)] {
+                    // tq-mutant M-265 wrong-fallback assumes=A-165 killed-by=codex_missing_window_reuses_same_model_window_without_rearming
+                    // | let threshold = threshold.unwrap_or(u64::MAX);
                     let Some(threshold) = threshold else { continue };
                     // CLAIM(context-crossing-rearm): a tier re-arms only on an observed drop below its threshold.
                     if measured.tokens < threshold {
@@ -467,7 +473,7 @@ impl Vigil {
                         continue;
                     }
                     // ↳ CLAIM(context-agent-delivery)
-                    // tq-mutant M-226 constant-result assumes=A-126 killed-by=threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate
+                    // tq-mutant M-226 constant-result assumes=A-126 replaces=1 killed-by=threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate,concurrent_keepalive_returns_deliver_one_crossing_between_them
                     // | if true {
                     if !state.above.contains(tier) {
                         advice.push(threshold_advice(reading, measured, tier, threshold, &overrides, now));
@@ -507,6 +513,8 @@ impl Vigil {
             Ok(None) => collect(None),
             Err(error) => {
                 let mut advice = collect(None);
+                // tq-mutant M-267 drop-effect assumes=A-167 killed-by=a_crossing_ledger_write_failure_is_reported_without_claiming_the_notice
+                // | let _ = error;
                 advice.push(failure_advice("ledger", "unavailable", &format!("context crossing ledger update failed ({error})"), self.clock.now()));
                 advice
             }
@@ -581,7 +589,7 @@ fn tiers_of(measured: &Measured, overrides: &Overrides) -> Tiers {
         // | Harness::Codex => Tiers { notice: None, advise: Some(258_000 * CODEX_ADVISE_PERCENT / 100) },
         Harness::Codex => Tiers { notice: None, advise: measured.window.map(|window| window * CODEX_ADVISE_PERCENT / 100) },
         // ↳ CLAIM(context-antigravity-harness)
-        // tq-mutant M-233 condition assumes=A-133 killed-by=a_claude_model_on_antigravity_gets_the_fresh_agent_rule_not_the_claude_tiers
+        // tq-mutant M-233 condition assumes=A-133 killed-by=a_claude_model_on_antigravity_gets_the_fresh_agent_rule_not_the_claude_tiers,antigravity_claude_uses_its_harness_config_and_default
         // | Harness::Antigravity => if measured.model.as_deref().is_some_and(|model| model.starts_with("claude")) { Tiers { notice: Some(CLAUDE_NOTICE_TOKENS), advise: Some(CLAUDE_ADVISE_TOKENS) } } else { Tiers { notice: None, advise: Some(ANTIGRAVITY_ADVISE_TOKENS) } },
         Harness::Antigravity => Tiers { notice: None, advise: Some(ANTIGRAVITY_ADVISE_TOKENS) },
     };
@@ -621,8 +629,12 @@ fn threshold_advice(reading: &Reading, measured: &Measured, tier: &str, threshol
     let label = &reading.label;
     let harness = if measured.harness == Harness::Antigravity { " (Antigravity)" } else { "" };
     let head = format!("context: {label}{harness} at {} ≥ {}", thousands(measured.tokens), thousands(threshold));
+    // tq-mutant M-269 wrong-argument assumes=A-169 killed-by=codex_override_advice_names_the_effective_threshold_on_both_surfaces
+    // | let default_window = measured.window;
     let default_window = measured.window.filter(|_| tier_override(measured, overrides).and_then(|tiers| tiers.advise).is_none());
     let message = match (measured.harness, tier, default_window) {
+        // tq-mutant M-268 wrong-argument assumes=A-168 killed-by=antigravity_advice_identifies_the_session_count_and_threshold_on_both_surfaces
+        // | (Harness::Antigravity, ADVISE, _) => format!("Neon crossed {} context tokens. {FRESH_AGENT_RULE}", thousands(threshold)),
         (Harness::Antigravity, ADVISE, _) => format!("{head} — {FRESH_AGENT_RULE}"),
         (Harness::Antigravity, _, _) => format!("{head} — plan a fresh agent soon"),
         (Harness::Codex, ADVISE, Some(window)) => format!("{head} ({CODEX_ADVISE_PERCENT}% of the {} window) — compact or hand off", thousands(window)),
@@ -688,6 +700,8 @@ fn measure(source: &Source) -> Result<Measured, String> {
     let unreadable = |error: &dyn std::fmt::Display| format!("context unknown ({error})");
     match source {
         Source::Claude { path, sidechain } => {
+            // tq-mutant M-272 wrong-fallback assumes=A-172 killed-by=unreadable_context_reports_the_io_error_on_both_agent_surfaces
+            // | let tail = read_tail(path, TRANSCRIPT_TAIL_BYTES).map_err(|_| UNRECOGNISED.to_owned())?;
             let tail = read_tail(path, TRANSCRIPT_TAIL_BYTES).map_err(|error| unreadable(&error))?;
             // ↳ CLAIM(context-unknown-diagnostic)
             // tq-mutant M-228 wrong-fallback assumes=A-128 killed-by=unrecognised_context_and_an_unresolved_run_have_distinct_diagnostics
@@ -892,6 +906,9 @@ fn t3_references(db: &Path, reference: &str, allow_prefix: bool) -> Result<(bool
         statement.query_map(parameters, |row| row.get(0)).map_err(t3_unreadable)?.collect::<Result<_, _>>().map_err(t3_unreadable)
     };
     let mut found = bindings(
+        // tq-mutant M-271 wrong-argument assumes=A-171 replaces=2 killed-by=t3_run_uses_its_bound_provider_thread_after_the_child_switches
+        // | "SELECT thread.active_provider_thread_id FROM orchestration_v2_projection_runs AS run JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id WHERE run.run_id = ?1
+        // | UNION SELECT active_provider_thread_id FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
         "SELECT provider_thread_id FROM orchestration_v2_projection_runs WHERE run_id = ?1
          UNION SELECT active_provider_thread_id FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
         &[&reference],
@@ -902,6 +919,8 @@ fn t3_references(db: &Path, reference: &str, allow_prefix: bool) -> Result<(bool
         found.push(binding);
     }
     let exact = !found.is_empty();
+    // tq-mutant M-270 condition assumes=A-170 killed-by=t3_prefix_checks_all_distinct_bindings_and_prefers_an_exact_id
+    // | if allow_prefix {
     if !exact && allow_prefix {
         // Collapse provider-thread aliases in SQLite. Keep unbound IDs distinct.
         found = bindings(
@@ -970,6 +989,8 @@ fn t3_task_binding(connection: &rusqlite::Connection, reference: &str) -> rusqli
         [&parent, &child],
         |row| row.get(0),
     ).optional()?;
+    // tq-mutant M-263 wrong-fallback assumes=A-163 killed-by=full_task_ids_resolve_their_bound_runs_on_a_reused_child_thread
+    // | Ok(Some(spawned.flatten().filter(|_| false)))
     Ok(Some(spawned.flatten()))
 }
 

@@ -881,8 +881,8 @@ fn idle_cli_and_keepalive_do_not_open_the_context_transcript() {
 
 #[test]
 fn full_task_ids_resolve_their_bound_runs_on_a_reused_child_thread() {
-    // catches: S1 use the current child thread binding or treat a task id as a run id.
-    // reaches: a spawn and a tagged follow-up share a child thread with different provider sessions.
+    // catches: M-263 use the current child thread binding or treat a task id as a run id.
+    // reaches: when two tasks share a child thread, then each task ID uses its bound provider session.
     let rig = ContextRig::claude();
     let initial = "task-6ef52517-4acb-4c4b-9405-d12d557e725b";
     let followup = "task-62af271d-c9e7-4637-a632-ad5fdc3e2a9a";
@@ -910,8 +910,8 @@ fn full_task_ids_resolve_their_bound_runs_on_a_reused_child_thread() {
 
 #[test]
 fn delegated_antigravity_uses_its_bound_profile() {
-    // catches: S2 look in the caller's Antigravity profile for a bound T3 session.
-    // reaches: the same conversation id exists in the bound profile and in the caller's profile.
+    // catches: M-264 look in the caller's Antigravity profile for a bound T3 session.
+    // reaches: when the caller and delegated instance both have the conversation ID, then the bound profile supplies the count.
     let rig = ContextRig::claude();
     let instance = "antigravity-review";
     let run = "run-1b490c57-531a-492e-ad43-26ff30a5d2ca";
@@ -939,8 +939,8 @@ fn delegated_antigravity_uses_its_bound_profile() {
 
 #[test]
 fn codex_missing_window_reuses_same_model_window_without_rearming() {
-    // catches: S3 clear a claim when the newest count omits its window, or reuse a window after a model switch.
-    // reaches: a count without a window arrives both before and after a model switch.
+    // catches: M-265 clear a claim when the newest count omits its window, or reuse a window after a model switch.
+    // reaches: when a count omits the window before and after a model switch, then the old window applies only before the switch and the claim survives both.
     let rig = ContextRig::new(("CODEX_THREAD_ID", CODEX));
     let model = |name| {
         append_record(
@@ -993,8 +993,8 @@ fn codex_missing_window_reuses_same_model_window_without_rearming() {
 
 #[test]
 fn a_nearly_full_crossing_ledger_retires_old_claims_and_keeps_live_claims() {
-    // catches: S4 keep retired sessions until new writes fail, or discard live claims to make room.
-    // reaches: a nearly full ledger has a live child claim and needs space for a new caller claim.
+    // catches: M-266 keep retired sessions until new writes fail, or discard live claims to make room.
+    // reaches: when the ledger is nearly full, then retired claims free room and the live child claim survives.
     let rig = ContextRig::claude();
     rig.hold();
     let child = rig
@@ -1050,8 +1050,8 @@ fn a_nearly_full_crossing_ledger_retires_old_claims_and_keeps_live_claims() {
 
 #[test]
 fn a_crossing_ledger_write_failure_is_reported_without_claiming_the_notice() {
-    // catches: S4 swallow a ledger error or deliver a notice before its claim commits.
-    // reaches: the ledger path is a directory during the first claim and writable on retry.
+    // catches: M-267 swallow a ledger error or deliver a notice before its claim commits.
+    // reaches: when a directory blocks the ledger write, then the error is visible and a later retry can claim the crossing.
     let rig = ContextRig::claude();
     rig.hold();
     rig.claude_turn(&rig.claude_path(), 501_000, 2, 0, 0);
@@ -1074,8 +1074,8 @@ fn a_crossing_ledger_write_failure_is_reported_without_claiming_the_notice() {
 
 #[test]
 fn antigravity_advice_identifies_the_session_count_and_threshold_on_both_surfaces() {
-    // catches: S5 call the caller Neon and omit its measured context.
-    // reaches: Claude on Antigravity crosses the fresh-agent tier.
+    // catches: M-268 call the caller Neon and omit its measured context.
+    // reaches: when Claude on Antigravity crosses the fresh-agent tier, then both surfaces report the harness, session, count, and limit.
     let rig = ContextRig::new(("ANTIGRAVITY_CONVERSATION_ID", NEON));
     rig.hold();
     sqlite_fixture("neon", &rig.neon_db(), &["1", "101000", "claude-opus-5-5"]);
@@ -1093,8 +1093,8 @@ fn antigravity_advice_identifies_the_session_count_and_threshold_on_both_surface
 
 #[test]
 fn codex_override_advice_names_the_effective_threshold_on_both_surfaces() {
-    // catches: S5 claim a token override is 80% of the recorded window.
-    // reaches: a configured 100k advise tier triggers in a 250k window.
+    // catches: M-269 claim a token override is 80% of the recorded window.
+    // reaches: when a configured 100k tier triggers in a 250k window, then both surfaces report the effective threshold.
     let rig = ContextRig::new(("CODEX_THREAD_ID", CODEX));
     rig.hold();
     let path = rig.sandbox.dir.path().join("config/vigil/context.toml");
@@ -1117,8 +1117,8 @@ fn codex_override_advice_names_the_effective_threshold_on_both_surfaces() {
 
 #[test]
 fn t3_prefix_checks_all_distinct_bindings_and_prefers_an_exact_id() {
-    // catches: S6 truncate repeated aliases before testing uniqueness, or let prefixes hide an exact id.
-    // reaches: sixteen aliases of one provider thread precede a different binding.
+    // catches: M-270 truncate repeated aliases before testing uniqueness, or let prefixes hide an exact id.
+    // reaches: when sixteen aliases of one provider thread precede a different binding, then the prefix is ambiguous and the full ID still resolves.
     let rig = ContextRig::claude();
     rig.hold();
     rig.codex_turn(101_000, 125_000);
