@@ -766,8 +766,11 @@ async fn r3_unwritable_state_warns_the_writer_and_bounds_other_readers() {
     assert!(matches!(writer.read(ACCOUNT, &SHORT, due), Reading::Unknown(_)));
 
     let warning = || env.vigil.usage_advice().into_iter().find(|row| row.id == "usage-state-unwritable");
-    let message = warning().map(|row| (row.kind, row.message));
-    assert!(matches!(&message, Some((crate::advisory_eval::AdviceKind::Unavailable, message)) if message.contains(path.to_str().unwrap())), "expected the writer to warn about {}: {message:?}", path.display());
+    let shown = warning().map(|row| (row.kind, row.message.contains(path.to_str().unwrap())));
+    assert_eq!(
+        shown, Some((crate::advisory_eval::AdviceKind::Unavailable, true)),
+        "expected the writer to warn about {}", path.display(),
+    );
 
     UsageStore::with_failures(store, failures)
         .refresh(ACCOUNT, first.plus_secs(480), || ready(payload(SHORT, first.plus_secs(480), 60.0, reset)))
