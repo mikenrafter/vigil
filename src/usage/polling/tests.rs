@@ -952,3 +952,34 @@ async fn r5_recover_original_bytes(
         (false, Err("the provider rejected the recovery poll".into()))
     );
 }
+
+#[test]
+fn claude_reset_equal_to_observation_is_unset() {
+    // why: a reset at the observation time gives no future expiry.
+    // catches: M-262 preserve a provider's sentinel reset in the sample.
+    let at = spec_instant();
+    let body = format!(r#"{{"five_hour":{{"utilization":0,"resets_at":"{}"}}}}"#, at.0.to_rfc3339());
+    assert_eq!(window_values(decode(Provider::Claude, &body, at)), Ok(vec![(300, 0.0, None)]));
+}
+
+#[test]
+fn codex_past_reset_is_unset() {
+    // why: Codex uses Unix seconds for the same reset boundary.
+    // catches: M-262 preserve a provider's sentinel reset in the sample.
+    let body = r#"{"result":{"rateLimits":{"primary":{"usedPercent":0,"windowDurationMins":300,"resetsAt":0}}}}"#;
+    assert_eq!(window_values(decode(Provider::Codex, body, spec_instant())), Ok(vec![(300, 0.0, None)]));
+}
+
+#[test]
+fn antigravity_untouched_pool_has_no_reset() {
+    // why: the recorded agy output reports the Unix epoch for an untouched pool.
+    // catches: M-262 preserve a provider's sentinel reset in the sample.
+    let at = super::parse_rfc3339("2026-12-03T12:29:00Z").unwrap();
+    let body = include_str!("fixtures/agy-usage-2026-12-03T1229Z.tsv");
+    let rows = decode(Provider::Gemini, body, at).unwrap();
+    assert_eq!(rows[1].1.resets_at, Some(super::parse_rfc3339("2026-12-03T12:46:59Z").unwrap()));
+    assert_eq!(rows[3], (
+        Window::Named("Claude and GPT models: Five Hour Limit Remaining".into()),
+        WindowSample { at, used_pct: 0.0, resets_at: None },
+    ));
+}
