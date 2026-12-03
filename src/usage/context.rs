@@ -1,0 +1,904 @@
+//! Agent-visible context advisories (usage slice 7): how large each live
+//! session's context is, when its prompt cache goes cold, and what the agent
+//! should do about it. Delivered as `advice` on keepalive returns (each
+//! threshold crossing once, across processes) and as a snapshot in
+//! `vigil usage --json`, and only while a hold is live.
+//!
+//! Which sessions: the caller's own (`CLAUDE_CODE_SESSION_ID`,
+//! `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`) and every open item of a
+//! live hold that names a run (`--meta run=`): a Claude subagent of the
+//! caller's session, a Codex session, an Antigravity conversation, or a T3
+//! run or child thread resolved through the T3 database (read-only) to its
+//! provider transcript. Subagents of a delegated run are out of scope.
+//!
+//! Mating parts: `cache::claude_context` (Claude transcript decoding, shared
+//! with the call window), `session_burn::codex_transcripts` and
+//! `record_time` (Codex rollouts, shared with the session burn), the advice
+//! objects of `advisory_eval`, `keepalive.rs` (calls
+//! [`Vigil::context_transitions`]) and `report.rs` (calls
+//! [`Vigil::context_snapshot`]).
+//!
+//! Threat model as `cache.rs`: the sources belong to the same user as vigil;
+//! symlinks and FIFOs are never opened as transcripts, ids are matched
+//! against directory listings and never spliced into a path unchecked, and
+//! both SQLite databases are opened read-only.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::session_burn::{codex_transcripts, record_time};
+use crate::{
+    advisory_eval::{Advice, AdviceKind},
+    cache::{MAX_TRANSCRIPT_LINE_BYTES, TRANSCRIPT_TAIL_BYTES, Ttl, claude_context, find_session_transcript, read_tail},
+    clock::Timestamp,
+    engine::Vigil,
+    watch::{FireRule, WatchStatus},
+};
+
+/// Which tiers of which session were at or above their threshold at the last
+/// keepalive, and which cache write was last warned about.
+const CROSSINGS_FILE: &str = "context-crossings.json";
+const MAX_CROSSINGS_BYTES: u64 = 1024 * 1024;
+const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+/// At most this many `gen_metadata` rows are decoded, newest first.
+const MAX_GEN_METADATA_ROWS: usize = 256;
+/// Claude (1M-context models): notice, then advise.
+const CLAUDE_NOTICE_TOKENS: u64 = 400_000;
+const CLAUDE_ADVISE_TOKENS: u64 = 500_000;
+/// Codex: advise at this share of the recorded model window.
+const CODEX_ADVISE_PERCENT: u64 = 80;
+/// Antigravity (any model, ruling 1): advise a fresh agent.
+const ANTIGRAVITY_ADVISE_TOKENS: u64 = 100_000;
+const CODEX_CACHE_TTL_S: u64 = 300;
+/// The conservative edge of the measured 4–5 min Antigravity cache.
+const ANTIGRAVITY_CACHE_TTL_S: u64 = 240;
+const NOTICE: &str = "notice";
+const ADVISE: &str = "advise";
+const UNRECOGNISED: &str = "context unknown (unrecognised transcript format)";
+
+/// The provider harness a session runs in. Thresholds and the cache clock key
+/// on the harness, not on the model name (ruling 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Harness {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl Harness {
+    const fn key(self) -> &'static str {
+        match self {
+            Harness::Claude => "claude",
+            Harness::Codex => "codex",
+            Harness::Antigravity => "antigravity",
+        }
+    }
+}
+
+/// Where a session's context is read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Source {
+    /// `sidechain`: a subagent's own transcript.
+    Claude { path: PathBuf, sidechain: bool },
+    Codex(PathBuf),
+    Antigravity(PathBuf),
+}
+
+/// One session to measure, or why it cannot be.
+struct Target {
+    session_id: String,
+    label: String,
+    own: bool,
+    /// `Err((event, message))`: `unknown` for an own session without a
+    /// readable source, `unresolved` for a run reference.
+    source: Result<Source, (&'static str, String)>,
+}
+
+/// What one source said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Measured {
+    harness: Harness,
+    tokens: u64,
+    model: Option<String>,
+    /// Codex: the recorded model window.
+    window: Option<u64>,
+    cache_ttl_s: Option<u64>,
+    /// When the cache was last written (Claude: the write's turn; Codex: the
+    /// last turn; Antigravity: the conversation database's last write).
+    written_at: Option<Timestamp>,
+}
+
+impl Measured {
+    /// Seconds of cache life left at `now`, clamped to zero; `None` when the
+    /// TTL or the write time is unknown.
+    fn expires_in_s(&self, now: Timestamp) -> Option<u64> {
+        let ttl = self.cache_ttl_s?;
+        let age = now.secs_since(self.written_at?).max(0);
+        // CLAIM(context-cache-expiry): remaining cache life counts from the last write, never from the read [slice 7 contract "Cache line"; usage_context_e2e codex_uses_last_token_count_and_each_recorded_context_window, neon_uses_latest_db_context_and_names_the_fresh_agent_rule]
+        // ↳ CLAIM(context-cache-expiry)
+        // tq-mutant M-232 wrong-argument assumes=A-132 killed-by=codex_uses_last_token_count_and_each_recorded_context_window,neon_uses_latest_db_context_and_names_the_fresh_agent_rule
+        // | Some(ttl.saturating_sub(0 * age as u64))
+        Some(ttl.saturating_sub(age as u64))
+    }
+}
+
+/// One measured (or failed) session.
+struct Reading {
+    session_id: String,
+    label: String,
+    own: bool,
+    result: Result<Measured, (&'static str, String)>,
+}
+
+/// A session's two tiers: the token counts at which each starts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Tiers {
+    notice: Option<u64>,
+    advise: Option<u64>,
+}
+
+/// A run reference's native session id and source, or why not.
+type Resolved = Result<(String, Source), String>;
+/// A T3 reference's provider and native id, or why not.
+type NativeRef = Result<(String, String), String>;
+
+/// `[<harness>."<model>"]` overrides from `context.toml`.
+type Overrides = BTreeMap<(String, String), Tiers>;
+
+/// What the last keepalive saw of one session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SessionState {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    above: BTreeSet<String>,
+    /// The cache write (RFC 3339) whose expiry was last announced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_warned: Option<String>,
+}
+
+impl Vigil {
+    /// The open items of live holds that name a run, as `(label, run)`;
+    /// `None` when no hold is live. Reads only vigil's own watch files.
+    fn live_runs(&self, now: Timestamp) -> Option<Vec<(String, String)>> {
+        let watches = self.store.list().ok()?;
+        let live: Vec<_> = watches
+            .iter()
+            .filter(|watch| matches!(watch.spec.fire, FireRule::Hold) && watch.status == WatchStatus::Pending && watch.deadline_at > now)
+            .collect();
+        // CLAIM(context-live-hold-gate): context is measured only while a hold is live, and only for its open items; a fresh transcript or an ended item is not liveness [slice 7 contract "Which sessions"; usage_context_e2e an_unheld_session_stays_quiet_and_a_finished_child_is_no_longer_measured]
+        // ↳ CLAIM(context-live-hold-gate)
+        // tq-mutant M-229 skip-branch assumes=A-129 killed-by=an_unheld_session_stays_quiet_and_a_finished_child_is_no_longer_measured
+        // | if false {
+        if live.is_empty() {
+            return None;
+        }
+        Some(
+            live.iter()
+                .flat_map(|watch| watch.items.iter().flatten())
+                // ↳ CLAIM(context-live-hold-gate)
+                .filter(|item| item.ended_at.is_none())
+                .filter_map(|item| Some((item.label.clone(), item.meta.get("run")?.trim().to_owned())))
+                .filter(|(_, run)| !run.is_empty())
+                .collect(),
+        )
+    }
+
+    /// The caller's own sessions, from the identity environment.
+    fn own_targets(&self) -> Vec<Target> {
+        let sources = &self.config.context;
+        let mut targets = Vec::new();
+        if let Some(id) = self.agent.claude_session_id.as_deref() {
+            let path = self.config.claude_projects_dir.as_deref().and_then(|dir| find_session_transcript(dir, id));
+            let source = path
+                .map(|path| Source::Claude { path, sidechain: false })
+                .ok_or(("unknown", "context unknown (no Claude transcript for this session)".to_owned()));
+            targets.push(Target { session_id: id.to_owned(), label: "this session".into(), own: true, source });
+        }
+        if let Some(id) = sources.codex_thread_id.as_deref() {
+            let path = sources.codex_sessions_dir.as_deref().and_then(|dir| {
+                codex_transcripts(dir).into_iter().filter(|(_, session, _)| session == id).max().map(|(_, _, path)| path)
+            });
+            let source = path.map(Source::Codex).ok_or(("unknown", "context unknown (no Codex rollout for this session)".to_owned()));
+            targets.push(Target { session_id: id.to_owned(), label: "this session".into(), own: true, source });
+        }
+        if let Some(id) = sources.antigravity_conversation_id.as_deref() {
+            let path = sources
+                .antigravity_conversations_dir
+                .as_deref()
+                .and_then(|dir| listed(dir, ".db").into_iter().find(|(name, _)| name == id).map(|(_, path)| path));
+            let source = path
+                .map(Source::Antigravity)
+                .ok_or(("unknown", "context unknown (no Antigravity conversation database for this session)".to_owned()));
+            targets.push(Target { session_id: id.to_owned(), label: "this session".into(), own: true, source });
+        }
+        targets
+    }
+
+    /// CLAIM(context-t3-provider-resolution): a `run=` reference resolves to exactly
+    /// one native session: an exact Claude agent id under the caller's
+    /// session, Codex session id, Antigravity conversation id, or T3 run or
+    /// child thread id (through the T3 database, read-only, to its provider
+    /// thread's native id); else a unique prefix of one. Several matches are
+    /// `ambiguous`, none `unresolved`; nothing is guessed [spec ruling 2;
+    /// usage_context_e2e delegated_t3_run_and_child_thread_resolve_to_one_native_transcript,
+    /// unrecognised_context_and_an_unresolved_run_have_distinct_diagnostics].
+    fn resolve_run(&self, run: &str, own_claude: Option<&Path>) -> Result<(String, Source), String> {
+        let sources = &self.config.context;
+        // (matched id is exact, native session id, source)
+        let mut candidates: Vec<(bool, Resolved)> = Vec::new();
+        let matches = |name: &str| (name == run || name.starts_with(run)).then_some(name == run);
+        if let Some(parent) = own_claude {
+            let subagents = parent.with_extension("").join("subagents");
+            // CLAIM(context-held-subagent): a held Claude agent id is read from its own `subagents/agent-<id>.jsonl` under the caller's session, sidechain turns included; the parent and unheld siblings are not it [slice 7 contract "Which sessions"; usage_context_e2e held_claude_subagent_crosses_independently_of_its_small_parent]
+            for (name, path) in listed(&subagents, ".jsonl") {
+                let Some(agent) = name.strip_prefix("agent-") else { continue };
+                // ↳ CLAIM(context-held-subagent)
+                // tq-mutant M-224 condition assumes=A-124 killed-by=held_claude_subagent_crosses_independently_of_its_small_parent
+                // | if let Some(exact) = matches(agent).filter(|_| false) {
+                if let Some(exact) = matches(agent) {
+                    candidates.push((exact, Ok((agent.to_owned(), Source::Claude { path, sidechain: true }))));
+                }
+            }
+        }
+        if let Some(dir) = sources.codex_sessions_dir.as_deref() {
+            let mut newest: BTreeMap<String, (i64, PathBuf)> = BTreeMap::new();
+            for (modified, session, path) in codex_transcripts(dir) {
+                if matches(session.as_str()).is_some() && newest.get(&session).is_none_or(|(best, _)| modified > *best) {
+                    newest.insert(session, (modified, path));
+                }
+            }
+            for (session, (_, path)) in newest {
+                candidates.push((session == run, Ok((session, Source::Codex(path)))));
+            }
+        }
+        if let Some(dir) = sources.antigravity_conversations_dir.as_deref() {
+            for (name, path) in listed(dir, ".db") {
+                if let Some(exact) = matches(&name) {
+                    candidates.push((exact, Ok((name, Source::Antigravity(path)))));
+                }
+            }
+        }
+        let mut t3_error = None;
+        if let Some(db) = sources.t3_db.as_deref().filter(|db| db.is_file()) {
+            match t3_references(db, run) {
+                Ok(rows) => {
+                    for (id, native) in rows {
+                        let resolved = native.and_then(|(provider, native)| self.native_source(&provider, &native).map(|source| (native, source)));
+                        candidates.push((id == run, resolved));
+                    }
+                }
+                Err(error) => t3_error = Some(error),
+            }
+        }
+        let exact: Vec<_> = candidates.iter().filter(|(exact, _)| *exact).cloned().collect();
+        let chosen = if exact.is_empty() { candidates } else { exact };
+        // Aliases of one native session (a T3 run and its child thread) are one match.
+        let mut distinct: Vec<Resolved> = Vec::new();
+        for (_, candidate) in chosen {
+            let duplicate = distinct.iter().any(|seen| match (seen, &candidate) {
+                (Ok((left, _)), Ok((right, _))) => left == right,
+                _ => false,
+            });
+            if !duplicate {
+                distinct.push(candidate);
+            }
+        }
+        match distinct.len() {
+            0 => Err(match t3_error {
+                Some(error) => format!("unresolved run ({run}): {error}"),
+                None => format!("unresolved run ({run})"),
+            }),
+            1 => distinct.pop().expect("one candidate").map_err(|reason| format!("unresolved run ({run}): {reason}")),
+            _ => Err(format!("unresolved run ({run}): ambiguous")),
+        }
+    }
+
+    /// The transcript of a provider-native session id.
+    fn native_source(&self, provider: &str, native: &str) -> Result<Source, String> {
+        let sources = &self.config.context;
+        let provider = provider.to_ascii_lowercase();
+        if provider.contains("codex") {
+            let dir = sources.codex_sessions_dir.as_deref().ok_or("no Codex sessions directory")?;
+            codex_transcripts(dir)
+                .into_iter()
+                .filter(|(_, session, _)| session == native)
+                .max()
+                .map(|(_, _, path)| Source::Codex(path))
+                .ok_or_else(|| format!("no Codex rollout for {native}"))
+        } else if provider.contains("claude") {
+            let dir = self.config.claude_projects_dir.as_deref().ok_or("no Claude projects directory")?;
+            find_session_transcript(dir, native)
+                .map(|path| Source::Claude { path, sidechain: false })
+                .ok_or_else(|| format!("no Claude transcript for {native}"))
+        } else if provider.contains("antigravity") || provider.contains("gemini") || provider.contains("agy") {
+            let dir = sources.antigravity_conversations_dir.as_deref().ok_or("no Antigravity conversations directory")?;
+            listed(dir, ".db")
+                .into_iter()
+                .find(|(name, _)| name == native)
+                .map(|(_, path)| Source::Antigravity(path))
+                .ok_or_else(|| format!("no Antigravity conversation for {native}"))
+        } else {
+            Err(format!("provider {provider} has no context reader"))
+        }
+    }
+
+    /// Every session to measure: own first, then each held run once.
+    fn context_targets(&self, runs: &[(String, String)]) -> Vec<Target> {
+        let mut targets = self.own_targets();
+        let own_claude = targets.iter().find_map(|target| match &target.source {
+            Ok(Source::Claude { path, sidechain: false }) if target.own => Some(path.clone()),
+            _ => None,
+        });
+        for (label, run) in runs {
+            let target = match self.resolve_run(run, own_claude.as_deref()) {
+                Ok((session_id, source)) => Target { session_id, label: label.clone(), own: false, source: Ok(source) },
+                Err(message) => Target { session_id: run.clone(), label: label.clone(), own: false, source: Err(("unresolved", message)) },
+            };
+            // ↳ CLAIM(context-t3-provider-resolution)
+            // tq-mutant M-225 skip-branch assumes=A-125 killed-by=delegated_t3_run_and_child_thread_resolve_to_one_native_transcript
+            // | if false {
+            if targets.iter().any(|seen| seen.session_id == target.session_id) {
+                continue;
+            }
+            targets.push(target);
+        }
+        targets
+    }
+
+    /// The readings of every target; `None` when no hold is live, in which
+    /// case no transcript or database is opened.
+    fn context_readings(&self, now: Timestamp) -> Option<Vec<Reading>> {
+        // ↳ CLAIM(context-live-hold-gate)
+        // CLAIM(context-hold-gates-transcript-io): the hold check comes before any source is opened, not after the advice is built [slice 7 contract "no polling without a hold"; usage_context_e2e idle_cli_and_keepalive_do_not_open_the_context_transcript]
+        // ↳ CLAIM(context-hold-gates-transcript-io)
+        // tq-mutant M-231 wrong-fallback assumes=A-131 killed-by=idle_cli_and_keepalive_do_not_open_the_context_transcript
+        // | let runs = self.live_runs(now).unwrap_or_else(|| { let _ = self.own_targets().into_iter().filter_map(|t| t.source.ok()).map(|s| measure(&s)).count(); Vec::new() });
+        let runs = self.live_runs(now)?;
+        Some(
+            self.context_targets(&runs)
+                .into_iter()
+                .map(|target| Reading {
+                    session_id: target.session_id,
+                    label: target.label,
+                    own: target.own,
+                    result: target.source.and_then(|source| measure(&source).map_err(|message| ("unknown", message))),
+                })
+                .collect(),
+        )
+    }
+
+    /// The threshold overrides, or why `context.toml` could not be used.
+    fn context_overrides(&self) -> Result<Overrides, String> {
+        let Some(path) = self.config.context.thresholds_file.as_deref() else { return Ok(Overrides::new()) };
+        let mut text = String::new();
+        match std::fs::File::open(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Overrides::new()),
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+            Ok(file) => {
+                file.take(MAX_CONFIG_BYTES).read_to_string(&mut text).map_err(|error| format!("{}: {error}", path.display()))?;
+            }
+        }
+        parse_overrides(&text).map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    /// CLAIM(context-agent-delivery): each keepalive return carries a
+    /// session's notice or advise tier once per crossing, across processes,
+    /// re-armed only for a tier the session has since dropped below; failures
+    /// carry their diagnostic every time; the cache line warns when the cache
+    /// expires before the planned next return `interval_s`, once per cache
+    /// write [slice 7 contract "Who it reaches", "Cache line"; usage_context_e2e
+    /// claude_latest_input_crosses_notice_and_advice_on_both_agent_surfaces,
+    /// threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate,
+    /// cache_expiry_follows_the_last_write_and_the_keepalive_window].
+    pub(crate) fn context_transitions(&self, interval_s: u64) -> Vec<Advice> {
+        let now = self.clock.now();
+        let Some(readings) = self.context_readings(now) else { return Vec::new() };
+        let mut advice = Vec::new();
+        let overrides = self.context_overrides().unwrap_or_else(|error| {
+            advice.push(config_advice(&error, now));
+            Overrides::new()
+        });
+        let path = self.store.root().join(CROSSINGS_FILE);
+        let previous = load_states(&path);
+        let mut next = previous.clone();
+        for reading in &readings {
+            let measured = match &reading.result {
+                Ok(measured) => measured,
+                Err((event, message)) => {
+                    advice.push(failure_advice(&reading.session_id, event, message, now));
+                    continue;
+                }
+            };
+            let before = previous.get(&reading.session_id).cloned().unwrap_or_default();
+            let mut state = before.clone();
+            let active = active_tiers(tiers_of(measured, &overrides), measured.tokens);
+            for (tier, threshold) in &active {
+                // ↳ CLAIM(context-agent-delivery)
+                // tq-mutant M-226 constant-result assumes=A-126 killed-by=threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate
+                // | if true {
+                if !before.above.contains(*tier) {
+                    advice.push(threshold_advice(reading, measured, tier, *threshold, now));
+                }
+            }
+            // CLAIM(context-crossing-rearm): a tier re-arms only once the session is below that tier's own threshold [slice 7 contract "Who it reaches"; usage_context_e2e threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate]
+            state.above = active.iter().map(|(tier, _)| (*tier).to_owned()).collect();
+            if let Some(left) = measured.expires_in_s(now) {
+                let write = measured.written_at.map(super::report::rfc3339);
+                // ↳ CLAIM(context-agent-delivery)
+                if left < interval_s && state.cache_warned != write {
+                    advice.push(cache_advice(reading, left, now));
+                    state.cache_warned = write;
+                }
+            }
+            if state == SessionState::default() {
+                next.remove(&reading.session_id);
+            } else {
+                next.insert(reading.session_id.clone(), state);
+            }
+        }
+        if next != previous {
+            save_states(&path, &next);
+        }
+        advice
+    }
+
+    /// `vigil usage`'s view while a hold is live: one row per session and
+    /// the advice of every tier the session is at or above now. A snapshot:
+    /// it neither consumes nor re-arms a keepalive crossing. `None` when no
+    /// hold is live (the report keeps its idle shape).
+    pub(crate) fn context_snapshot(&self) -> Option<(Vec<Value>, Vec<Advice>)> {
+        let now = self.clock.now();
+        let readings = self.context_readings(now)?;
+        let mut advice = Vec::new();
+        let overrides = self.context_overrides().unwrap_or_else(|error| {
+            advice.push(config_advice(&error, now));
+            Overrides::new()
+        });
+        let mut rows = Vec::new();
+        for reading in &readings {
+            match &reading.result {
+                Ok(measured) => {
+                    // ↳ CLAIM(context-agent-delivery)
+                    // tq-mutant M-221 condition assumes=A-121 killed-by=claude_latest_input_crosses_notice_and_advice_on_both_agent_surfaces
+                    // | let active: Vec<(&'static str, u64)> = active_tiers(tiers_of(measured, &overrides), measured.tokens).into_iter().filter(|(tier, _)| *tier == ADVISE).collect();
+                    let active = active_tiers(tiers_of(measured, &overrides), measured.tokens);
+                    for (tier, threshold) in active {
+                        advice.push(threshold_advice(reading, measured, tier, threshold, now));
+                    }
+                    rows.push(json!({
+                        "session_id": reading.session_id,
+                        "label": reading.label,
+                        "harness": measured.harness.key(),
+                        "model": measured.model,
+                        "context_tokens": measured.tokens,
+                        "context_window": measured.window,
+                        "cache_ttl_s": measured.cache_ttl_s,
+                        "cache_expires_in_s": measured.expires_in_s(now),
+                        "error": null,
+                    }));
+                }
+                Err((event, message)) => {
+                    advice.push(failure_advice(&reading.session_id, event, message, now));
+                    rows.push(json!({
+                        "session_id": reading.session_id,
+                        "label": reading.label,
+                        "harness": null,
+                        "model": null,
+                        "context_tokens": null,
+                        "context_window": null,
+                        "cache_ttl_s": null,
+                        "cache_expires_in_s": null,
+                        "error": message,
+                    }));
+                }
+            }
+        }
+        Some((rows, advice))
+    }
+}
+
+/// The tiers of a measured session: the defaults of its harness, replaced
+/// field by field by an exact `[<harness>."<model>"]` override.
+fn tiers_of(measured: &Measured, overrides: &Overrides) -> Tiers {
+    // CLAIM(context-antigravity-harness): every Antigravity session, whatever its model, gets the 100k fresh-agent tier and the 240 s cache clock; Claude's tiers apply only in Claude Code [spec ruling 1; usage_context_e2e a_claude_model_on_antigravity_gets_the_fresh_agent_rule_not_the_claude_tiers, neon_uses_latest_db_context_and_names_the_fresh_agent_rule]
+    let defaults = match measured.harness {
+        Harness::Claude => Tiers { notice: Some(CLAUDE_NOTICE_TOKENS), advise: Some(CLAUDE_ADVISE_TOKENS) },
+        // CLAIM(context-codex-window): Codex advises at 80% of the session's recorded model window, with no tier when no window is recorded [slice 7 contract "Thresholds"; usage_context_e2e codex_uses_last_token_count_and_each_recorded_context_window]
+        // ↳ CLAIM(context-codex-window)
+        // tq-mutant M-222 wrong-constant assumes=A-122 replaces=1 killed-by=codex_uses_last_token_count_and_each_recorded_context_window
+        // | Harness::Codex => Tiers { notice: None, advise: Some(258_000 * CODEX_ADVISE_PERCENT / 100) },
+        Harness::Codex => Tiers { notice: None, advise: measured.window.map(|window| window * CODEX_ADVISE_PERCENT / 100) },
+        // ↳ CLAIM(context-antigravity-harness)
+        // tq-mutant M-223 wrong-constant assumes=A-123 killed-by=neon_uses_latest_db_context_and_names_the_fresh_agent_rule
+        // | Harness::Antigravity => Tiers { notice: None, advise: Some(CLAUDE_ADVISE_TOKENS) },
+        // ↳ CLAIM(context-antigravity-harness)
+        // tq-mutant M-233 condition assumes=A-133 killed-by=a_claude_model_on_antigravity_gets_the_fresh_agent_rule_not_the_claude_tiers
+        // | Harness::Antigravity => if measured.model.as_deref().is_some_and(|model| model.starts_with("claude")) { Tiers { notice: Some(CLAUDE_NOTICE_TOKENS), advise: Some(CLAUDE_ADVISE_TOKENS) } } else { Tiers { notice: None, advise: Some(ANTIGRAVITY_ADVISE_TOKENS) } },
+        Harness::Antigravity => Tiers { notice: None, advise: Some(ANTIGRAVITY_ADVISE_TOKENS) },
+    };
+    // CLAIM(context-model-config): an override applies only to its exact harness and model [slice 7 contract "Thresholds"; usage_context_e2e a_model_override_changes_only_that_models_thresholds]
+    let model = measured.model.clone().unwrap_or_default();
+    // ↳ CLAIM(context-model-config)
+    // tq-mutant M-230 wrong-argument assumes=A-130 killed-by=a_model_override_changes_only_that_models_thresholds
+    // | let configured = overrides.iter().find(|((harness, _), _)| harness == measured.harness.key()).map(|(_, tiers)| tiers);
+    let configured = overrides.get(&(measured.harness.key().to_owned(), model));
+    match configured {
+        Some(tiers) => Tiers { notice: tiers.notice.or(defaults.notice), advise: tiers.advise.or(defaults.advise) },
+        None => defaults,
+    }
+}
+
+/// The tiers `tokens` is at or above, lower first.
+fn active_tiers(tiers: Tiers, tokens: u64) -> Vec<(&'static str, u64)> {
+    [(NOTICE, tiers.notice), (ADVISE, tiers.advise)]
+        .into_iter()
+        .filter_map(|(tier, threshold)| Some((tier, threshold?)))
+        .filter(|(_, threshold)| tokens >= *threshold)
+        .collect()
+}
+
+/// `512k`.
+fn thousands(tokens: u64) -> String {
+    format!("{}k", (tokens + 500) / 1000)
+}
+
+const FRESH_AGENT_RULE: &str = "Start a fresh agent. Its cache lasts about 4–5 min, so a long context re-reads uncached each turn.";
+
+/// Threshold advice names the session, the count, the threshold and the
+/// action (ruling 4); an own Antigravity session gets the fresh-agent rule as
+/// written in quirks-neon.md (↳ CLAIM(context-neon-rule)).
+fn threshold_advice(reading: &Reading, measured: &Measured, tier: &str, threshold: u64, now: Timestamp) -> Advice {
+    let head = format!("context: {} at {} ≥ {}", reading.label, thousands(measured.tokens), thousands(threshold));
+    let message = match (measured.harness, tier) {
+        (Harness::Antigravity, ADVISE) if reading.own => format!("Neon crossed {} context tokens. {FRESH_AGENT_RULE}", thousands(threshold)),
+        (Harness::Antigravity, ADVISE) => format!("{head} — {FRESH_AGENT_RULE}"),
+        (Harness::Antigravity, _) => format!("{head} — plan a fresh agent soon"),
+        (Harness::Codex, ADVISE) => match measured.window {
+            Some(window) => format!("{head} ({CODEX_ADVISE_PERCENT}% of the {} window) — compact or hand off", thousands(window)),
+            None => format!("{head} — compact or hand off"),
+        },
+        (_, ADVISE) => format!("{head} — compact or hand off"),
+        _ => format!("{head} — plan to compact or hand off soon"),
+    };
+    Advice {
+        id: format!("context:{}:{tier}", reading.session_id),
+        kind: AdviceKind::Advice,
+        message,
+        checked_at: now,
+        value: Some(measured.tokens as f64),
+        resets_at: None,
+        resets_error: None,
+        window: None,
+        unit: Some("tokens".into()),
+    }
+}
+
+fn cache_advice(reading: &Reading, left_s: u64, now: Timestamp) -> Advice {
+    let line = if left_s == 0 {
+        "cache has expired; the next turn is a cold read".to_owned()
+    } else {
+        format!("cache expires in ~{} min; compacting after expiry costs a cold read", (left_s + 30) / 60)
+    };
+    Advice {
+        id: format!("context:{}:cache-expiry", reading.session_id),
+        kind: AdviceKind::Advice,
+        message: if reading.own { line } else { format!("context: {}: {line}", reading.label) },
+        checked_at: now,
+        value: Some(left_s as f64),
+        resets_at: None,
+        resets_error: None,
+        window: None,
+        unit: Some("s".into()),
+    }
+}
+
+/// CLAIM(context-unknown-diagnostic): an unreadable or unrecognised source
+/// and an unresolved run each carry their own diagnostic, never a zero count
+/// and never silence [slice 7 contract "Fail loud"; usage_context_e2e
+/// unrecognised_context_and_an_unresolved_run_have_distinct_diagnostics].
+fn failure_advice(session_id: &str, event: &str, message: &str, now: Timestamp) -> Advice {
+    Advice {
+        id: format!("context:{session_id}:{event}"),
+        kind: AdviceKind::Unavailable,
+        message: message.to_owned(),
+        checked_at: now,
+        value: None,
+        resets_at: None,
+        resets_error: None,
+        window: None,
+        unit: None,
+    }
+}
+
+fn config_advice(error: &str, now: Timestamp) -> Advice {
+    failure_advice("config", "unknown", &format!("context thresholds unreadable ({error}); using the defaults"), now)
+}
+
+/// The context of one source, or `context unknown (<reason>)`.
+fn measure(source: &Source) -> Result<Measured, String> {
+    let unreadable = |error: &dyn std::fmt::Display| format!("context unknown ({error})");
+    match source {
+        Source::Claude { path, sidechain } => {
+            let tail = read_tail(path, TRANSCRIPT_TAIL_BYTES).map_err(|error| unreadable(&error))?;
+            // ↳ CLAIM(context-unknown-diagnostic)
+            // tq-mutant M-228 wrong-fallback assumes=A-128 killed-by=unrecognised_context_and_an_unresolved_run_have_distinct_diagnostics
+            // | let context = claude_context(&tail, *sidechain).unwrap_or(crate::cache::ClaudeContext { tokens: 0, model: None, cache_write: None });
+            let context = claude_context(&tail, *sidechain).ok_or_else(|| UNRECOGNISED.to_owned())?;
+            let (cache_ttl_s, written_at) = match context.cache_write {
+                Some((ttl, at)) => (ttl_s(ttl), at.and_then(|at| parse_time(&at))),
+                None => (None, None),
+            };
+            Ok(Measured { harness: Harness::Claude, tokens: context.tokens, model: context.model, window: None, cache_ttl_s, written_at })
+        }
+        Source::Codex(path) => {
+            let tail = read_tail(path, TRANSCRIPT_TAIL_BYTES).map_err(|error| unreadable(&error))?;
+            codex_context(&tail).ok_or_else(|| UNRECOGNISED.to_owned())
+        }
+        Source::Antigravity(path) => antigravity_context(path),
+    }
+}
+
+const fn ttl_s(ttl: Ttl) -> Option<u64> {
+    match ttl {
+        Ttl::OneHour => Some(3600),
+        Ttl::FiveMinutes => Some(300),
+        Ttl::Unknown => None,
+    }
+}
+
+fn parse_time(text: &str) -> Option<Timestamp> {
+    record_time(&json!({ "timestamp": text }))
+}
+
+/// A Codex rollout's latest context: the newest `event_msg` `token_count`
+/// with `info.last_token_usage.total_tokens` (one turn's context, not the
+/// session's cumulative total), its recorded `model_context_window` (else a
+/// `task_started` one), and the newest `turn_context` model. The cache clock
+/// is that turn's time with Codex's 5-minute TTL.
+fn codex_context(tail: &[u8]) -> Option<Measured> {
+    let mut found: Option<Measured> = None;
+    let mut model = None;
+    for record in tail
+        .rsplit(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty() && line.len() <= MAX_TRANSCRIPT_LINE_BYTES)
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+    {
+        let payload_type = record.pointer("/payload/type").and_then(Value::as_str);
+        if record.get("type").and_then(Value::as_str) == Some("turn_context") && model.is_none() {
+            model = record.pointer("/payload/model").and_then(Value::as_str).map(str::to_owned);
+        }
+        if record.get("type").and_then(Value::as_str) != Some("event_msg") {
+            continue;
+        }
+        match (payload_type, found.as_mut()) {
+            (Some("token_count"), None) => {
+                // ↳ CLAIM(context-codex-window)
+                let Some(tokens) = record.pointer("/payload/info/last_token_usage/total_tokens").and_then(Value::as_u64) else { continue };
+                found = Some(Measured {
+                    harness: Harness::Codex,
+                    tokens,
+                    model: None,
+                    window: record.pointer("/payload/info/model_context_window").and_then(Value::as_u64),
+                    cache_ttl_s: Some(CODEX_CACHE_TTL_S),
+                    written_at: record_time(&record),
+                });
+            }
+            (Some("task_started"), Some(measured)) if measured.window.is_none() => {
+                measured.window = record.pointer("/payload/model_context_window").and_then(Value::as_u64);
+            }
+            _ => {}
+        }
+    }
+    found.map(|measured| Measured { model, ..measured })
+}
+
+/// An Antigravity conversation's latest context, from its database opened
+/// read-only: the newest `gen_metadata` row (by `idx`) that carries a
+/// context size at protobuf path 1.9.10.1, with the model at 1.19 (the paths
+/// `neon-usage` reads). The cache clock is the database's (or its WAL's)
+/// last write, with the 240 s Antigravity TTL.
+fn antigravity_context(path: &Path) -> Result<Measured, String> {
+    let unreadable = |error: &dyn std::fmt::Display| format!("context unknown ({error})");
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let db = rusqlite::Connection::open_with_flags(path, flags).map_err(|error| unreadable(&error))?;
+    let _ = db.busy_timeout(std::time::Duration::from_millis(500));
+    let mut statement = db.prepare("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT ?1").map_err(|error| unreadable(&error))?;
+    let blobs: Vec<Vec<u8>> = statement
+        .query_map([MAX_GEN_METADATA_ROWS as i64], |row| row.get::<_, Option<Vec<u8>>>(0))
+        .map_err(|error| unreadable(&error))?
+        .filter_map(|row| row.ok().flatten())
+        .collect();
+    let mut model = None;
+    // CLAIM(context-neon-rule): the newest row's context counts, not the historical maximum or the usage counters [slice 7 contract "What is measured"; usage_context_e2e neon_uses_latest_db_context_and_names_the_fresh_agent_rule]
+    // ↳ CLAIM(context-neon-rule)
+    let tokens = blobs.iter().find_map(|blob| {
+        let context = protobuf_varint(blob, &[1, 9, 10, 1])?;
+        model = protobuf_bytes(blob, &[1, 19]).and_then(|bytes| String::from_utf8(bytes.to_vec()).ok());
+        Some(context)
+    });
+    let tokens = tokens.ok_or_else(|| UNRECOGNISED.to_owned())?;
+    let written_at = [path.to_path_buf(), PathBuf::from(format!("{}-wal", path.display()))]
+        .iter()
+        .filter_map(|file| std::fs::metadata(file).and_then(|metadata| metadata.modified()).ok())
+        .max()
+        .map(|modified| Timestamp(chrono::DateTime::<chrono::Utc>::from(modified)));
+    Ok(Measured { harness: Harness::Antigravity, tokens, model, window: None, cache_ttl_s: Some(ANTIGRAVITY_CACHE_TTL_S), written_at })
+}
+
+/// One protobuf field value.
+enum Wire<'a> {
+    Varint(u64),
+    Bytes(&'a [u8]),
+}
+
+fn read_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    for shift in (0..64).step_by(7) {
+        let byte = *bytes.get(*at)?;
+        *at += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// The first field `number` of `message`; `None` on a malformed message.
+fn protobuf_field(message: &[u8], number: u64) -> Option<Wire<'_>> {
+    let mut at = 0;
+    while at < message.len() {
+        let key = read_varint(message, &mut at)?;
+        let value = match key & 7 {
+            0 => Wire::Varint(read_varint(message, &mut at)?),
+            1 => {
+                at = at.checked_add(8).filter(|end| *end <= message.len())?;
+                continue;
+            }
+            2 => {
+                let len = usize::try_from(read_varint(message, &mut at)?).ok()?;
+                let end = at.checked_add(len).filter(|end| *end <= message.len())?;
+                let bytes = &message[at..end];
+                at = end;
+                Wire::Bytes(bytes)
+            }
+            5 => {
+                at = at.checked_add(4).filter(|end| *end <= message.len())?;
+                continue;
+            }
+            _ => return None,
+        };
+        if key >> 3 == number {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn protobuf_bytes<'a>(message: &'a [u8], path: &[u64]) -> Option<&'a [u8]> {
+    path.iter().try_fold(message, |current, number| match protobuf_field(current, *number)? {
+        Wire::Bytes(bytes) => Some(bytes),
+        Wire::Varint(_) => None,
+    })
+}
+
+fn protobuf_varint(message: &[u8], path: &[u64]) -> Option<u64> {
+    let (last, parents) = path.split_last()?;
+    match protobuf_field(protobuf_bytes(message, parents)?, *last)? {
+        Wire::Varint(value) => Some(value),
+        Wire::Bytes(_) => None,
+    }
+}
+
+/// `(stem, path)` of each regular file in `dir` named `<stem><suffix>`, in
+/// name order; symlinks and FIFOs are not listed.
+fn listed(dir: &Path, suffix: &str) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut found: Vec<(String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            Some((name.strip_suffix(suffix)?.to_owned(), entry.path()))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// The T3 runs and child threads whose id is `reference` or starts with it,
+/// as `(id, Ok((provider, native id)) or why not)`. The database is opened
+/// read-only and only read.
+fn t3_references(db: &Path, reference: &str) -> Result<Vec<(String, NativeRef)>, String> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let unreadable = |error: rusqlite::Error| format!("T3 database unreadable ({error})");
+    let connection = rusqlite::Connection::open_with_flags(db, flags).map_err(unreadable)?;
+    let _ = connection.busy_timeout(std::time::Duration::from_millis(500));
+    let length = reference.chars().count() as i64;
+    let mut found = Vec::new();
+    for query in [
+        "SELECT run_id, provider_thread_id FROM orchestration_v2_projection_runs WHERE substr(run_id, 1, ?2) = ?1 LIMIT 16",
+        "SELECT thread_id, active_provider_thread_id FROM orchestration_v2_projection_threads WHERE substr(thread_id, 1, ?2) = ?1 LIMIT 16",
+    ] {
+        let mut statement = connection.prepare(query).map_err(unreadable)?;
+        let rows: Vec<(String, Option<String>)> = statement
+            .query_map(rusqlite::params![reference, length], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(unreadable)?
+            .collect::<Result<_, _>>()
+            .map_err(unreadable)?;
+        for (id, provider_thread) in rows {
+            let native = match provider_thread {
+                None => Err("no provider thread yet".to_owned()),
+                Some(provider_thread) => provider_native(&connection, &provider_thread),
+            };
+            found.push((id, native));
+        }
+    }
+    Ok(found)
+}
+
+/// A T3 provider thread's provider and `nativeThreadRef.nativeId`.
+fn provider_native(connection: &rusqlite::Connection, provider_thread: &str) -> Result<(String, String), String> {
+    let row: Option<(String, String)> = connection
+        .query_row(
+            "SELECT provider, payload_json FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id = ?1",
+            [provider_thread],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map(Some)
+        .or_else(|error| if matches!(error, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(error) })
+        .map_err(|error| format!("T3 database unreadable ({error})"))?;
+    let (provider, payload) = row.ok_or_else(|| format!("provider thread {provider_thread} not found"))?;
+    let payload: Value = serde_json::from_str(&payload).map_err(|_| format!("provider thread {provider_thread} has no readable payload"))?;
+    let native = payload
+        .pointer("/nativeThreadRef/nativeId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("provider thread {provider_thread} has no native id"))?;
+    Ok((provider, native.to_owned()))
+}
+
+/// `[<harness>."<model>"]` tables with integer `notice_tokens` and
+/// `advise_tokens`.
+fn parse_overrides(text: &str) -> Result<Overrides, String> {
+    let document: toml_edit::DocumentMut = text.parse().map_err(|error: toml_edit::TomlError| error.to_string())?;
+    let mut overrides = Overrides::new();
+    for harness in [Harness::Claude, Harness::Codex, Harness::Antigravity] {
+        let Some(models) = document.get(harness.key()) else { continue };
+        let models = models.as_table_like().ok_or_else(|| format!("[{}] is not a table", harness.key()))?;
+        for (model, table) in models.iter() {
+            let table = table.as_table_like().ok_or_else(|| format!("[{}.\"{model}\"] is not a table", harness.key()))?;
+            let tokens = |key: &str| -> Result<Option<u64>, String> {
+                match table.get(key) {
+                    None => Ok(None),
+                    Some(value) => value
+                        .as_integer()
+                        .and_then(|value| u64::try_from(value).ok())
+                        .map(Some)
+                        .ok_or_else(|| format!("{}.\"{model}\".{key} is not a token count", harness.key())),
+                }
+            };
+            overrides.insert((harness.key().to_owned(), model.to_owned()), Tiers { notice: tokens("notice_tokens")?, advise: tokens("advise_tokens")? });
+        }
+    }
+    Ok(overrides)
+}
+
+fn load_states(path: &Path) -> BTreeMap<String, SessionState> {
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(path).and_then(|file| file.take(MAX_CROSSINGS_BYTES + 1).read_to_end(&mut bytes));
+    if read.is_err() || bytes.len() as u64 > MAX_CROSSINGS_BYTES {
+        return BTreeMap::new();
+    }
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn save_states(path: &Path, states: &BTreeMap<String, SessionState>) {
+    let Ok(bytes) = serde_json::to_vec(states) else { return };
+    let temporary = path.with_extension("json.tmp");
+    if std::fs::write(&temporary, bytes).is_ok() {
+        let _ = std::fs::rename(&temporary, path);
+    }
+}
+

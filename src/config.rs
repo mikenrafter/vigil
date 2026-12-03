@@ -90,6 +90,47 @@ pub struct Config {
     /// Orchestrator mode asks for the day's token (owner 2026-11-14,
     /// `orchestrator.rs`). Off only in this crate's own test sandboxes.
     pub orchestrator_confirm: bool,
+    /// Where session context is read from (usage slice 7).
+    pub context: ContextSources,
+}
+
+/// The sources of agent-visible context (usage slice 7), from the
+/// environment at the binary edge. Each `None` reads nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContextSources {
+    /// `CODEX_THREAD_ID`: the caller's own Codex session.
+    pub codex_thread_id: Option<String>,
+    /// `ANTIGRAVITY_CONVERSATION_ID`: the caller's own Antigravity conversation.
+    pub antigravity_conversation_id: Option<String>,
+    /// `$CODEX_HOME/sessions`, else `$HOME/.codex/sessions`.
+    pub codex_sessions_dir: Option<PathBuf>,
+    /// `$GEMINI_HOME/antigravity-acp/conversations`, else under `$HOME/.gemini`.
+    pub antigravity_conversations_dir: Option<PathBuf>,
+    /// `AGENTPACE_T3_DB`, else `$HOME/.t3/userdata/statev2.sqlite` (read-only).
+    pub t3_db: Option<PathBuf>,
+    /// `$XDG_CONFIG_HOME/vigil/context.toml`, else `$HOME/.config/vigil/context.toml`.
+    pub thresholds_file: Option<PathBuf>,
+}
+
+impl ContextSources {
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> ContextSources {
+        let non_empty = |name: &str| lookup(name).filter(|value| !value.is_empty());
+        let home = non_empty("HOME").map(PathBuf::from);
+        let under_home = |relative: &str| home.as_ref().map(|home| home.join(relative));
+        ContextSources {
+            codex_thread_id: non_empty("CODEX_THREAD_ID"),
+            antigravity_conversation_id: non_empty("ANTIGRAVITY_CONVERSATION_ID"),
+            codex_sessions_dir: non_empty("CODEX_HOME").map(|dir| PathBuf::from(dir).join("sessions")).or_else(|| under_home(".codex/sessions")),
+            antigravity_conversations_dir: non_empty("GEMINI_HOME")
+                .map(PathBuf::from)
+                .or_else(|| under_home(".gemini"))
+                .map(|dir| dir.join("antigravity-acp/conversations")),
+            t3_db: non_empty("AGENTPACE_T3_DB").map(PathBuf::from).or_else(|| under_home(".t3/userdata/statev2.sqlite")),
+            thresholds_file: non_empty("XDG_CONFIG_HOME")
+                .map(|dir| PathBuf::from(dir).join("vigil/context.toml"))
+                .or_else(|| under_home(".config/vigil/context.toml")),
+        }
+    }
 }
 
 impl Config {
@@ -142,6 +183,7 @@ impl Config {
             path: non_empty("PATH"),
             cold_summary: non_empty("VIGIL_COLD_SUMMARY").map_or_else(|| DEFAULT_COLD_SUMMARY.to_string(), |text| text.trim().to_string()),
             orchestrator_confirm: lookup("VIGIL_ORCHESTRATOR_CONFIRM").as_deref() != Some("off"),
+            context: ContextSources::from_lookup(&lookup),
         }
     }
 }

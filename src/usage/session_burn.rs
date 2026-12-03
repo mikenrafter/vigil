@@ -133,14 +133,7 @@ fn live_transcripts(root: &Path, provider: Provider, holds: &[SessionHold<'_>], 
         // Claude: `<root>/<project>/<session>.jsonl`, one level deep, so never `subagents/`.
         Provider::Claude => transcript_files(&regular_subdirectories(root), claude_session_id),
         // Codex: `<root>/YYYY/MM/DD/rollout-<time>-<session>.jsonl`.
-        Provider::Codex => {
-            let days: Vec<PathBuf> = regular_subdirectories(root)
-                .iter()
-                .flat_map(|year| regular_subdirectories(year))
-                .flat_map(|month| regular_subdirectories(&month))
-                .collect();
-            transcript_files(&days, codex_session_id)
-        }
+        Provider::Codex => codex_transcripts(root),
         Provider::Gemini => Vec::new(),
     };
     let now_s = now.0.timestamp();
@@ -195,6 +188,18 @@ fn is_live(written_s_ago: i64, session_id: &str, holds: &[SessionHold<'_>], now:
     // tq-mutant M-139 skip-branch assumes=A-39 killed-by=lookback_and_recent_activity_use_separate_clocks
     // | recently_written
     recently_written || held_within_p80
+}
+
+/// Codex rollouts under `root` (`YYYY/MM/DD/rollout-<time>-<session>.jsonl`)
+/// as `(mtime in whole seconds, session ID, path)`, from directory metadata
+/// alone. Shared with the context reading (slice 7).
+pub(crate) fn codex_transcripts(root: &Path) -> Vec<(i64, String, PathBuf)> {
+    let days: Vec<PathBuf> = regular_subdirectories(root)
+        .iter()
+        .flat_map(|year| regular_subdirectories(year))
+        .flat_map(|month| regular_subdirectories(&month))
+        .collect();
+    transcript_files(&days, codex_session_id)
 }
 
 /// `(mtime in whole seconds, session ID, path)` for each regular `*.jsonl`
@@ -268,7 +273,7 @@ fn tokens_in_lookback(provider: Provider, tail: &[u8], now: Timestamp) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-fn record_time(record: &Value) -> Option<Timestamp> {
+pub(crate) fn record_time(record: &Value) -> Option<Timestamp> {
     let text = record.get("timestamp")?.as_str()?;
     let parsed = chrono::DateTime::parse_from_rfc3339(text).ok()?;
     Some(Timestamp(parsed.with_timezone(&chrono::Utc)))

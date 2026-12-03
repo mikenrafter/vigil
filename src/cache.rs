@@ -234,7 +234,8 @@ pub fn choose_window(request: &WindowRequest<'_>) -> CacheNote {
 
 /// The shape of a transcript record, as far as vigil reads it (A6): nothing
 /// else in the line is looked at, so text quoted inside a tool result or the
-/// nested `iterations[]` copy cannot be mistaken for a usage block.
+/// nested `iterations[]` copy cannot be mistaken for a usage block. Shared by
+/// the call window, the credit fallback and the context reading (slice 7).
 #[derive(Deserialize)]
 struct Record {
     #[serde(default, rename = "type")]
@@ -242,17 +243,27 @@ struct Record {
     #[serde(default, rename = "isSidechain")]
     is_sidechain: bool,
     #[serde(default)]
+    timestamp: Option<String>,
+    #[serde(default)]
     message: Option<Message>,
 }
 
 #[derive(Deserialize)]
 struct Message {
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
     usage: Option<Usage>,
 }
 
 #[derive(Deserialize)]
 struct Usage {
+    #[serde(default)]
+    input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_read_input_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
     #[serde(default)]
     cache_creation: Option<CacheCreation>,
 }
@@ -266,14 +277,22 @@ struct CacheCreation {
 }
 
 impl Record {
-    /// The TTL this record wrote the cache with: `1h` is checked before `5m`
-    /// (AI1'); a record that did not write (`0`/`0`), is not a main-session
-    /// assistant turn, or has no `cache_creation` object says nothing.
-    fn cache_write(&self) -> Option<Ttl> {
-        if self.kind.as_deref() != Some("assistant") || self.is_sidechain {
+    /// An assistant turn of the transcript being read: a main-session turn,
+    /// or with `sidechain` any turn (a subagent's own transcript marks every
+    /// record `isSidechain`).
+    fn assistant_turn(&self, sidechain: bool) -> Option<&Message> {
+        if self.kind.as_deref() != Some("assistant") || (self.is_sidechain && !sidechain) {
             return None;
         }
-        let split = self.message.as_ref()?.usage.as_ref()?.cache_creation.as_ref()?;
+        self.message.as_ref()
+    }
+
+    /// The TTL this record wrote the cache with: `1h` is checked before `5m`
+    /// (AI1'); a record that did not write (`0`/`0`), is not an assistant
+    /// turn of the transcript being read, or has no `cache_creation` object
+    /// says nothing.
+    fn cache_write(&self, sidechain: bool) -> Option<Ttl> {
+        let split = self.assistant_turn(sidechain)?.usage.as_ref()?.cache_creation.as_ref()?;
         if split.ephemeral_1h_input_tokens > 0 {
             Some(Ttl::OneHour)
         } else if split.ephemeral_5m_input_tokens > 0 {
@@ -284,15 +303,20 @@ impl Record {
     }
 }
 
+/// The records of `tail`, newest first: complete JSON lines only, torn, junk
+/// and over-long (S8) lines skipped.
+fn records_newest_first(tail: &[u8]) -> impl Iterator<Item = Record> + '_ {
+    tail.rsplit(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty() && line.len() <= MAX_TRANSCRIPT_LINE_BYTES)
+        .filter_map(|line| serde_json::from_slice::<Record>(line).ok())
+}
+
 /// The TTLs of the cache writes in `tail`, newest first (A6): complete JSON
 /// lines only, main-session assistant records only, torn, junk, legacy and
 /// over-long (S8) lines skipped. Shared by the window decision (newest write)
 /// and the credit fallback (a 5m write after an earlier 1h one).
 pub fn cache_writes_newest_first(tail: &[u8]) -> impl Iterator<Item = Ttl> + '_ {
-    tail.rsplit(|&byte| byte == b'\n')
-        .filter(|line| !line.is_empty() && line.len() <= MAX_TRANSCRIPT_LINE_BYTES)
-        .filter_map(|line| serde_json::from_slice::<Record>(line).ok())
-        .filter_map(|record| record.cache_write())
+    records_newest_first(tail).filter_map(|record| record.cache_write(false))
 }
 
 /// The TTL of the newest usable cache write in `tail` (A6): complete JSON
@@ -303,6 +327,54 @@ pub fn cache_writes_newest_first(tail: &[u8]) -> impl Iterator<Item = Ttl> + '_ 
 /// `None`: no usable write (unknown).
 pub fn newest_cache_write(tail: &[u8]) -> Option<Ttl> {
     cache_writes_newest_first(tail).next()
+}
+
+/// The context of a Claude transcript's latest assistant turn (slice 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeContext {
+    /// The latest turn's input: uncached input, cache reads and cache writes.
+    pub tokens: u64,
+    pub model: Option<String>,
+    /// The newest nonzero cache write: its TTL and the RFC 3339 time of its
+    /// turn (`None` when the turn has no timestamp).
+    pub cache_write: Option<(Ttl, Option<String>)>,
+}
+
+/// CLAIM(context-claude-input): a Claude session's context is the input of
+/// its latest assistant turn, `input_tokens + cache_read_input_tokens +
+/// cache_creation_input_tokens`; output and earlier turns are spend, not
+/// context. Its cache clock is the newest turn that wrote the cache: a turn
+/// that only read it neither resets the clock nor changes the TTL
+/// [slice 7 contract "What is measured"; usage_context_e2e
+/// claude_latest_input_crosses_notice_and_advice_on_both_agent_surfaces,
+/// cache_expiry_follows_the_last_write_and_the_keepalive_window].
+/// `sidechain`: the tail is a subagent's own transcript. `None`: no assistant
+/// turn with usage, an unrecognised transcript.
+pub fn claude_context(tail: &[u8], sidechain: bool) -> Option<ClaudeContext> {
+    let mut latest: Option<ClaudeContext> = None;
+    for record in records_newest_first(tail) {
+        if latest.is_none() {
+            let Some(message) = record.assistant_turn(sidechain) else { continue };
+            let Some(usage) = message.usage.as_ref() else { continue };
+            let Some(input) = usage.input_tokens else { continue };
+            // ↳ CLAIM(context-claude-input)
+            // tq-mutant M-220 wrong-argument assumes=A-120 replaces=2 killed-by=claude_latest_input_crosses_notice_and_advice_on_both_agent_surfaces
+            // | let tokens = input.saturating_add(usage.cache_read_input_tokens);
+            // | let _ = usage.cache_creation_input_tokens;
+            let tokens = input.saturating_add(usage.cache_read_input_tokens);
+            let tokens = tokens.saturating_add(usage.cache_creation_input_tokens);
+            latest = Some(ClaudeContext { tokens, model: message.model.clone(), cache_write: None });
+        }
+        let Some(found) = latest.as_mut() else { continue };
+        // ↳ CLAIM(context-claude-input)
+        // tq-mutant M-227 wrong-fallback assumes=A-127 killed-by=cache_expiry_follows_the_last_write_and_the_keepalive_window
+        // | if let Some(ttl) = record.cache_write(sidechain).or(Some(Ttl::FiveMinutes)) {
+        if let Some(ttl) = record.cache_write(sidechain) {
+            found.cache_write = Some((ttl, record.timestamp.clone()));
+            break;
+        }
+    }
+    latest
 }
 
 /// The last `max_bytes` of `path`, cut at a line start (A6): when the cut

@@ -47,6 +47,7 @@ pub fn default_config() -> Config {
         orchestrator_confirm: false,
         path: None,
         cold_summary: crate::config::DEFAULT_COLD_SUMMARY.to_string(),
+        context: crate::config::ContextSources::default(),
     }
 }
 

@@ -35,6 +35,8 @@ anyhow = "1.0.104"
 thiserror = "2.0.21"
 regex = "1.13.1"
 toml_edit = "0.25.19"
+# Read-only reads of the Antigravity conversation and T3 state databases (usage slice 7).
+rusqlite = { version = "0.37.0", features = ["bundled"] }
 
 [dev-dependencies]
 rmcp = { version = "=3.8.0", features = ["client", "transport-child-process"] }

@@ -154,13 +154,48 @@ impl Vigil {
     /// (`{"rolling": minutes}` or `{"named": label}`), `remaining_pct`,
     /// `resets_at` (UTC RFC 3339) and `error` (set only when the reading is
     /// unknown, which nulls the two figures).
+    ///
+    /// While a hold is live it also has `context` (one row per measured
+    /// session: `session_id`, `label`, `harness`, `model`,
+    /// `context_tokens`, `context_window`, `cache_ttl_s`,
+    /// `cache_expires_in_s`, `error`; unknown figures are null) and `advice`
+    /// (each context tier a session is at or above now, and each
+    /// diagnostic), a snapshot that leaves keepalive's crossings alone.
     pub fn usage_report(&self) -> Value {
-        json!({"windows": self.usage_rows().iter().map(row_json).collect::<Vec<_>>()})
+        let mut report = json!({"windows": self.usage_rows().iter().map(row_json).collect::<Vec<_>>()});
+        // ↳ CLAIM(context-agent-delivery)
+        if let Some((rows, advice)) = self.context_snapshot() {
+            report["context"] = json!(rows);
+            report["advice"] = json!(advice);
+        }
+        report
     }
 
-    /// `vigil usage`: one `provider account window: status` line per row.
+    /// `vigil usage`: one `provider account window: status` line per row,
+    /// then, while a hold is live, one `context <session>` line per session
+    /// and one line per context advice.
     pub fn usage_lines(&self) -> Vec<String> {
-        self.usage_rows().iter().map(|row| format!("{}: {}", subject(row), status(row))).collect()
+        let mut lines: Vec<String> = self.usage_rows().iter().map(|row| format!("{}: {}", subject(row), status(row))).collect();
+        if let Some((rows, advice)) = self.context_snapshot() {
+            for row in rows {
+                let session = row["session_id"].as_str().unwrap_or_default();
+                let status = match (row["context_tokens"].as_u64(), row["error"].as_str()) {
+                    (_, Some(error)) => error.to_owned(),
+                    (Some(tokens), None) => {
+                        let cache = match (row["cache_ttl_s"].as_u64(), row["cache_expires_in_s"].as_u64()) {
+                            (Some(ttl), Some(left)) => format!("cache {ttl} s, {left} s left"),
+                            (Some(ttl), None) => format!("cache {ttl} s"),
+                            _ => "cache unknown".to_owned(),
+                        };
+                        format!("{tokens} tokens, {cache}")
+                    }
+                    (None, None) => "context unknown".to_owned(),
+                };
+                lines.push(format!("context {session}: {status}"));
+            }
+            lines.extend(advice.into_iter().map(|entry| entry.message));
+        }
+        lines
     }
 
     /// CLAIM(usage-advice-store): advice carries one entry per stored

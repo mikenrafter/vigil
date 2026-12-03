@@ -437,6 +437,8 @@ impl crate::engine::Vigil {
             answer.1.pipeline_alarms = call.pipeline_alarms;
             // ↳ CLAIM(verdict-transition)
             usage_advice.extend(self.forecast_transitions(&covered.iter().map(ToString::to_string).collect::<Vec<_>>()));
+            // ↳ CLAIM(context-agent-delivery): the next expected return is this call's planned window.
+            usage_advice.extend(self.context_transitions(max_s));
             answer.1.usage_advice = usage_advice;
             Ok(answer)
         };
