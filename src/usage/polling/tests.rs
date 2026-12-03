@@ -851,3 +851,91 @@ async fn r4_read_recovery_alone_does_not_supersede_failed_publication() {
     }).await;
     assert_eq!((due, masked, shown, probes.get()), (Some(first.plus_secs(480)), true, true, 0));
 }
+
+#[tokio::test]
+// why: ENOENT can be transient while the old snapshot is moved aside.
+// catches: M-261 retire the local mask as soon as a missing or unreadable file decodes.
+// reaches: when the missing file reappears byte-for-byte, then the writer still masks and defers.
+async fn r5_missing_path_recovery_does_not_supersede_failed_publication() {
+    let first = spec_instant();
+    r5_recover_original_bytes(first, first.plus_secs(240), false).await;
+}
+
+#[tokio::test]
+// why: a poll from before a failed write can have a later wall-clock time.
+// catches: M-261 retire the local mask as soon as a missing or unreadable file decodes.
+// reaches: when the old file reappears after a backwards clock step, then the writer still masks and defers.
+async fn r5_clock_rollback_recovery_does_not_supersede_failed_publication() {
+    let first = spec_instant();
+    r5_recover_original_bytes(first.plus_secs(240), first.plus_secs(120), true).await;
+}
+
+async fn r5_recover_original_bytes(
+    committed_at: Timestamp,
+    failed_at: Timestamp,
+    path_is_directory: bool,
+) {
+    let env = environment();
+    active(&env).await;
+    let root = env.root();
+    let path = root.join("usage-state.json");
+    let hidden = root.join("last-committed-state");
+    let store = Store::new(&root);
+    let now = failed_at.plus_secs(1);
+    let due = failed_at.plus_secs(240);
+    let committed = UsageStore::new(store.clone());
+    committed
+        .refresh(ACCOUNT, committed_at, || {
+            ready(payload(SHORT, committed_at, 55.0, committed_at.plus_secs(18_000)))
+        })
+        .await
+        .unwrap();
+
+    let previous_bytes = fs::read(&path).unwrap();
+    fs::rename(&path, &hidden).unwrap();
+    if path_is_directory {
+        fs::create_dir(&path).unwrap();
+    }
+    let faults = FaultPlan::parse("credit@rename:13:all:usage-state.json").unwrap();
+    let writer = UsageStore::with_failures(
+        store.with_faults(faults.clone()),
+        env.vigil.usage_unpublished.clone(),
+    );
+    assert!(
+        writer
+            .refresh(ACCOUNT, failed_at, || ready(Err("poll failed".into())))
+            .await
+            .is_err()
+    );
+    let injected = || {
+        faults.injected(crate::fault::WriteKind::CreditState, crate::fault::Stage::Rename)
+    };
+    assert_eq!(injected(), 2);
+    let warning = || {
+        env.vigil.usage_advice().iter().any(|row| row.id == "usage-state-unwritable")
+    };
+    assert_eq!(writer.next_due(std::iter::once(ACCOUNT), now), Some(due));
+    assert!(warning());
+
+    if path_is_directory {
+        fs::remove_dir(&path).unwrap();
+    }
+    fs::rename(&hidden, &path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), previous_bytes);
+    assert_eq!(used(committed.read(ACCOUNT, &SHORT, now)), Ok(55.0));
+
+    let scheduled = writer.next_due(std::iter::once(ACCOUNT), now);
+    let masked = matches!(writer.read(ACCOUNT, &SHORT, now), Reading::Unknown(_));
+    let shown = warning();
+    let probes = Cell::new(0);
+    let _ = writer
+        .refresh(ACCOUNT, now, || {
+            probes.set(probes.get() + 1);
+            ready(Err("poll failed".into()))
+        })
+        .await;
+    assert_eq!(
+        (scheduled, masked, shown, probes.get(), injected()),
+        (Some(due), true, true, 0, 2)
+    );
+}
