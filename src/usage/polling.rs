@@ -201,6 +201,9 @@ fn decode_codex(body: &str, now: Timestamp) -> ProbeResult {
     Ok(rows)
 }
 
+pub(super) const GEMINI_POOL: &str = "Gemini Models";
+pub(super) const THIRD_PARTY_POOL: &str = "Claude and GPT models";
+
 /// `agy --print /usage` output: tab-separated pool, label, percent remaining,
 /// reset (RFC 3339, or `N/A`, `-` or empty for none). Other lines are skipped.
 fn decode_gemini(body: &str, now: Timestamp) -> ProbeResult {
@@ -235,8 +238,8 @@ fn decode_gemini(body: &str, now: Timestamp) -> ProbeResult {
             text => Some(parse_rfc3339(text)?),
         };
         let window = match (pool, label) {
-            ("Gemini Models", "Five Hour Limit Remaining") => Window::Rolling(300),
-            ("Gemini Models", "Weekly Limit Remaining") => Window::Rolling(10_080),
+            (GEMINI_POOL, "Five Hour Limit Remaining") => Window::Rolling(300),
+            (GEMINI_POOL, "Weekly Limit Remaining") => Window::Rolling(10_080),
             (pool, label) => Window::Named(format!("{pool}: {label}")),
         };
         rows.push((window, observation(now, used, resets_at)?));

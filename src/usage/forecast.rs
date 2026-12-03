@@ -32,7 +32,7 @@ use super::{
     WindowSample,
     burst::{BurstEstimate, BurstSample, PriorBackground, estimate_burst},
     live::DEFAULT_ACCOUNT,
-    polling::{Account, Provider, Reading, UsageSnapshot},
+    polling::{Account, Provider, Reading, UsageSnapshot, Window},
     report::{remaining_pct, rfc3339, subject},
     same_instance,
 };
@@ -99,7 +99,60 @@ struct OpenItem {
     label: String,
     added_at: Timestamp,
     meta: BTreeMap<String, String>,
-    provider: Provider,
+    pool: QuotaPool,
+}
+
+/// One set of windows drawing on the same quota.
+#[derive(Clone, Copy, PartialEq)]
+enum QuotaPool {
+    Claude,
+    Codex,
+    AntigravityGemini,
+    AntigravityThirdParty,
+}
+
+impl QuotaPool {
+    fn for_item(meta: &BTreeMap<String, String>) -> Option<Self> {
+        let model_provider = meta.get("model").and_then(|model| provider_of_model(model));
+        // tq-mutant M-277 wrong-fallback assumes=A-177 replaces=7 killed-by=antigravity_dispatch_keeps_model_families_in_separate_pools
+        // | let provider = model_provider?;
+        let provider = match meta.get("harness").or_else(|| meta.get("provider")).map(|name| name.trim().to_ascii_lowercase()).as_deref() {
+            Some("claude" | "claude-code") => Provider::Claude,
+            Some("codex") => Provider::Codex,
+            Some("antigravity" | "agy" | "gemini") => Provider::Gemini,
+            Some(_) => return None,
+            None => model_provider?,
+        };
+        match (provider, model_provider) {
+            (Provider::Claude, _) => Some(Self::Claude),
+            (Provider::Codex, _) => Some(Self::Codex),
+            (Provider::Gemini, Some(Provider::Gemini)) => Some(Self::AntigravityGemini),
+            (Provider::Gemini, Some(Provider::Claude | Provider::Codex)) => Some(Self::AntigravityThirdParty),
+            (Provider::Gemini, None) => None,
+        }
+    }
+
+    fn provider(self) -> Provider {
+        match self {
+            Self::Claude => Provider::Claude,
+            Self::Codex => Provider::Codex,
+            Self::AntigravityGemini | Self::AntigravityThirdParty => Provider::Gemini,
+        }
+    }
+
+    fn contains(self, window: &Window) -> bool {
+        use super::polling::{GEMINI_POOL, THIRD_PARTY_POOL};
+
+        let named_pool = match window {
+            Window::Named(label) => label.split_once(": ").map(|(pool, _)| pool),
+            Window::Rolling(_) => None,
+        };
+        match self {
+            Self::Claude | Self::Codex => true,
+            Self::AntigravityGemini => matches!(window, Window::Rolling(_)) || named_pool == Some(GEMINI_POOL),
+            Self::AntigravityThirdParty => named_pool == Some(THIRD_PARTY_POOL),
+        }
+    }
 }
 
 /// When an item is expected to end.
@@ -407,8 +460,7 @@ fn is_live_hold(watch: &WatchFile, now: Timestamp) -> bool {
     matches!(watch.spec.fire, FireRule::Hold) && watch.status == WatchStatus::Pending && watch.deadline_at > now
 }
 
-/// The open items of every live hold in the state root whose `meta.model`
-/// names a known provider.
+/// Open items of live holds with an identifiable quota pool.
 fn open_items(watches: &[WatchFile], now: Timestamp) -> Vec<OpenItem> {
     watches
         .iter()
@@ -418,8 +470,8 @@ fn open_items(watches: &[WatchFile], now: Timestamp) -> Vec<OpenItem> {
             // tq-mutant M-201 condition assumes=A-101 killed-by=dispatch_sums_open_items_and_only_the_remaining_tasks_of_live_plans
             // | watch.items.iter().flatten().filter(|item| item.ended_at.is_none() || item.meta.contains_key("task")).filter_map(|item| {
             watch.items.iter().flatten().filter(|item| item.ended_at.is_none()).filter_map(|item| {
-                let provider = item.meta.get("model").and_then(|model| provider_of_model(model))?;
-                Some(OpenItem { watch: watch.spec.id.to_string(), label: item.label.clone(), added_at: item.added_at, meta: item.meta.clone(), provider })
+                let pool = QuotaPool::for_item(&item.meta)?;
+                Some(OpenItem { watch: watch.spec.id.to_string(), label: item.label.clone(), added_at: item.added_at, meta: item.meta.clone(), pool })
             })
         })
         .collect()
@@ -451,11 +503,17 @@ impl Vigil {
             // ↳ CLAIM(dispatch-live-plan-sum)
             // tq-mutant M-214 condition assumes=A-114 killed-by=dispatch_sums_open_items_and_only_the_remaining_tasks_of_live_plans
             // | let account: Vec<&OpenItem> = items.iter().collect();
-            let account: Vec<&OpenItem> = items.iter().filter(|item| item.provider == candidate.provider).collect();
+            let account: Vec<&OpenItem> = items.iter().filter(|item| item.pool == candidate.pool).collect();
             let workload = workload_s(&account, now);
             let note = overdue_note(&account, candidate, now);
-            for row in rows.iter().filter(|row| row.provider == Some(candidate.provider) && row.account.as_deref() == Some(DEFAULT_ACCOUNT)) {
+            let provider = candidate.pool.provider();
+            for row in rows.iter().filter(|row| row.provider == Some(provider) && row.account.as_deref() == Some(DEFAULT_ACCOUNT)) {
                 let (Reading::Known(latest), Some(window)) = (&row.reading, &row.window) else { continue };
+                // tq-mutant M-278 skip-branch assumes=A-178 replaces=3 killed-by=antigravity_dispatch_keeps_model_families_in_separate_pools
+                // | // Apply every window in the provider account.
+                if !candidate.pool.contains(window) {
+                    continue;
+                }
                 // ↳ CLAIM(dispatch-reserve)
                 // tq-mutant M-193 wrong-constant assumes=A-93 killed-by=dispatch_reserve_keeps_quota_visible_and_flags_nonfitting_cli_and_mcp_runs
                 // | let remaining = latest.used_pct;
@@ -466,7 +524,7 @@ impl Vigil {
                 if !below_reserve(remaining) {
                     continue;
                 }
-                let account = Account { provider: candidate.provider, id: DEFAULT_ACCOUNT };
+                let account = Account { provider, id: DEFAULT_ACCOUNT };
                 // ↳ CLAIM(one-usage-snapshot)
                 // tq-mutant M-248 wrong-argument assumes=A-148 killed-by=a_verdict_reads_usage_state_once
                 // | let Some(estimate) = forecast(&self.usage_snapshot().history(account, window, HISTORY_LIMIT)) else { continue };
