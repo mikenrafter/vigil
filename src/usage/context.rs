@@ -467,7 +467,9 @@ impl Vigil {
                     // tq-mutant M-265 wrong-fallback assumes=A-165 killed-by=codex_missing_window_reuses_same_model_window_without_rearming
                     // | let threshold = threshold.unwrap_or(u64::MAX);
                     let Some(threshold) = threshold else { continue };
-                    // CLAIM(context-crossing-rearm): a tier re-arms only on an observed drop below its threshold.
+                    // CLAIM(context-crossing-rearm): a tier re-arms only on an observed drop below its threshold
+                    // [slice 7 spec questions, crossing events; usage_context_e2e threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate].
+                    // ↳ CLAIM(context-crossing-rearm)
                     if measured.tokens < threshold {
                         state.above.remove(tier);
                         continue;
