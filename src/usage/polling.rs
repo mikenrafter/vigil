@@ -445,12 +445,6 @@ impl AccountState {
             return Reading::Unknown("no sample".into());
         };
         let age = now.secs_since(latest.at);
-        // CLAIM(cache-freshness): a sample is current for CACHE_LIFETIME_S
-        // inclusive, then unknown [spec R2 ceiling;
-        // a_cache_read_expires_only_after_two_poll_intervals].
-        // ↳ CLAIM(cache-freshness)
-        // tq-mutant M-117 wrong-constant assumes=A-17 killed-by=a_cache_read_expires_only_after_two_poll_intervals
-        // | if age <= i64::MAX {
         // CLAIM(reset-ends-reading): a sample describes its window instance
         // only until that instance's reset; at or after the recorded reset the
         // window reads as unknown until a new sample arrives, however fresh
@@ -458,10 +452,17 @@ impl AccountState {
         // a_sample_read_after_its_own_reset_is_unknown].
         // ↳ CLAIM(reset-ends-reading)
         // tq-mutant M-241 skip-branch assumes=A-141 killed-by=a_sample_read_after_its_own_reset_is_unknown
-        // | if false {
+        // | if let Some(reset) = None::<Timestamp> {
         if let Some(reset) = latest.resets_at.filter(|reset| now >= *reset) {
-            Reading::Unknown(format!("window reset at {}; no sample since", rfc3339(reset)))
-        } else if age <= CACHE_LIFETIME_S {
+            return Reading::Unknown(format!("window reset at {}; no sample since", rfc3339(reset)));
+        }
+        // CLAIM(cache-freshness): a sample is current for CACHE_LIFETIME_S
+        // inclusive, then unknown [spec R2 ceiling;
+        // a_cache_read_expires_only_after_two_poll_intervals].
+        // ↳ CLAIM(cache-freshness)
+        // tq-mutant M-117 wrong-constant assumes=A-17 killed-by=a_cache_read_expires_only_after_two_poll_intervals
+        // | if age <= i64::MAX {
+        if age <= CACHE_LIFETIME_S {
             Reading::Known(*latest)
         } else {
             Reading::Unknown(format!(

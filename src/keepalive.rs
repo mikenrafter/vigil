@@ -612,12 +612,7 @@ impl crate::engine::Vigil {
                     any_finished |= self.load_watch(id)?.wakes_wait();
                 }
                 // ↳ CLAIM(usage-keepalive-cadence)
-                // tq-mutant M-245 skip-branch assumes=A-145 killed-by=a_long_keepalive_refreshes_usage_on_schedule_while_its_hold_is_live
-                // | if false {
-                if self.clock.now() >= usage_due {
-                    usage_due = self.clock.now().plus_secs(crate::usage::polling::POLL_INTERVAL_S.unsigned_abs());
-                    call.usage_notices.extend(self.refresh_usage(budget_end).await);
-                }
+                call.usage_notices.extend(self.refresh_usage_when_due(&mut usage_due, budget_end).await);
                 // ↳ CLAIM(S3-credit): every normal return still owes its due
                 // credit check, including an immediate completion or attention.
                 let credit_changed = self.due_credit_check(&mut credit, covered, budget_end, &mut call).await?;

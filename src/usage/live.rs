@@ -412,6 +412,23 @@ impl Vigil {
     }
 }
 
+impl Vigil {
+    /// CLAIM(usage-keepalive-cadence) ↳ the in-call refresh: once the vigil
+    /// clock reaches `due`, refresh as at entry and move `due` one poll
+    /// interval on, whatever the refresh did.
+    pub(crate) async fn refresh_usage_when_due(&self, due: &mut Timestamp, budget_end: Instant) -> Vec<Advice> {
+        let now = self.clock.now();
+        // ↳ CLAIM(usage-keepalive-cadence)
+        // tq-mutant M-245 skip-branch assumes=A-145 killed-by=a_long_keepalive_refreshes_usage_on_schedule_while_its_hold_is_live
+        // | if true {
+        if now < *due {
+            return Vec::new();
+        }
+        *due = now.plus_secs(super::polling::POLL_INTERVAL_S.unsigned_abs());
+        self.refresh_usage(budget_end).await
+    }
+}
+
 /// `claude`, `codex`, `gemini`.
 fn provider_label(provider: Provider) -> String {
     serde_json::to_value(provider).ok().and_then(|name| name.as_str().map(str::to_owned)).unwrap_or_default()
