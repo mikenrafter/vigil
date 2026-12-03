@@ -725,7 +725,6 @@ fn r2_recovery_cannot_unmask_a_pre_failure_snapshot() {
 }
 
 #[tokio::test]
-// tq: allow guarded-assert The re-executed reader checks the TTL, and the parent requires its successful exit.
 // why: if the state path refuses both writes, only the process that tried them knows why the quota is unknown.
 // catches: M-259 suppress the state-write advisory; M-117 treat cached quota as current past its TTL.
 // reaches: when both writes to a readable state path fail, then the writer warns and a fresh reader still obeys the TTL.

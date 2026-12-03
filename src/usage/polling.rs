@@ -471,7 +471,6 @@ impl AccountState {
         let Some(latest) = self.samples(window).last() else {
             return Reading::Unknown("no sample".into());
         };
-        let age = now.secs_since(latest.at);
         // CLAIM(reset-ends-reading): a sample describes its window instance
         // only until that instance's reset; at or after the recorded reset the
         // window reads as unknown until a new sample arrives, however fresh
@@ -488,12 +487,13 @@ impl AccountState {
         // a_cache_read_expires_only_after_two_poll_intervals].
         // ↳ CLAIM(cache-freshness)
         // tq-mutant M-117 wrong-constant assumes=A-17 killed-by=a_cache_read_expires_only_after_two_poll_intervals,r3_unwritable_state_warns_the_writer_and_bounds_other_readers
-        // | if age <= i64::MAX {
-        if age <= CACHE_LIFETIME_S {
+        // | if now <= latest.at.plus_secs(u64::MAX) {
+        if now <= latest.at.plus_secs(CACHE_LIFETIME_S.unsigned_abs()) {
             Reading::Known(*latest)
         } else {
             Reading::Unknown(format!(
-                "latest sample is {age} s old, past the {CACHE_LIFETIME_S} s cache lifetime"
+                "sample from {} is past the {CACHE_LIFETIME_S} s cache lifetime",
+                rfc3339(latest.at),
             ))
         }
     }
