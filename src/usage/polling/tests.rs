@@ -806,7 +806,7 @@ async fn r3_unreadable_state_keeps_local_poll_cadence() {
 
 #[tokio::test]
 // why: restoring a snapshot after a failed publication must preserve the writer's mask, warning and cadence.
-// catches: M-261 treat an unreadable baseline as a decoded state without the account.
+// catches: M-261 retire the local mask as soon as a missing or unreadable file decodes.
 // reaches: when state reads recover before writes, then the last committed sample stays masked in the writer.
 async fn r4_read_recovery_alone_does_not_supersede_failed_publication() {
     let env = environment();
@@ -937,5 +937,18 @@ async fn r5_recover_original_bytes(
     assert_eq!(
         (scheduled, masked, shown, probes.get(), injected()),
         (Some(due), true, true, 0, 2)
+    );
+
+    // A real publication supersedes the local failure even if its clock
+    // puts its poll before both the original sample and the failed attempt.
+    committed
+        .refresh(ACCOUNT, committed_at.minus_secs(1), || {
+            ready(Err("the provider rejected the recovery poll".into()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        (warning(), used(writer.read(ACCOUNT, &SHORT, now))),
+        (false, Err("the provider rejected the recovery poll".into()))
     );
 }

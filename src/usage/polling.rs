@@ -370,6 +370,9 @@ pub(crate) struct UsageRow {
 /// `<root>/usage-state.json`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct UsageState {
+    /// Ledgers written before generation tracking decode as generation zero.
+    #[serde(default)]
+    generation: u64,
     #[serde(default)]
     accounts: Vec<AccountState>,
     /// Absent in the legacy format. An empty list is a committed generation
@@ -411,23 +414,37 @@ impl UnpublishedRefresh {
     }
 }
 
-#[derive(Debug)]
-struct LocalFailure {
-    mark: UnpublishedRefresh,
-    baseline: PollBaseline,
+#[derive(Debug, Default)]
+struct PublicationState {
+    highest_generation: Option<u64>,
+    failures: Vec<UnpublishedRefresh>,
 }
 
-#[derive(Debug)]
-enum PollBaseline {
-    Decoded(Option<Timestamp>),
-    Unreadable,
+impl PublicationState {
+    fn observe(&mut self, state: &UsageState) {
+        // With no prior observation, the first readable generation establishes
+        // the baseline [S22; r5_missing_path_recovery_does_not_supersede_failed_publication].
+        // tq-mutant M-261 condition assumes=A-161 killed-by=r4_read_recovery_alone_does_not_supersede_failed_publication,r5_missing_path_recovery_does_not_supersede_failed_publication,r5_clock_rollback_recovery_does_not_supersede_failed_publication
+        // | if self.highest_generation.is_none_or(|seen| state.generation > seen) {
+        if self.highest_generation.is_some_and(|seen| state.generation > seen) {
+            self.failures.clear();
+        } else {
+            self.failures.retain(|failure| state.unpublished(failure.account()) != Some(failure));
+        }
+        self.highest_generation = self.highest_generation.max(Some(state.generation));
+    }
+
+    fn published(&mut self, generation: u64) {
+        self.highest_generation = Some(generation);
+        self.failures.clear();
+    }
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct PublicationFailures(Arc<Mutex<Vec<LocalFailure>>>);
+pub(crate) struct PublicationFailures(Arc<Mutex<PublicationState>>);
 
 impl PublicationFailures {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<LocalFailure>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PublicationState> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
@@ -513,7 +530,9 @@ impl AccountState {
 }
 
 impl UsageState {
-    fn encode(&self) -> io::Result<Vec<u8>> {
+    fn encode_next(&mut self) -> io::Result<Vec<u8>> {
+        self.generation = self.generation.checked_add(1)
+            .ok_or_else(|| io::Error::other("usage state generation exhausted"))?;
         let bytes = serde_json::to_vec(self)?;
         if bytes.len() as u64 > MAX_STATE_BYTES {
             return Err(io::Error::other(format!("usage state of {} bytes exceeds the {MAX_STATE_BYTES}-byte read limit", bytes.len())));
@@ -722,16 +741,23 @@ impl UsageStore {
         }
         let state = snapshot.state;
         let outcome = probe().await;
-        let mut next = state.as_ref().cloned().unwrap_or_default();
+        let mut local = self.failures.lock();
+        let mut base = state.unwrap_or_else(|_| UsageState {
+            unpublished: Some(local.failures.clone()),
+            ..UsageState::default()
+        });
+        base.generation = local.highest_generation.unwrap_or_default();
+        let mut next = base.clone();
         next.unpublished.get_or_insert_default().retain(|mark| !mark.is(account));
         let notice = next.record(account, now, outcome);
-        let mut local = self.failures.lock();
-        let saved = next.encode().and_then(|bytes| {
+        let saved = next.encode_next().and_then(|bytes| {
             self.store.save_usage_state(&lock, &bytes).map_err(io::Error::other)
         });
-        local.retain(|failure| !failure.mark.is(account));
         match saved {
-            Ok(()) => Ok(notice),
+            Ok(()) => {
+                local.published(next.generation);
+                Ok(notice)
+            }
             Err(error) => {
                 // CLAIM(unpublished-refresh-unknown): a failed publication
                 // masks the older sample in the same atomic file; if that
@@ -744,16 +770,14 @@ impl UsageStore {
                     at: now,
                     error: truncated(error.clone(), MAX_ERROR_BYTES),
                 };
-                let baseline = match &state {
-                    Ok(state) => PollBaseline::Decoded(state.account(account).map(|state| state.polled_at)),
-                    Err(_) => PollBaseline::Unreadable,
-                };
-                let mut masked = state.unwrap_or_default();
-                masked.mark_unpublished(mark.clone());
-                if masked.encode().and_then(|bytes| {
+                base.mark_unpublished(mark.clone());
+                if base.encode_next().and_then(|bytes| {
                     self.store.save_usage_failure(&lock, &bytes).map_err(io::Error::other)
-                }).is_err() {
-                    local.push(LocalFailure { mark, baseline });
+                }).is_ok() {
+                    local.published(base.generation);
+                } else {
+                    local.failures.retain(|failure| !failure.is(account));
+                    local.failures.push(mark);
                 }
                 Err(io::Error::other(error))
             }
@@ -790,10 +814,14 @@ impl UsageStore {
     /// a_verdict_reads_usage_state_once;
     /// r2_recovery_cannot_unmask_a_pre_failure_snapshot].
     pub(crate) fn snapshot(&self) -> UsageSnapshot {
-        let local = self.failures.lock();
-        let mut state = self.load();
+        let mut local = self.failures.lock();
+        let loaded = self.load();
         #[cfg(test)]
         tests::r2_after_state_read();
+        if let Ok(Some(state)) = &loaded {
+            local.observe(state);
+        }
+        let mut state = loaded.map(Option::unwrap_or_default);
         if let Ok(state) = &mut state {
             // The legacy sidecar is immutable for new writers, even after migration.
             // tq-mutant M-254 condition assumes=A-154 killed-by=r2_recovery_cannot_unmask_a_pre_failure_snapshot
@@ -801,27 +829,11 @@ impl UsageStore {
             if state.unpublished.is_none() {
                 state.unpublished = Some(self.load_legacy_unpublished(state));
             }
-        }
-        let mut unpublished_locally = Vec::new();
-        for failure in local.iter() {
-            if let Ok(state) = &mut state {
-                let account = failure.mark.account();
-                let polled_at = state.account(account).map(|state| state.polled_at);
-                let no_newer_failure = state.unpublished(account).is_none_or(|mark| mark.at < failure.mark.at);
-                let superseded_by_poll = match failure.baseline {
-                    PollBaseline::Decoded(previous_poll) => polled_at != previous_poll,
-                    // tq-mutant M-261 wrong-fallback assumes=A-161 killed-by=r4_read_recovery_alone_does_not_supersede_failed_publication
-                    // | PollBaseline::Unreadable => polled_at.is_some(),
-                    PollBaseline::Unreadable => polled_at.is_some_and(|at| at > failure.mark.at),
-                };
-                if superseded_by_poll || !no_newer_failure {
-                    continue;
-                }
-                state.mark_unpublished(failure.mark.clone());
+            for failure in &local.failures {
+                state.mark_unpublished(failure.clone());
             }
-            unpublished_locally.push(failure.mark.clone());
         }
-        UsageSnapshot { state, unpublished_locally }
+        UsageSnapshot { state, unpublished_locally: local.failures.clone() }
     }
 
     #[cfg(test)]
@@ -859,18 +871,18 @@ impl UsageStore {
     }
 
     /// The state file, read through [`MAX_STATE_BYTES`] + 1 bytes. A missing
-    /// file is an empty state. Errors: too large, unreadable, or not usage
-    /// state.
+    /// path has no snapshot to observe. Errors: too large, unreadable, or
+    /// not usage state.
     ///
     /// CLAIM(bounded-usage-state-read): no read consumes more than
     /// MAX_STATE_BYTES + 1 bytes of the state file, whatever its size [uw leak
     /// lesson, spec "Lesson from the uw leak";
     /// reading_state_stops_before_consuming_an_oversized_file].
-    fn load(&self) -> Result<UsageState, String> {
+    fn load(&self) -> Result<Option<UsageState>, String> {
         let path = self.store.usage_state_path();
         let file = match MeteredFile::open(&path) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(UsageState::default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("usage state unreadable: {error}")),
         };
         let mut bytes = Vec::new();
@@ -883,7 +895,7 @@ impl UsageStore {
         if bytes.len() as u64 > MAX_STATE_BYTES {
             return Err(format!("usage state exceeds {MAX_STATE_BYTES} bytes"));
         }
-        serde_json::from_slice(&bytes).map_err(|error| format!("usage state is not valid: {error}"))
+        serde_json::from_slice(&bytes).map(Some).map_err(|error| format!("usage state is not valid: {error}"))
     }
 }
 
