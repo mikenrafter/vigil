@@ -618,3 +618,33 @@ async fn rows_list_every_window_and_a_failed_poll_hides_its_numbers() {
         )
     );
 }
+
+#[tokio::test]
+async fn a_window_the_latest_poll_left_out_is_unknown_at_once() {
+    // why: R1 (holdout guidance G2): a provider can stop reporting a window
+    //      (Gemini answers 5h but not weekly). The weekly sample from the
+    //      poll before is still inside the cache lifetime, so without a mark
+    //      it would read as current until it expired. A later poll that
+    //      reports the window again makes it current.
+    // proves: CLAIM(unreported-is-unknown)
+    // catches: M-184 leave a window the latest successful poll left out readable from the cache.
+    // reaches: when the second poll returns only 5h, then the weekly row is unknown in the same read that shows the new 5h number.
+    let env = environment();
+    active(&env).await;
+    let store = UsageStore::new(Store::new(env.root()));
+    let (first, second, third) = (spec_instant(), spec_instant().plus_secs(AFTER_POLL), spec_instant().plus_secs(2 * AFTER_POLL));
+    let reset = first.plus_secs(18_000);
+    let both = |at| Ok(vec![(SHORT, sample(at, 10.0, reset)), (WEEK, sample(at, 40.0, reset))]);
+    let rows = |at| store.rows(at).into_iter().map(|row| (row.window, used(row.reading))).collect::<Vec<_>>();
+    store.refresh(ACCOUNT, first, || ready(both(first))).await.unwrap();
+    store.refresh(ACCOUNT, second, || ready(payload(SHORT, second, 20.0, reset))).await.unwrap();
+    let left_out = rows(second);
+    store.refresh(ACCOUNT, third, || ready(both(third))).await.unwrap();
+    assert_eq!(
+        (left_out, rows(third)),
+        (
+            vec![(Some(SHORT), Ok(20.0)), (Some(WEEK), Err("the latest poll did not report this window".into()))],
+            vec![(Some(SHORT), Ok(10.0)), (Some(WEEK), Ok(40.0))],
+        )
+    );
+}

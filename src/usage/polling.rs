@@ -87,6 +87,9 @@ const SAMPLES_PER_INSTANCE: usize = 12;
 /// The longest probe error kept in the state file.
 const MAX_ERROR_BYTES: usize = 300;
 
+/// Why a window that the latest successful poll left out has no reading.
+const UNREPORTED: &str = "the latest poll did not report this window";
+
 /// Decode one provider response, observed at `now`.
 ///
 /// Errors: a body that is not the provider's shape, a provider error, no
@@ -379,6 +382,10 @@ struct WindowHistory {
     window: Window,
     /// Oldest first; at most [`INSTANCES_KEPT`] reset instances.
     samples: Vec<WindowSample>,
+    /// Set when the account's latest successful poll did not report this
+    /// window; cleared when a poll reports it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unreported: bool,
 }
 
 impl AccountState {
@@ -399,6 +406,9 @@ impl AccountState {
         // | if let Some(outage) = self.outage.as_ref().filter(|_| self.samples(window).is_empty()) {
         if let Some(outage) = &self.outage {
             return Reading::Unknown(outage.error.clone());
+        }
+        if self.windows.iter().any(|history| &history.window == window && history.unreported) {
+            return Reading::Unknown(UNREPORTED.into());
         }
         let Some(latest) = self.samples(window).last() else {
             return Reading::Unknown("no sample".into());
@@ -474,14 +484,23 @@ impl UsageState {
                 // tq-mutant M-124 drop-effect assumes=A-24 killed-by=recovery_rearms_the_outage_announcement
                 // | // Keep the previous outage after recovery.
                 state.outage = None;
+                // CLAIM(unreported-is-unknown): a window that a successful
+                // poll leaves out reads as unknown at once, not as its cached
+                // sample until that expires [spec R1, holdout guidance G2;
+                // a_window_the_latest_poll_left_out_is_unknown_at_once].
+                // ↳ CLAIM(unreported-is-unknown)
+                // tq-mutant M-184 drop-effect assumes=A-84 killed-by=a_window_the_latest_poll_left_out_is_unknown_at_once
+                // | let _ = &state.windows;
+                state.windows.iter_mut().for_each(|history| history.unreported = true);
                 for (window, sample) in rows {
                     let history = match state.windows.iter().position(|history| history.window == window) {
                         Some(index) => &mut state.windows[index],
                         None => {
-                            state.windows.push(WindowHistory { window, samples: Vec::new() });
+                            state.windows.push(WindowHistory { window, samples: Vec::new(), unreported: false });
                             state.windows.last_mut().expect("just pushed")
                         }
                     };
+                    history.unreported = false;
                     history.samples.push(sample);
                     retain_recent_instances(&mut history.samples);
                 }

@@ -9,10 +9,13 @@
 //!   interleaved notifications are skipped.
 //! * Gemini: `agy --print /usage`.
 //!
-//! A provider is polled only when it is set up on this host: Claude when
-//! `$HOME/.claude/.credentials.json` exists, Codex and Gemini when `codex` or
-//! `agy` is on `PATH`. Executables are looked up on the configured `PATH`,
-//! so a host or test without them starts nothing.
+//! A provider is set up on this host when `$HOME/.claude` exists (Claude) or
+//! `codex` / `agy` is on `PATH` (Codex, Gemini). It is polled only when it is
+//! also usable: Claude needs an OAuth access token in
+//! `$HOME/.claude/.credentials.json`. A set-up provider that is not usable is
+//! never probed, and the readers show it with the reason (see
+//! [`LiveProbes::setup`]). Executables are looked up on the configured
+//! `PATH`, so a host or test without them starts nothing.
 //!
 //! Mating parts: `keepalive.rs` calls [`Vigil::refresh_usage`] before a live
 //! call senses; `decode` in `polling.rs` turns each body into samples.
@@ -66,26 +69,43 @@ impl LiveProbes {
         self.home.as_ref().map(|home| home.join(".claude/.credentials.json")).filter(|path| path.is_file())
     }
 
+    /// Claude's set-up: `None` without `$HOME/.claude`, else whether it can
+    /// be polled (an OAuth access token is readable) or why not.
+    fn claude_setup(&self) -> Option<Result<(), String>> {
+        self.home.as_ref().filter(|home| home.join(".claude").is_dir())?;
+        // ↳ CLAIM(usable-setup-only)
+        // tq-mutant M-179 constant-result assumes=A-79 killed-by=only_providers_set_up_on_this_host_are_polled
+        // | Some(Ok(()))
+        Some(self.credentials().ok_or_else(|| "no Claude credentials".to_owned()).and_then(|path| claude_token(&path)).map(drop))
+    }
+
     fn tool(&self, name: &str) -> Option<PathBuf> {
         find_on_path(name, self.path.as_deref())
     }
 
-    /// The providers set up on this host, in polling order.
-    pub(crate) fn providers(&self) -> Vec<Provider> {
-        let mut providers = Vec::new();
-        // ↳ CLAIM(usage-keepalive-entry)
-        // tq-mutant M-179 condition assumes=A-79 killed-by=only_providers_set_up_on_this_host_are_polled
-        // | if self.home.is_some() || true {
-        if self.credentials().is_some() {
-            providers.push(Provider::Claude);
+    /// CLAIM(usable-setup-only): every provider set up on this host, in
+    /// polling order, with whether it can be polled or why not. Only the
+    /// usable ones are probed; the readers show the others with their reason
+    /// instead of leaving them out [spec R1, holdout guidance G1;
+    /// only_providers_set_up_on_this_host_are_polled,
+    /// a_set_up_provider_without_credentials_is_a_row_with_its_reason].
+    pub(crate) fn setup(&self) -> Vec<(Provider, Result<(), String>)> {
+        let mut setup = Vec::new();
+        if let Some(claude) = self.claude_setup() {
+            setup.push((Provider::Claude, claude));
         }
         if self.tool("codex").is_some() {
-            providers.push(Provider::Codex);
+            setup.push((Provider::Codex, Ok(())));
         }
         if self.tool("agy").is_some() {
-            providers.push(Provider::Gemini);
+            setup.push((Provider::Gemini, Ok(())));
         }
-        providers
+        setup
+    }
+
+    /// The providers to poll: set up and usable, in polling order.
+    pub(crate) fn providers(&self) -> Vec<Provider> {
+        self.setup().into_iter().filter_map(|(provider, usable)| usable.is_ok().then_some(provider)).collect()
     }
 
     /// One bounded probe of `provider`, decoded as observed at `now`.

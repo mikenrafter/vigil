@@ -11,6 +11,71 @@ pub fn vigil_bin() -> &'static str {
     env!("CARGO_BIN_EXE_vigil")
 }
 
+/// The host tools a sandboxed `vigil` can find on its PATH: the shell and the
+/// utilities the tests' scripts call. Nothing that reaches a provider
+/// (`codex`, `agy`, `curl`, `claude`) or a service (`qex`, `boat`); a test
+/// that needs one puts its own fixture first on PATH.
+pub const SANDBOX_TOOLS: &[&str] = &[
+    "basename", "cat", "chmod", "cp", "date", "dirname", "echo", "env", "false", "grep", "head", "kill", "ls",
+    "mkdir", "mktemp", "mv", "printf", "ps", "rm", "sed", "seq", "sh", "sleep", "sort", "tail", "tee", "test",
+    "touch", "tr", "true", "wc",
+];
+
+/// CLAIM(sandbox-path-fixtures-only): the PATH of every sandboxed `vigil`:
+/// one directory of links to the [`SANDBOX_TOOLS`] found on the host PATH,
+/// so a live hold in a test can never start the host's real `codex`, `agy`
+/// or `curl` [orchestrator ruling 7, holdout finding F7;
+/// a_sandboxed_vigil_finds_only_fixture_tools_on_its_path]. Made once under
+/// cargo's test tmp dir, named by a hash of its links, so a changed host tool
+/// gets a new directory.
+pub fn sandbox_path() -> &'static str {
+    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        use std::hash::{Hash, Hasher};
+        let host = std::env::var_os("PATH").unwrap_or_default();
+        let links: Vec<(&str, PathBuf)> = SANDBOX_TOOLS
+            .iter()
+            .filter_map(|name| std::env::split_paths(&host).map(|dir| dir.join(name)).find(|path| path.is_file()).map(|path| (*name, path)))
+            .collect();
+        assert!(links.iter().any(|(name, _)| *name == "sh"), "sh is not on the host PATH");
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        links.hash(&mut hasher);
+        let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let dir = base.join(format!("sandbox-tools-{:016x}", hasher.finish()));
+        if !dir.is_dir() {
+            let staging = base.join(format!(".sandbox-tools-{}-{:?}", std::process::id(), std::thread::current().id()));
+            let _ = std::fs::remove_dir_all(&staging);
+            std::fs::create_dir_all(&staging).unwrap();
+            for (name, target) in &links {
+                std::os::unix::fs::symlink(target, staging.join(name)).unwrap();
+            }
+            // Another test process may have made it first; either copy will do.
+            if std::fs::rename(&staging, &dir).is_err() {
+                let _ = std::fs::remove_dir_all(&staging);
+                assert!(dir.is_dir(), "cannot make {}", dir.display());
+            }
+        }
+        dir.display().to_string()
+    })
+}
+
+/// Every executable name a PATH value resolves, in order, first match only.
+pub fn names_on_path(path: &str) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut names: Vec<String> = Vec::new();
+    for dir in std::env::split_paths(path) {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let executable = std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+            if executable && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
 /// A sandbox: state root, HOME, cwd and an inputs dir, all inside one tempdir.
 pub struct Sandbox {
     pub dir: tempfile::TempDir,
@@ -52,20 +117,26 @@ impl Sandbox {
         command
     }
     pub fn configure(&self, command: &mut Command) {
-        command
-            .current_dir(self.cwd())
-            .env_clear()
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .env("HOME", self.home())
-            .env("XDG_STATE_HOME", self.state_home())
-            .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
+        command.current_dir(self.cwd()).env_clear().envs(self.env());
+    }
+    /// The whole environment of a sandboxed `vigil`.
+    fn env(&self) -> Vec<(&'static str, std::ffi::OsString)> {
+        vec![
+            // ↳ CLAIM(sandbox-path-fixtures-only)
+            // tq-mutant M-185 wrong-argument assumes=A-85 killed-by=a_sandboxed_vigil_finds_only_fixture_tools_on_its_path
+            // | ("PATH", std::env::var_os("PATH").unwrap_or_default()),
+            ("PATH", sandbox_path().into()),
+            ("HOME", self.home().into()),
+            ("XDG_STATE_HOME", self.state_home().into()),
+            ("XDG_CONFIG_HOME", self.dir.path().join("config").into()),
             // Advisories are off in every suite that is not about them, so no
             // probe runs and nothing is written into HOME or XDG_CONFIG_HOME
             // (the confinement tests compare those byte for byte).
-            .env("VIGIL_ADVISORIES_FILE", "off")
+            ("VIGIL_ADVISORIES_FILE", "off".into()),
             // The orchestrator challenge has its own tests; elsewhere it is off.
-            .env("VIGIL_ORCHESTRATOR_CONFIRM", "off")
-            .env("VIGIL_JUDGE_URL", "http://127.0.0.1:9");
+            ("VIGIL_ORCHESTRATOR_CONFIRM", "off".into()),
+            ("VIGIL_JUDGE_URL", "http://127.0.0.1:9".into()),
+        ]
     }
     pub fn run(&self, args: &[&str]) -> Output {
         self.command().args(args).output().unwrap()
@@ -207,20 +278,7 @@ impl Sandbox {
     /// Same environment as `command()`, for rmcp's tokio child transport.
     pub fn tokio_command(&self) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(vigil_bin());
-        command
-            .current_dir(self.cwd())
-            .env_clear()
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .env("HOME", self.home())
-            .env("XDG_STATE_HOME", self.state_home())
-            .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
-            // Advisories are off in every suite that is not about them, so no
-            // probe runs and nothing is written into HOME or XDG_CONFIG_HOME
-            // (the confinement tests compare those byte for byte).
-            .env("VIGIL_ADVISORIES_FILE", "off")
-            // The orchestrator challenge has its own tests; elsewhere it is off.
-            .env("VIGIL_ORCHESTRATOR_CONFIRM", "off")
-            .env("VIGIL_JUDGE_URL", "http://127.0.0.1:9");
+        command.current_dir(self.cwd()).env_clear().envs(self.env());
         command
     }
 
@@ -490,6 +548,6 @@ esac
     }
     /// The PATH value that finds this `qex` first.
     pub fn path(&self) -> String {
-        format!("{}:{}", self.dir.join("bin").display(), std::env::var("PATH").unwrap_or_default())
+        format!("{}:{}", self.dir.join("bin").display(), sandbox_path())
     }
 }

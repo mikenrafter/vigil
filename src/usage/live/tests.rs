@@ -31,11 +31,20 @@ fn real_curl_dir() -> Option<PathBuf> {
 fn only_providers_set_up_on_this_host_are_polled() {
     // why: a host or test without credentials or tools must start nothing;
     //      the unit-test engine relies on it (no HOME, no PATH: no probe).
-    // proves: CLAIM(usage-keepalive-entry)
-    // catches: M-179 polling every provider whatever the host has.
+    //      Claude set up without a token is listed with its reason but never
+    //      polled (holdout guidance G1).
+    // proves: CLAIM(usage-keepalive-entry), CLAIM(usable-setup-only)
+    // catches: M-179 poll Claude without usable credentials.
     let empty = tempfile::tempdir().unwrap();
     assert_eq!(probes(None, None, "http://127.0.0.1:9").providers(), Vec::<Provider>::new());
     assert_eq!(probes(Some(empty.path()), Some(empty.path()), "http://127.0.0.1:9").providers(), Vec::<Provider>::new());
+    let tokenless = tempfile::tempdir().unwrap();
+    write_file(&tokenless.path().join(".claude/.credentials.json"), r#"{"claudeAiOauth": {}}"#);
+    let unusable = probes(Some(tokenless.path()), Some(empty.path()), "http://127.0.0.1:9");
+    assert_eq!(
+        (unusable.providers(), unusable.setup()),
+        (Vec::<Provider>::new(), vec![(Provider::Claude, Err("Claude credentials have no OAuth access token".into()))])
+    );
     let home = home_with_credentials();
     let tools = tempfile::tempdir().unwrap();
     write_script(&tools.path().join("codex"), "exit 0");

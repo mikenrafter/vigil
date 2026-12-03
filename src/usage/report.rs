@@ -5,7 +5,10 @@
 //! Mating parts: `main.rs` (the `usage` subcommand), `engine.rs`
 //! (`envelope_advice_until` appends [`Vigil::usage_advice`]).
 
-use super::polling::{Provider, Reading, UsageRow, UsageStore, Window};
+use super::{
+    live::DEFAULT_ACCOUNT,
+    polling::{Provider, Reading, UsageRow, UsageStore, Window},
+};
 use crate::{
     advisory_eval::{Advice, AdviceKind},
     clock::Timestamp,
@@ -81,8 +84,37 @@ fn status(row: &UsageRow) -> String {
 }
 
 impl Vigil {
+    /// CLAIM(unusable-provider-row): the stored rows, and for each provider
+    /// set up on this host that cannot be polled (Claude without a token)
+    /// its reason in place of any stored reading, or as one row of its own
+    /// when nothing is stored, so it is never left out and never shows a
+    /// number it can no longer refresh [spec R1, holdout guidance G1;
+    /// a_set_up_provider_without_credentials_is_a_row_with_its_reason].
     fn usage_rows(&self) -> Vec<UsageRow> {
-        UsageStore::new(self.store.clone()).rows(self.clock.now())
+        let mut rows = UsageStore::new(self.store.clone()).rows(self.clock.now());
+        for (provider, usable) in self.usage_probes.setup() {
+            let Err(reason) = usable else { continue };
+            let mut stored = false;
+            for row in rows.iter_mut().filter(|row| row.provider == Some(provider)) {
+                stored = true;
+                // ↳ CLAIM(unusable-provider-row)
+                // tq-mutant M-178 drop-effect assumes=A-78 killed-by=a_set_up_provider_without_credentials_is_a_row_with_its_reason
+                // | let _ = &row.reading;
+                row.reading = Reading::Unknown(reason.clone());
+            }
+            // ↳ CLAIM(unusable-provider-row)
+            // tq-mutant M-177 condition assumes=A-77 killed-by=a_set_up_provider_without_credentials_is_a_row_with_its_reason
+            // | if false {
+            if !stored {
+                rows.push(UsageRow {
+                    provider: Some(provider),
+                    account: Some(DEFAULT_ACCOUNT.to_owned()),
+                    window: None,
+                    reading: Reading::Unknown(reason),
+                });
+            }
+        }
+        rows
     }
 
     /// `vigil usage --json`: `{"windows": [...]}`, one row per stored
@@ -139,3 +171,6 @@ impl Vigil {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests;

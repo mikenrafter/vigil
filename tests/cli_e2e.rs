@@ -2482,3 +2482,26 @@ fn a_judge_watch_with_no_judge_names_vigil_judge_url_and_other_watches_need_none
     assert!(sandbox.watch_file("j").is_none());
     assert!(sandbox.run(&["create", &change_watch_json("c", &input, 1)]).status.success());
 }
+
+#[test]
+fn a_sandboxed_vigil_finds_only_fixture_tools_on_its_path() {
+    // why: holdout finding F7: with the host PATH, every e2e test that made a
+    //      live hold ran the host's real `codex` (Boat has one in
+    //      /usr/local/bin) and could run `agy` or `curl` against a provider.
+    //      Both sandbox commands and the fake qex's PATH must reach only the
+    //      listed shell tools and the test's own fixtures.
+    // proves: CLAIM(sandbox-path-fixtures-only)
+    // catches: M-185 hand a sandboxed vigil the host PATH.
+    let sandbox = Sandbox::new();
+    let qex = FakeQex::new(&sandbox);
+    let path_of = |command: &std::process::Command| {
+        command.get_envs().find(|(name, _)| *name == "PATH").and_then(|(_, value)| value).map(|value| value.to_string_lossy().into_owned()).unwrap_or_default()
+    };
+    let outside = |path: &str| names_on_path(path).into_iter().filter(|name| !SANDBOX_TOOLS.contains(&name.as_str())).collect::<Vec<_>>();
+    let found = |path: &str| ["sh", "codex", "agy", "curl"].into_iter().filter(|name| names_on_path(path).iter().any(|found| found == name)).collect::<Vec<_>>();
+    let (cli, mcp) = (path_of(&sandbox.command()), path_of(sandbox.tokio_command().as_std()));
+    assert_eq!(
+        [(outside(&cli), found(&cli)), (outside(&mcp), found(&mcp)), (outside(&qex.path()), found(&qex.path()))],
+        [(vec![], vec!["sh"]), (vec![], vec!["sh"]), (vec!["qex".to_owned()], vec!["sh"])]
+    );
+}

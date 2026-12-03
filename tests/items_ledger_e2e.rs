@@ -1,10 +1,12 @@
 //! CLI lifecycle tests: the process boundary also checks ledger writes drain at shutdown.
+mod common;
+
 use serde_json::{Value, json};
 use std::process::Command;
 
 fn run(root: &std::path::Path, args: &[&str]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_vigil"))
-        .args(args).env("PATH", format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap_or_default())).env("VIGIL_ADVISORIES_FILE", "off").env("XDG_STATE_HOME", root).env("VIGIL_ORCHESTRATOR_CONFIRM", "false")
+        .args(args).env("PATH", format!("{}:{}", root.join("bin").display(), common::sandbox_path())).env("HOME", root.join("home")).env("VIGIL_ADVISORIES_FILE", "off").env("XDG_STATE_HOME", root).env("VIGIL_ORCHESTRATOR_CONFIRM", "false")
         .output().unwrap();
     assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
     serde_json::from_slice(&output.stdout).unwrap()
