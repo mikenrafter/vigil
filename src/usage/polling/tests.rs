@@ -215,7 +215,8 @@ async fn history_keeps_two_instances_per_provider_account_and_window() {
             .await
             .unwrap();
     }
-    // Reopen from disk. The first reset is unique to the discarded observation.
+    // Reopen from disk. 19:03:11Z is both the discarded observation's reset and
+    // the kept 22% observation's time, so exactly one copy may remain.
     let store = UsageStore::new(Store::new(&root));
     let state = fs::read_to_string(root.join("usage-state.json")).unwrap_or_default();
     assert_eq!(
@@ -224,9 +225,9 @@ async fn history_keeps_two_instances_per_provider_account_and_window() {
             percents(store.history(ACCOUNT, &WEEK, 10)),
             percents(store.history(other_account, &SHORT, 10)),
             percents(store.history(other_provider, &SHORT, 10)),
-            state.contains("2026-10-29T19:03:11Z"),
+            state.matches("2026-10-29T19:03:11Z").count(),
         ),
-        (vec![22.0, 33.0], vec![44.0], vec![55.0], vec![66.0], false)
+        (vec![22.0, 33.0], vec![44.0], vec![55.0], vec![66.0], 1)
     );
 }
 

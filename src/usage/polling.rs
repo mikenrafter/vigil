@@ -1,17 +1,51 @@
-//! Slice 2 red seam. Usage readers are switched over in slice 4.
+//! Provider usage probes, the bounded usage history, and the polling gate.
+//!
+//! Three parts, each with one entry point:
+//!
+//! * [`decode`] turns one provider response into window samples. A port of
+//!   usagewindow's uw-adapters decoders at pin 4d46bb27 (`claude_code.rs`
+//!   `UsageResponse`, `codex.rs` `fetch_usage`, `antigravity.rs`
+//!   `parse_usage_tsv`), except that an invalid percentage fails the probe
+//!   instead of being clamped or skipped.
+//! * [`probe_command`] runs a probe process bounded in time and output, and
+//!   kills its whole process group (S7, as `credit.rs` does for `uw`).
+//! * [`UsageStore`] keeps `<root>/usage-state.json`: per (provider, account)
+//!   the last poll time and any running outage, and per window the samples
+//!   of its two latest reset instances. [`UsageStore::refresh`] polls only
+//!   while a hold is live, at most once per [`POLL_INTERVAL_S`] per account
+//!   across processes, under `credit.lock`. Readers see a sample for at most
+//!   [`CACHE_LIFETIME_S`], and an account whose latest poll failed reads as
+//!   unknown with that poll's error.
+//!
+//! Mating parts: the estimator in `usage.rs` consumes [`UsageStore::history`];
+//! `Store::save_usage_state` is the only writer of the state file and
+//! [`UsageStore`]'s bounded load its only reader. Usage readers (advice,
+//! `vigil usage`, credit) are switched over in slice 4.
 
-use super::WindowSample;
-use crate::{clock::Timestamp, store::Store};
-use std::{future::Future, io, time::Duration};
+use super::{WindowSample, same_instance};
+use crate::{
+    clock::Timestamp,
+    meter::MeteredFile,
+    process::{GroupGuard, lead_own_group},
+    store::Store,
+    watch::{FireRule, WatchStatus},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{future::Future, io, io::Read as _, process::Stdio, time::Duration};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Provider {
     Claude,
     Codex,
     Gemini,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A provider window: rolling windows by length in minutes, anything the
+/// decoder cannot place by length under the provider's own label.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Window {
     Rolling(u32),
     Named(String),
@@ -23,17 +57,257 @@ pub(crate) struct Account<'a> {
     pub(crate) id: &'a str,
 }
 
+/// One poll's samples, or the reason it produced none.
 pub(crate) type ProbeResult = Result<Vec<(Window, WindowSample)>, String>;
 
-pub(crate) fn decode(_provider: Provider, _body: &str, _now: Timestamp) -> ProbeResult {
-    Err("probe unavailable".into())
+/// How long the latest poll of an account blocks the next one.
+pub(crate) const POLL_INTERVAL_S: i64 = 240;
+
+/// How long a sample is served as current: two poll intervals [spec R2].
+pub(crate) const CACHE_LIFETIME_S: i64 = 2 * POLL_INTERVAL_S;
+
+/// Consecutive failed polls after which the outage is announced once.
+pub(crate) const BROKEN_AFTER: u32 = 3;
+
+/// The largest usage state a reader consumes. The retention below keeps a
+/// state of a few accounts far under this; a larger file is not usage state.
+pub(crate) const MAX_STATE_BYTES: u64 = 256 * 1024;
+
+/// The largest probe output read; one byte more proves it too long.
+pub(crate) const MAX_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Reset instances kept per (provider, account, window) [spec UWT-5].
+const INSTANCES_KEPT: usize = 2;
+
+/// Samples kept per reset instance: its first and its newest. The first keeps
+/// the whole-instance rate's anchor; the newest cover the short lookback.
+const SAMPLES_PER_INSTANCE: usize = 12;
+
+/// The longest probe error kept in the state file.
+const MAX_ERROR_BYTES: usize = 300;
+
+/// Decode one provider response, observed at `now`.
+///
+/// Errors: a body that is not the provider's shape, a provider error, no
+/// windows, an unparseable reset, or any used percentage outside 0..=100
+/// (CLAIM(valid-used-percent)). One bad window fails the whole probe, so a
+/// format change is reported instead of leaving that window's old sample in
+/// place.
+pub(crate) fn decode(provider: Provider, body: &str, now: Timestamp) -> ProbeResult {
+    let rows = match provider {
+        Provider::Claude => decode_claude(body, now)?,
+        Provider::Codex => decode_codex(body, now)?,
+        Provider::Gemini => decode_gemini(body, now)?,
+    };
+    if rows.is_empty() {
+        return Err(format!("no usage windows in the {provider:?} response"));
+    }
+    Ok(rows)
 }
 
+fn decode_claude(body: &str, now: Timestamp) -> ProbeResult {
+    let response = json_response(body, "Claude")?;
+    let mut rows = Vec::new();
+    // CLAIM(claude-window-mapping): `five_hour` is the 300-minute window and
+    // `seven_day` the 10,080-minute window [uw-adapters claude_code.rs
+    // `UsageResponse` at 4d46bb27; claude_maps_five_hour_and_weekly_utilization].
+    // ↳ CLAIM(claude-window-mapping)
+    // tq-mutant M-110 swapped-operands assumes=A-10 killed-by=claude_maps_five_hour_and_weekly_utilization
+    // | for (field, minutes) in [("seven_day", 300), ("five_hour", 10_080)] {
+    for (field, minutes) in [("five_hour", 300), ("seven_day", 10_080)] {
+        let Some(window) = response.get(field).filter(|window| !window.is_null()) else {
+            continue;
+        };
+        let used = window
+            .get("utilization")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| format!("Claude {field} has no numeric utilization"))?;
+        let resets_at = match window.get("resets_at") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(parse_rfc3339(text)?),
+            Some(other) => return Err(format!("Claude {field} reset is not a time: {other}")),
+        };
+        rows.push((Window::Rolling(minutes), observation(now, used, resets_at)?));
+    }
+    Ok(rows)
+}
+
+fn decode_codex(body: &str, now: Timestamp) -> ProbeResult {
+    let response = json_response(body, "Codex")?;
+    let result = response
+        .get("result")
+        .ok_or("Codex rate-limit response has no result")?;
+    let limits = result
+        .pointer("/rateLimitsByLimitId/codex")
+        .or_else(|| result.get("rateLimits"))
+        .ok_or("Codex rate-limit response has no rateLimits")?;
+    let mut rows = Vec::new();
+    for slot in ["primary", "secondary"] {
+        // An explicit null is a plan without that window.
+        let Some(limit) = limits.get(slot).filter(|limit| !limit.is_null()) else {
+            continue;
+        };
+        // CLAIM(codex-window-duration): the window is named by its reported
+        // duration, not by its RPC slot; a weekly-only plan reports the weekly
+        // window as primary [uw-adapters codex.rs `fetch_usage` at 4d46bb27;
+        // codex_window_duration_wins_over_rpc_slot].
+        // ↳ CLAIM(codex-window-duration)
+        // tq-mutant M-111 wrong-fallback assumes=A-11 replaces=5 killed-by=codex_window_duration_wins_over_rpc_slot
+        // | let window = Window::Rolling(if slot == "primary" { 300 } else { 10_080 });
+        let window = match limit.get("windowDurationMins").and_then(Value::as_u64) {
+            Some(minutes) => Window::Rolling(u32::try_from(minutes).unwrap_or(u32::MAX)),
+            // Unknown duration: keep the window apart rather than fail the probe.
+            None => Window::Named(format!("codex-{slot}")),
+        };
+        let used = limit
+            .get("usedPercent")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| format!("Codex {slot} has no numeric usedPercent"))?;
+        let resets_at = match limit.get("resetsAt") {
+            None | Some(Value::Null) => None,
+            Some(seconds) => Some(
+                seconds
+                    .as_i64()
+                    .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+                    .map(Timestamp)
+                    .ok_or_else(|| format!("Codex {slot} reset is not a Unix time: {seconds}"))?,
+            ),
+        };
+        rows.push((window, observation(now, used, resets_at)?));
+    }
+    Ok(rows)
+}
+
+/// `agy --print /usage` output: tab-separated pool, label, percent remaining,
+/// reset (RFC 3339, or `N/A`, `-` or empty for none). Other lines are skipped.
+fn decode_gemini(body: &str, now: Timestamp) -> ProbeResult {
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("authentication required") || lower.contains("authentication failed") {
+        return Err("Antigravity authentication required".into());
+    }
+    let mut rows = Vec::new();
+    for line in body.lines() {
+        let columns: Vec<&str> = line.trim().split('\t').map(str::trim).collect();
+        let &[pool, label, percent, reset] = columns.as_slice() else {
+            continue;
+        };
+        if pool.is_empty() || label.is_empty() {
+            continue;
+        }
+        let remaining: f64 = percent
+            .strip_suffix('%')
+            .unwrap_or(percent)
+            .trim()
+            .parse()
+            .map_err(|_| format!("Antigravity {pool} {label}: {percent} is not a percentage"))?;
+        // CLAIM(gemini-used-percent): Antigravity reports quota remaining; the
+        // estimator takes quota used [uw-adapters antigravity.rs
+        // `parse_usage_tsv` at 4d46bb27; gemini_remaining_percent_becomes_used_percent].
+        // ↳ CLAIM(gemini-used-percent)
+        // tq-mutant M-112 wrong-constant assumes=A-12 killed-by=gemini_remaining_percent_becomes_used_percent
+        // | let used = remaining;
+        let used = 100.0 - remaining;
+        let resets_at = match reset {
+            "" | "-" | "N/A" => None,
+            text => Some(parse_rfc3339(text)?),
+        };
+        let window = match (pool, label) {
+            ("Gemini Models", "Five Hour Limit Remaining") => Window::Rolling(300),
+            ("Gemini Models", "Weekly Limit Remaining") => Window::Rolling(10_080),
+            (pool, label) => Window::Named(format!("{pool}: {label}")),
+        };
+        rows.push((window, observation(now, used, resets_at)?));
+    }
+    Ok(rows)
+}
+
+/// A JSON body, or its provider error as the probe error.
+fn json_response(body: &str, provider: &str) -> Result<Value, String> {
+    let response: Value = serde_json::from_str(body)
+        .map_err(|error| format!("{provider} usage response is not JSON: {error}"))?;
+    match response.get("error") {
+        Some(error) if !error.is_null() => Err(format!("{provider} usage read failed: {error}")),
+        _ => Ok(response),
+    }
+}
+
+fn parse_rfc3339(text: &str) -> Result<Timestamp, String> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .map(|at| Timestamp(at.with_timezone(&chrono::Utc)))
+        .map_err(|_| format!("reset {text} is not an RFC 3339 time"))
+}
+
+/// CLAIM(valid-used-percent): a sample's used percentage is finite and within
+/// 0..=100. Outside it the probe fails: a clamp would show an invalid reading
+/// as an empty or a full window, and NaN would poison the estimator's rates
+/// [slice 1 green report, NaN row; invalid_percentages_do_not_become_samples].
+fn observation(at: Timestamp, used: f64, resets_at: Option<Timestamp>) -> Result<WindowSample, String> {
+    // ↳ CLAIM(valid-used-percent)
+    // tq-mutant M-113 condition assumes=A-13 killed-by=invalid_percentages_do_not_become_samples
+    // | if used.is_finite() {
+    if (0.0..=100.0).contains(&used) {
+        Ok(WindowSample { at, used_pct: used as f32, resets_at })
+    } else {
+        Err(format!("used percentage {used} is outside 0..=100"))
+    }
+}
+
+/// Run `command` as a probe: no stdin, stdout read through
+/// [`MAX_PROBE_OUTPUT_BYTES`], stderr discarded, all within `timeout`.
+///
+/// Errors (as text for the outage record): the command cannot start, the
+/// output is too long or not UTF-8, the exit status is not success, or the
+/// timeout passed first.
+///
+/// CLAIM(usage-probe-process-group): the probe leads its own process group,
+/// and the whole group is killed when the probe ends, times out, or this
+/// future is dropped, so a descendant holding stdout open cannot outlive it
+/// [S7, `process.rs`; timed_out_probe_kills_a_child_that_outlived_its_parent].
 pub(crate) async fn probe_command(
-    _command: &mut tokio::process::Command,
-    _timeout: Duration,
+    command: &mut tokio::process::Command,
+    timeout: Duration,
 ) -> Result<String, String> {
-    Err("probe unavailable".into())
+    use tokio::io::AsyncReadExt as _;
+    let program = command.as_std().get_program().to_string_lossy().into_owned();
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    lead_own_group(command);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot start {program}: {error}"))?;
+    let mut guard = GroupGuard::of(&child);
+    let mut stdout = child.stdout.take().ok_or("probe stdout is not piped")?;
+    let run = async {
+        let mut output = Vec::new();
+        (&mut stdout)
+            .take(MAX_PROBE_OUTPUT_BYTES as u64 + 1)
+            .read_to_end(&mut output)
+            .await
+            .map_err(|error| format!("reading {program}: {error}"))?;
+        if output.len() > MAX_PROBE_OUTPUT_BYTES {
+            return Err(format!("{program} wrote more than {MAX_PROBE_OUTPUT_BYTES} bytes"));
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|error| format!("waiting for {program}: {error}"))?;
+        if !status.success() {
+            return Err(format!("{program} exited with {status}"));
+        }
+        String::from_utf8(output).map_err(|_| format!("{program} wrote non-UTF-8 output"))
+    };
+    let outcome = tokio::time::timeout(timeout, run)
+        .await
+        .unwrap_or_else(|_| Err(format!("{program} timed out after {} ms", timeout.as_millis())));
+    // ↳ CLAIM(usage-probe-process-group)
+    // tq-mutant M-120 wrong-fallback assumes=A-20 replaces=1 killed-by=timed_out_probe_kills_a_child_that_outlived_its_parent
+    // | guard.disarm();
+    // | let _ = child.start_kill();
+    guard.kill_now();
+    outcome
 }
 
 #[derive(Debug)]
@@ -42,8 +316,176 @@ pub(crate) enum Reading {
     Unknown(String),
 }
 
-pub(crate) const BROKEN_AFTER: u32 = 3;
+/// `<root>/usage-state.json`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct UsageState {
+    #[serde(default)]
+    accounts: Vec<AccountState>,
+}
 
+#[derive(Debug, Serialize, Deserialize)]
+struct AccountState {
+    provider: Provider,
+    id: String,
+    /// The latest poll, successful or not.
+    polled_at: Timestamp,
+    /// Set while the latest polls failed; cleared by a success.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outage: Option<Outage>,
+    #[serde(default)]
+    windows: Vec<WindowHistory>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Outage {
+    /// The first failed poll of the run.
+    since: Timestamp,
+    failures: u32,
+    /// The latest poll's error.
+    error: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WindowHistory {
+    window: Window,
+    /// Oldest first; at most [`INSTANCES_KEPT`] reset instances.
+    samples: Vec<WindowSample>,
+}
+
+impl AccountState {
+    fn is(&self, account: Account<'_>) -> bool {
+        self.provider == account.provider && self.id == account.id
+    }
+
+    fn samples(&self, window: &Window) -> &[WindowSample] {
+        self.windows
+            .iter()
+            .find(|history| &history.window == window)
+            .map_or(&[], |history| &history.samples)
+    }
+}
+
+impl UsageState {
+    fn account(&self, account: Account<'_>) -> Option<&AccountState> {
+        self.accounts.iter().find(|state| state.is(account))
+    }
+
+    /// CLAIM(account-poll-cadence): an account is polled again once
+    /// [`POLL_INTERVAL_S`] have passed since its latest poll, successful or
+    /// failed, inclusive; a clock that went backwards past that poll allows
+    /// one too [spec R1, R2; refresh_opens_at_two_hundred_forty_seconds].
+    fn is_due(&self, account: Account<'_>, now: Timestamp) -> bool {
+        self.account(account).is_none_or(|state| {
+            let elapsed = now.secs_since(state.polled_at);
+            // ↳ CLAIM(account-poll-cadence)
+            // tq-mutant M-116 boundary assumes=A-16 killed-by=refresh_opens_at_two_hundred_forty_seconds
+            // | !(0..=POLL_INTERVAL_S).contains(&elapsed)
+            !(0..POLL_INTERVAL_S).contains(&elapsed)
+        })
+    }
+
+    /// Record one poll's outcome. Returns the outage line on the poll that
+    /// makes the run of failures reach [`BROKEN_AFTER`], and only that one.
+    fn record(&mut self, account: Account<'_>, now: Timestamp, outcome: ProbeResult) -> Option<String> {
+        let index = match self.accounts.iter().position(|state| state.is(account)) {
+            Some(index) => index,
+            None => {
+                self.accounts.push(AccountState {
+                    provider: account.provider,
+                    id: account.id.to_owned(),
+                    polled_at: now,
+                    outage: None,
+                    windows: Vec::new(),
+                });
+                self.accounts.len() - 1
+            }
+        };
+        let state = &mut self.accounts[index];
+        state.polled_at = now;
+        match outcome {
+            Ok(rows) => {
+                state.outage = None;
+                for (window, sample) in rows {
+                    let history = match state.windows.iter().position(|history| history.window == window) {
+                        Some(index) => &mut state.windows[index],
+                        None => {
+                            state.windows.push(WindowHistory { window, samples: Vec::new() });
+                            state.windows.last_mut().expect("just pushed")
+                        }
+                    };
+                    history.samples.push(sample);
+                    retain_recent_instances(&mut history.samples);
+                }
+                None
+            }
+            Err(error) => {
+                let outage = state.outage.get_or_insert(Outage {
+                    since: now,
+                    failures: 0,
+                    error: String::new(),
+                });
+                outage.failures = outage.failures.saturating_add(1);
+                outage.error = truncated(error, MAX_ERROR_BYTES);
+                // CLAIM(probe-outage-announcement): a run of failed polls is
+                // announced once, by the poll that brings it to BROKEN_AFTER,
+                // naming the run's first failure [spec R1 ceiling;
+                // a_consecutive_outage_announces_once_at_the_threshold].
+                // ↳ CLAIM(probe-outage-announcement)
+                // tq-mutant M-121 boundary assumes=A-21 killed-by=a_consecutive_outage_announces_once_at_the_threshold
+                // | (outage.failures >= BROKEN_AFTER).then(|| {
+                (outage.failures == BROKEN_AFTER).then(|| {
+                    let since = outage.since.0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    format!("probe broken since {since}")
+                })
+            }
+        }
+    }
+}
+
+/// CLAIM(two-window-history): a (provider, account, window) keeps the samples
+/// of its [`INSTANCES_KEPT`] latest reset instances, at most
+/// [`SAMPLES_PER_INSTANCE`] each (the first and the newest); instances are
+/// split as the estimator splits them (`same_instance` against the instance's
+/// first reset) [spec UWT-5 "current and previous window";
+/// history_keeps_two_instances_per_provider_account_and_window].
+fn retain_recent_instances(samples: &mut Vec<WindowSample>) {
+    samples.sort_by_key(|sample| sample.at);
+    let mut instances: Vec<Vec<WindowSample>> = Vec::new();
+    for sample in samples.drain(..) {
+        match instances.last_mut() {
+            Some(instance) if same_instance(instance[0].resets_at, sample.resets_at) => instance.push(sample),
+            _ => instances.push(vec![sample]),
+        }
+    }
+    // ↳ CLAIM(two-window-history)
+    // tq-mutant M-115 wrong-constant assumes=A-15 killed-by=history_keeps_two_instances_per_provider_account_and_window
+    // | let dropped = 0;
+    let dropped = instances.len().saturating_sub(INSTANCES_KEPT);
+    for mut instance in instances.into_iter().skip(dropped) {
+        if instance.len() > SAMPLES_PER_INSTANCE {
+            instance.drain(1..instance.len() - (SAMPLES_PER_INSTANCE - 1));
+        }
+        samples.extend(instance);
+    }
+}
+
+/// At most `limit` bytes of `text`, cut at a character boundary.
+fn truncated(mut text: String, limit: usize) -> String {
+    if text.len() > limit {
+        let mut end = limit;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
+
+/// The usage history in one state root.
+///
+/// Invariants: the state file is written only under `credit.lock`, by a
+/// refresh that found its account due and a hold live; no read consumes more
+/// than [`MAX_STATE_BYTES`] + 1 bytes of it.
 pub(crate) struct UsageStore {
     store: Store,
 }
@@ -55,28 +497,142 @@ impl UsageStore {
 
     /// Makes a due poll while a hold is live. Returns a one-time outage line
     /// when this refresh crosses the consecutive-failure threshold.
+    ///
+    /// Does nothing (`Ok(None)`, `probe` not called) when no hold is live,
+    /// when the account was polled less than [`POLL_INTERVAL_S`] ago, or when
+    /// another process holds `credit.lock` (that process is polling or
+    /// checking credit; its result is shared through the state file).
+    ///
+    /// Errors: `credit.lock` cannot be opened, or the state cannot be written.
+    /// A failed write keeps the previous state file.
     pub(crate) async fn refresh<F: Future<Output = ProbeResult>>(
         &self,
-        _account: Account<'_>,
-        _now: Timestamp,
-        _probe: impl FnOnce() -> F,
+        account: Account<'_>,
+        now: Timestamp,
+        probe: impl FnOnce() -> F,
     ) -> io::Result<Option<String>> {
-        let _ = self.store.root();
-        Ok(None)
+        // CLAIM(live-hold-polling): providers are polled only while a hold is
+        // pending in this state root [spec §2; refresh_requires_a_live_hold].
+        // ↳ CLAIM(live-hold-polling)
+        // tq-mutant M-118 constant-result assumes=A-18 killed-by=refresh_requires_a_live_hold
+        // | let live = true;
+        let live = self.has_live_hold(now);
+        if !live || !self.load().unwrap_or_default().is_due(account, now) {
+            return Ok(None);
+        }
+        // CLAIM(shared-usage-lock): the due check, the probe and the commit run
+        // under the existing credit.lock, so one poll per account and interval
+        // reaches the provider however many processes refresh at once
+        // [spec R2; contending_processes_share_the_credit_lock_and_persist_one_sample].
+        // ↳ CLAIM(shared-usage-lock)
+        // tq-mutant M-119 order assumes=A-19 replaces=6 killed-by=contending_processes_share_the_credit_lock_and_persist_one_sample
+        // | let outcome = probe().await;
+        // | let Some(lock) = self.store.try_lock_credit()? else { return Ok(None) };
+        // | let mut state = self.load().unwrap_or_default();
+        // | if !state.is_due(account, now) { return Ok(None) }
+        let Some(lock) = self.store.try_lock_credit()? else { return Ok(None) };
+        let mut state = self.load().unwrap_or_default();
+        if !state.is_due(account, now) {
+            return Ok(None);
+        }
+        let outcome = probe().await;
+        let notice = state.record(account, now, outcome);
+        let bytes = serde_json::to_vec(&state).map_err(io::Error::other)?;
+        if bytes.len() as u64 > MAX_STATE_BYTES {
+            return Err(io::Error::other(format!(
+                "usage state of {} bytes exceeds the {MAX_STATE_BYTES}-byte read limit",
+                bytes.len()
+            )));
+        }
+        self.store
+            .save_usage_state(&lock, &bytes)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(notice)
     }
 
-    pub(crate) fn read(&self, _account: Account<'_>, _window: &Window, _now: Timestamp) -> Reading {
-        Reading::Unknown("no sample".into())
+    /// The window's latest sample, or why there is none to show: no sample,
+    /// the account's latest poll failed (its error), the sample is older than
+    /// [`CACHE_LIFETIME_S`], or the state file is unreadable.
+    pub(crate) fn read(&self, account: Account<'_>, window: &Window, now: Timestamp) -> Reading {
+        let state = match self.load() {
+            Ok(state) => state,
+            Err(reason) => return Reading::Unknown(reason),
+        };
+        let Some(account) = state.account(account) else {
+            return Reading::Unknown("no sample".into());
+        };
+        // CLAIM(failure-is-unknown): after a failed poll every window of the
+        // account reads as unknown with that poll's error, even while its
+        // last sample is within the cache lifetime [spec §1, R1;
+        // failed_refresh_replaces_a_fresh_reading_with_its_error].
+        // ↳ CLAIM(failure-is-unknown)
+        // tq-mutant M-114 wrong-fallback assumes=A-14 killed-by=failed_refresh_replaces_a_fresh_reading_with_its_error
+        // | if let Some(outage) = account.outage.as_ref().filter(|_| account.samples(window).is_empty()) {
+        if let Some(outage) = &account.outage {
+            return Reading::Unknown(outage.error.clone());
+        }
+        let Some(latest) = account.samples(window).last() else {
+            return Reading::Unknown("no sample".into());
+        };
+        let age = now.secs_since(latest.at);
+        // CLAIM(cache-freshness): a sample is current for CACHE_LIFETIME_S
+        // inclusive, then unknown [spec R2 ceiling;
+        // a_cache_read_expires_only_after_two_poll_intervals].
+        // ↳ CLAIM(cache-freshness)
+        // tq-mutant M-117 wrong-constant assumes=A-17 killed-by=a_cache_read_expires_only_after_two_poll_intervals
+        // | if age <= i64::MAX {
+        if age <= CACHE_LIFETIME_S {
+            Reading::Known(*latest)
+        } else {
+            Reading::Unknown(format!(
+                "latest sample is {age} s old, past the {CACHE_LIFETIME_S} s cache lifetime"
+            ))
+        }
     }
 
     /// Up to `limit` newest retained observations, oldest first.
-    pub(crate) fn history(
-        &self,
-        _account: Account<'_>,
-        _window: &Window,
-        _limit: usize,
-    ) -> Vec<WindowSample> {
-        Vec::new()
+    pub(crate) fn history(&self, account: Account<'_>, window: &Window, limit: usize) -> Vec<WindowSample> {
+        let state = self.load().unwrap_or_default();
+        let samples = state.account(account).map_or(&[][..], |state| state.samples(window));
+        samples[samples.len().saturating_sub(limit)..].to_vec()
+    }
+
+    fn has_live_hold(&self, now: Timestamp) -> bool {
+        self.store.list().is_ok_and(|watches| {
+            watches.iter().any(|watch| {
+                matches!(watch.spec.fire, FireRule::Hold)
+                    && watch.status == WatchStatus::Pending
+                    && watch.deadline_at > now
+            })
+        })
+    }
+
+    /// The state file, read through [`MAX_STATE_BYTES`] + 1 bytes. A missing
+    /// file is an empty state. Errors: too large, unreadable, or not usage
+    /// state.
+    ///
+    /// CLAIM(bounded-usage-state-read): no read consumes more than
+    /// MAX_STATE_BYTES + 1 bytes of the state file, whatever its size [uw leak
+    /// lesson, spec "Lesson from the uw leak";
+    /// reading_state_stops_before_consuming_an_oversized_file].
+    fn load(&self) -> Result<UsageState, String> {
+        let path = self.store.usage_state_path();
+        let file = match MeteredFile::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(UsageState::default()),
+            Err(error) => return Err(format!("usage state unreadable: {error}")),
+        };
+        let mut bytes = Vec::new();
+        // ↳ CLAIM(bounded-usage-state-read)
+        // tq-mutant M-122 wrong-constant assumes=A-22 killed-by=reading_state_stops_before_consuming_an_oversized_file
+        // | file.take(u64::MAX)
+        file.take(MAX_STATE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("usage state unreadable: {error}"))?;
+        if bytes.len() as u64 > MAX_STATE_BYTES {
+            return Err(format!("usage state exceeds {MAX_STATE_BYTES} bytes"));
+        }
+        serde_json::from_slice(&bytes).map_err(|error| format!("usage state is not valid: {error}"))
     }
 }
 

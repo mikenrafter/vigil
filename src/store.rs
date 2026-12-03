@@ -463,6 +463,25 @@ impl Store {
             .map_err(|error| StoreError::write_failed(&error, WriteContext { path: path.clone(), state_root: Some(self.root.clone()), first_error: None }))
     }
 
+    /// `<root>/usage-state.json`, the provider usage history (usage module).
+    pub(crate) fn usage_state_path(&self) -> PathBuf {
+        self.root.join("usage-state.json")
+    }
+
+    /// Commit already-serialized usage state atomically, under the credit lock
+    /// it takes as a witness: only the poll that holds `credit.lock` writes
+    /// the usage history (CLAIM(shared-usage-lock)). The fault seam sees it as
+    /// `WriteKind::CreditState` on the usage path, because both files are
+    /// committed under the same lock. No reserve and no retry: on failure the
+    /// previous file stays and the next due poll writes again.
+    pub(crate) fn save_usage_state(&self, _held: &CreditLock, bytes: &[u8]) -> Result<(), StoreError> {
+        let path = self.usage_state_path();
+        std::fs::create_dir_all(&self.root).map_err(io_error)?;
+        let attempt = self.faults.begin(WriteKind::CreditState, &path);
+        write_staged(&path, bytes, &attempt)
+            .map_err(|error| StoreError::write_failed(&error, WriteContext { path: path.clone(), state_root: Some(self.root.clone()), first_error: None }))
+    }
+
     /// Best-effort save of `watch` for bookkeeping that must never cost the
     /// call its answer or spend the disk-full reserve (AI4 `last_call_at`,
     /// S6 acknowledgements): one write attempt through the fault seam, no

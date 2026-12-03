@@ -14,7 +14,7 @@ use crate::clock::Timestamp;
 use std::time::Duration;
 
 /// One provider-reported observation of a window.
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WindowSample {
     pub(crate) at: Timestamp,
     pub(crate) used_pct: f32,
