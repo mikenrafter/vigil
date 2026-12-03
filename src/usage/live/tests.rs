@@ -151,3 +151,60 @@ fn a_url_or_token_that_would_need_quoting_is_refused() {
         .collect();
     assert_eq!(outcomes, [None, Some(false), Some(false), Some(false)]);
 }
+
+async fn await_lines(path: &std::path::Path, lines: usize) -> bool {
+    let count = || std::fs::read_to_string(path).map_or(0, |text| text.lines().count());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while count() < lines {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[tokio::test]
+async fn a_long_keepalive_refreshes_usage_on_schedule_while_its_hold_is_live() {
+    // why: a 3000 s call that polls only on entry lets its sample go unknown after 480 s while its hold is live.
+    // proves: CLAIM(usage-keepalive-cadence)
+    // catches: M-245 refresh usage only on entry to a long call.
+    // reaches: when the shared poll interval passes during one call, then that call polls again, and a cancel still ends it.
+    use crate::hold::{HoldItemRequest, HoldRequest};
+    use crate::keepalive::{KeepaliveRequest, NoProgress};
+    let tools = tempfile::tempdir().unwrap();
+    let calls = tools.path().join("calls");
+    write_script(
+        &tools.path().join("agy"),
+        &format!(
+            "printf 'agy\\n' >> '{}'\nprintf 'Gemini Models\\tFive Hour Limit Remaining\\t60%%\\t2037-02-03T01:02:03Z\\n'",
+            calls.display()
+        ),
+    );
+    let clock = std::sync::Arc::new(crate::testing::ManualClock::new(spec_instant()));
+    let mut config = crate::testing::default_config();
+    config.path = Some(tools.path().display().to_string());
+    let env = crate::testing::Env::with_clock_and_config(clock.clone(), config);
+    let hold = env
+        .vigil
+        .hold(HoldRequest { id: Some("long".into()), orchestrator: Some(false), ..HoldRequest::default() })
+        .await
+        .unwrap()
+        .watch_id;
+    let item = HoldItemRequest { meta: Default::default(), work: "none".into(), expect_s: None, label: Some("run".into()), cap: None };
+    env.vigil.hold_add(&hold, item).await.unwrap();
+    let request = KeepaliveRequest { watch_id: Some(hold), max_s: Some(3000), orchestrator: Some(false), ..KeepaliveRequest::default() };
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let call = env.vigil.keepalive_cancellable(request, &NoProgress, async {
+        let _ = stopped.await;
+    });
+    let driver = async {
+        let entry = await_lines(&calls, 1).await;
+        clock.advance_secs(250);
+        let scheduled = await_lines(&calls, 2).await;
+        let _ = stop.send(());
+        (entry, scheduled)
+    };
+    let (outcome, (entry, scheduled)) = tokio::join!(call, driver);
+    let lines = std::fs::read_to_string(&calls).unwrap_or_default().lines().count();
+    assert_eq!((entry, scheduled, outcome.ok().map(|envelope| envelope.is_none()), lines), (true, true, Some(true), 2));
+}

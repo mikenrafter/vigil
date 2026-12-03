@@ -648,3 +648,26 @@ async fn a_window_the_latest_poll_left_out_is_unknown_at_once() {
         )
     );
 }
+
+#[tokio::test]
+async fn a_sample_read_after_its_own_reset_is_unknown() {
+    // why: a sample describes its window instance only until that instance resets; 0% left would outlive the refill.
+    // proves: CLAIM(reset-ends-reading)
+    // catches: M-241 serve a fresh sample after its own reset.
+    // reaches: when a used-up window resets 20 s after its poll, then a read at 21 s is unknown in read and rows.
+    let env = environment();
+    active(&env).await;
+    let store = UsageStore::new(Store::new(env.root()));
+    let polled = spec_instant();
+    let reset = polled.plus_secs(20);
+    store
+        .refresh(ACCOUNT, polled, || ready(payload(SHORT, polled, 100.0, reset)))
+        .await
+        .unwrap();
+    let after = polled.plus_secs(21);
+    let rows: Vec<bool> = store.rows(after).iter().map(|row| matches!(row.reading, Reading::Known(_))).collect();
+    assert_eq!(
+        (used(store.read(ACCOUNT, &SHORT, polled.plus_secs(19))), used(store.read(ACCOUNT, &SHORT, after)).is_err(), rows),
+        (Ok(100.0), true, vec![false]),
+    );
+}

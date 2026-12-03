@@ -228,3 +228,76 @@ fn credit_prefers_the_module_then_falls_back_to_transcripts_on_probe_failure() {
 
 #[path = "usage_wiring/usage_wiring_holdouts.rs"]
 mod holdouts;
+
+fn ago(secs: i64) -> String {
+    (chrono::Utc::now() - chrono::TimeDelta::seconds(secs)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+#[test]
+fn keepalive_probes_gemini_with_the_donor_profile_and_without_acp_variables() {
+    // why: agy run inside an authenticated ACP session ignores its stored token and waits for OAuth
+    //      unless ANTIGRAVITY_* is stripped and the profile and file-storage flags are set (donor 4d46bb27).
+    // proves: CLAIM(agy-invocation)
+    // catches: M-243 inherit the ANTIGRAVITY_* session variables; M-244 omit GEMINI_HOME and the AGY flags.
+    // reaches: when keepalive runs inside an Antigravity session, then the donor's environment-sensitive agy reports usage.
+    let rig = Rig::new();
+    let profile = rig.sandbox.home().join(".t3/userdata/providers/antigravity/profile-1");
+    fs::create_dir_all(profile.join("antigravity-acp")).unwrap();
+    fs::write(profile.join("antigravity-acp/antigravity-oauth-token"), "synthetic").unwrap();
+    write_script(&rig.bin.join("agy"), &format!(r#"
+printf 'agy\n' >> "${{0%/*}}/../calls"
+if [ -n "$ANTIGRAVITY_LS_ADDRESS" ]; then echo 'leaked ANTIGRAVITY_LS_ADDRESS' >&2; exit 2; fi
+if [ "$AGY_ACP_FORCE_FILE_STORAGE" != 1 ]; then exit 3; fi
+if [ "$AGY_CLI_DISABLE_AUTO_UPDATE" != 1 ]; then exit 4; fi
+if [ "$GEMINI_HOME" != '{}' ]; then exit 5; fi
+printf 'Gemini Models\tFive Hour Limit Remaining\t60%%\t{RESET}\n'
+"#, profile.display()));
+    rig.hold();
+    let input = rig.sandbox.input("acp");
+    fs::write(&input, "before\n").unwrap();
+    assert!(rig.run(&["create", &change_watch_json("acp", &input, 1)]).status.success());
+    fs::write(&input, "after\n").unwrap();
+    let mut command = rig.sandbox.command();
+    command
+        .args(["keepalive", "acp"])
+        .env("PATH", &rig.bin)
+        .env("VIGIL_UW_COMMAND", rig.bin.join("uw"))
+        .env("VIGIL_ADVISORIES_FILE", rig.sandbox.dir.path().join("empty-advisories.toml"))
+        .env("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:9")
+        .env("ANTIGRAVITY_CSRF_TOKEN", "session-token");
+    let waited = output_within(command, Duration::from_secs(25));
+    assert!(waited.status.success(), "{}", String::from_utf8_lossy(&waited.stderr));
+    let usage = stdout_json(&rig.run(&["usage", "--json"]));
+    assert_eq!((rig.calls(), row(&usage, "gemini", 300)["remaining_pct"].as_f64()), (vec![String::from("agy")], Some(60.0)), "{usage}");
+}
+
+#[test]
+fn a_refresh_that_cannot_publish_masks_the_provider() {
+    // why: a failed probe whose outcome cannot be saved left the older success readable as current.
+    // proves: CLAIM(unpublished-refresh-unknown)
+    // catches: M-246 drop a refresh's publication failure.
+    // reaches: when the due Gemini probe fails and the state cannot be written, then that call and the next reader show Gemini unknown.
+    let rig = Rig::new();
+    write_script(&rig.bin.join("agy"), r#"printf 'agy\n' >> "${0%/*}/../calls"; exit 7"#);
+    rig.hold();
+    rig.seed(json!({"accounts": [{
+        "provider": "gemini", "id": "default", "polled_at": ago(245),
+        "windows": [{"window": {"rolling": 300}, "samples": [{"at": ago(10), "used_pct": 40.0, "resets_at": RESET}]}],
+    }]}));
+    fs::create_dir(rig.sandbox.state_root().join("usage-state.json.tmp")).unwrap();
+    let envelope = rig.tick("blocked", &[]);
+    let out = rig.run(&["usage", "--json"]);
+    let usage = stdout_json(&out);
+    let advised = envelope["advice"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| entry["id"] == "usage-gemini-default-5h")
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(
+        (rig.calls(), &advised["value"], advised.is_object(), &row(&usage, "gemini", 300)["remaining_pct"]),
+        (vec![String::from("agy")], &Value::Null, true, &Value::Null),
+        "envelope {envelope}; usage {usage}",
+    );
+}
