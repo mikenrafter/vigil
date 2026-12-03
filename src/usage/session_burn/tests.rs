@@ -281,3 +281,25 @@ fn a_closed_hold_ends_liveness_despite_a_recent_transcript() {
 
 #[path = "session_burn_holdouts.rs"]
 mod session_burn_holdouts;
+
+#[test]
+fn a_recent_transcript_without_an_open_item_does_not_add_live_burn() {
+    // why: UWT-10 puts unheld sessions in the background, even when they're still writing.
+    // proves: CLAIM(holds-only-live-burn)
+    // catches: M-209 allow transcript recency to make an unheld session live.
+    // reaches: when two equally recent transcripts have the same burn, then the live sum includes only the open item.
+    let dir = tempfile::tempdir().unwrap();
+    let now = now();
+    for id in [ALPHA, BETA] {
+        let at = now.minus_secs(30);
+        claude_transcript(dir.path(), id, at, &[claude_usage(id, at, json!({"input_tokens": 100}))]);
+    }
+    let holds = [SessionHold {
+        session_id: ALPHA,
+        added_at: now.minus_secs(100),
+        p80_s: Some(900),
+        ended_at: None,
+    }];
+    let result = attribute_sessions(dir.path(), burn_window(Provider::Claude), &holds, now);
+    assert_eq!((result.sessions, result.background_pct_per_hour), (vec![burn(ALPHA, 400, 4.0, 0.25)], 12.0));
+}
