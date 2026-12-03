@@ -208,3 +208,53 @@ async fn a_long_keepalive_refreshes_usage_on_schedule_while_its_hold_is_live() {
     let lines = std::fs::read_to_string(&calls).unwrap_or_default().lines().count();
     assert_eq!((entry, scheduled, outcome.ok().map(|envelope| envelope.is_none()), lines), (true, true, Some(true), 2));
 }
+
+#[tokio::test]
+// why: a credit check briefly holds the lock at the account's first due wake.
+// catches: M-253 defer a contested refresh by a full provider interval.
+// reaches: when the shared credit lock briefly blocks the due poll, then the next wake refreshes the sample.
+async fn r2_contention_at_the_usage_wake_lets_a_live_sample_expire() {
+    let tools = tempfile::tempdir().unwrap();
+    let calls = tools.path().join("calls");
+    write_script(
+        &tools.path().join("agy"),
+        &format!("printf 'agy\\n' >> '{}'\nprintf 'Gemini Models\\tFive Hour Limit Remaining\\t60%%\\t2037-02-03T01:02:03Z\\n'",
+            calls.display()),
+    );
+    let at = spec_instant();
+    let clock = std::sync::Arc::new(crate::testing::ManualClock::new(at));
+    let mut config = crate::testing::default_config();
+    config.path = Some(tools.path().display().to_string());
+    let env = crate::testing::Env::with_clock_and_config(clock.clone(), config);
+    env.vigil.hold(crate::hold::HoldRequest {
+        id: Some("long".into()),
+        orchestrator: Some(false),
+        ..crate::hold::HoldRequest::default()
+    }).await.unwrap();
+    let previous_poll = at.minus_secs(239);
+    let root = env.root();
+    std::fs::write(root.join("usage-state.json"), serde_json::json!({"accounts": [{
+        "provider": "gemini", "id": "default", "polled_at": previous_poll,
+        "windows": [{"window": {"rolling": 300}, "samples": [
+            {"at": previous_poll, "used_pct": 40, "resets_at": "2037-02-03T01:02:03Z"}
+        ]}]
+    }]}).to_string()).unwrap();
+    let current = || env.vigil.usage_report()["windows"][0]["remaining_pct"].as_f64();
+    let budget = Instant::now() + Duration::from_secs(30);
+    env.vigil.refresh_usage(budget).await;
+    assert_eq!(current(), Some(60.0));
+    assert!(!calls.exists());
+
+    let mut due = at.plus_secs(1);
+    let credit_lock = crate::store::Store::new(&root).try_lock_credit().unwrap().unwrap();
+    clock.set(at.plus_secs(1));
+    env.vigil.refresh_usage_when_due(&mut due, budget).await;
+    assert!(!calls.exists(), "the competing credit check owns the lock");
+    drop(credit_lock);
+    clock.set(at.plus_secs(2));
+    env.vigil.refresh_usage_when_due(&mut due, budget).await;
+    assert_eq!(
+        (current(), std::fs::read_to_string(&calls).ok().map(|s| s.lines().count())),
+        (Some(60.0), Some(1)), "retry the contested wake while the hold is live",
+    );
+}

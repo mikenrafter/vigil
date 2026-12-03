@@ -671,3 +671,57 @@ async fn a_sample_read_after_its_own_reset_is_unknown() {
         (Ok(100.0), true, vec![false]),
     );
 }
+
+std::thread_local! {
+    static R2_AFTER_STATE_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn r2_after_state_read() {
+    let action = R2_AFTER_STATE_READ.with(|slot| slot.borrow_mut().take());
+    if let Some(action) = action { action(); }
+}
+
+#[test]
+// why: recovery between reading a sample and reading its failure marker must not expose the old quota.
+// catches: M-254 read only the separate legacy markers after loading the samples.
+// reaches: when recovery publishes after the state read, then that read cannot resurrect the old quota.
+fn r2_recovery_cannot_unmask_a_pre_failure_snapshot() {
+    use serde_json::json;
+    let env = environment();
+    let root = env.root();
+    let now = spec_instant();
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("usage-state.json");
+    let marks = root.join("usage-unpublished.json");
+    let state = |at, pct| json!({"accounts": [{"provider": "claude", "id": "default",
+        "polled_at": at, "windows": [{"window": {"rolling": 300}, "samples": [
+            {"at": at, "used_pct": pct, "resets_at": now.plus_secs(9000)}
+        ]}]
+    }]});
+    let failed = json!([{"provider": "claude", "id": "default",
+        "at": now.minus_secs(240), "error": "refresh was not saved"
+    }]);
+    let mut old = state(now.minus_secs(245), 55);
+    old["unpublished"] = failed.clone();
+    crate::store::write_atomic(&path, &old).unwrap();
+    crate::store::write_atomic(&marks, &failed).unwrap();
+    let store = UsageStore::new(Store::new(&root));
+    assert!(matches!(store.rows(now)[0].reading, Reading::Unknown(_)));
+
+    let mut recovery = state(now, 82);
+    recovery["unpublished"] = json!([]);
+    R2_AFTER_STATE_READ.with(|slot| slot.replace(Some(Box::new(move || {
+        // Recovery publishes the newer state before clearing the old marks file.
+        let store = Store::new(&root);
+        let _credit = store.try_lock_credit().unwrap().unwrap();
+        crate::store::write_atomic(&path, &recovery).unwrap();
+        crate::store::write_atomic(&marks, &json!([])).unwrap();
+    }))));
+    let rows = store.rows(now);
+    assert!(
+        matches!(&rows[0].reading, Reading::Unknown(_))
+            || matches!(&rows[0].reading, Reading::Known(sample) if sample.used_pct == 82.0),
+        "a read spanning recovery may return unknown or 18% left, but cannot resurrect 45%",
+    );
+    assert!(matches!(&store.rows(now)[0].reading, Reading::Known(sample) if sample.used_pct == 82.0));
+}

@@ -301,3 +301,67 @@ fn a_refresh_that_cannot_publish_masks_the_provider() {
         "envelope {envelope}; usage {usage}",
     );
 }
+
+#[test]
+// why: one failed state publication can cause consecutive processes to retry a due provider.
+// catches: M-255 schedule from the last published sample and ignore a failed publication.
+// reaches: when the primary state write fails, then the next call stays inside the poll interval.
+fn r2_failed_publication_still_counts_as_an_attempt() {
+    let rig = Rig::new();
+    write_script(&rig.bin.join("agy"), r#"printf 'agy\n' >> "${0%/*}/../calls"; exit 7"#);
+    rig.hold();
+    let previous_poll = ago(245);
+    rig.seed(json!({"accounts": [{"provider": "gemini", "id": "default",
+        "polled_at": previous_poll,
+        "windows": [{"window": {"rolling": 300}, "samples": [
+            {"at": previous_poll, "used_pct": 40, "resets_at": RESET}
+        ]}]
+    }]}));
+    fs::create_dir(rig.sandbox.state_root().join("usage-state.json.tmp")).unwrap();
+
+    rig.tick("first", &[]);
+    assert_eq!(rig.calls(), ["agy"]);
+    let report = stdout_json(&rig.run(&["usage", "--json"]));
+    assert_eq!(row(&report, "gemini", 300)["remaining_pct"], Value::Null);
+
+    rig.tick("second", &[]);
+    assert_eq!(rig.calls(), ["agy"], "the failed save must not reopen the provider's 240 s gate");
+}
+
+#[test]
+// why: if both writes fail, the same call's credit check must fall back to transcripts.
+// catches: M-256 read stored credit rows without masking the in-process publication failure.
+// reaches: when neither write can record the failed Claude poll, then both advice and credit treat the quota as unknown.
+fn r2_credit_checks_the_failed_refresh_when_both_writes_fail() {
+    let rig = Rig::new();
+    fs::create_dir_all(rig.sandbox.home().join(".claude")).unwrap();
+    fs::write(
+        rig.sandbox.home().join(".claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"fixture-token"}}"#,
+    ).unwrap();
+    write_script(&rig.bin.join("curl"), r#"printf 'curl\n' >> "${0%/*}/../calls"; printf '{}\n401'"#);
+    write_transcript(
+        &rig.sandbox.home().join(".claude/projects"), "test", "usage-e2e",
+        &[assistant_line(900, 0), assistant_line(0, 500)],
+    );
+    rig.hold();
+    let previous_poll = ago(245);
+    rig.seed(json!({"accounts": [{"provider": "claude", "id": "default",
+        "polled_at": previous_poll,
+        "windows": [{"window": {"rolling": 300}, "samples": [
+            {"at": previous_poll, "used_pct": 75, "resets_at": RESET}
+        ]}]
+    }]}));
+    let root = rig.sandbox.state_root();
+    for name in ["usage-state.json.tmp", "usage-unpublished.json.tmp"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    let envelope = rig.tick("credit-check", &["--orchestrator"]);
+    assert_eq!(rig.calls(), ["curl"]);
+    let row = envelope["advice"].as_array().unwrap().iter()
+        .find(|entry| entry["id"] == "usage-claude-default-5h").unwrap();
+    assert_eq!(row["kind"], "unavailable", "{envelope}");
+    let credit = &envelope["cache"]["credit_check"];
+    assert_eq!((credit["source"].as_str(), credit["on_credits"].as_bool()),
+        (Some("transcripts"), Some(true)), "{envelope}");
+}

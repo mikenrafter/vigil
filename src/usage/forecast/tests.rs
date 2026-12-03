@@ -135,3 +135,66 @@ async fn verdict_ledger_prunes_gone_holds_and_reads_boundedly() {
         (0, vec!["work/candidate|codex default 5h".to_owned()], 1024 * 1024 + 1),
     );
 }
+
+std::thread_local! {
+    static R2_AFTER_VERDICTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn r2_after_verdicts() {
+    let action = R2_AFTER_VERDICTS.with(|slot| slot.borrow_mut().take());
+    if let Some(action) = action { action(); }
+}
+
+#[tokio::test]
+// why: a delayed pass can replay a superseded verdict and prune a newly live hold's verdict.
+// catches: M-252 capture transition inputs before entering the ledger lock.
+// reaches: when another process records a newer verdict before the delayed pass enters the lock, then the newer verdict survives without another announcement.
+async fn r2_delayed_pass_cannot_overwrite_a_newer_verdict() {
+    let clock = Arc::new(ManualClock::new(spec_instant()));
+    let env = Env::with_clock(clock.clone());
+    seed_below_reserve(&env);
+    hold_with_item(&env, "shared", "run").await;
+    let covered = [String::from("shared")];
+    let b = env.another_process();
+    let root = env.root();
+    R2_AFTER_VERDICTS.with(|slot| slot.replace(Some(Box::new(move || {
+        let path = root.join("usage-state.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        state["accounts"][0]["polled_at"] = stamp(1);
+        state["accounts"][0]["windows"][0]["samples"][1]["at"] = stamp(1);
+        state["accounts"][0]["windows"][0]["samples"][1]["used_pct"] = json!(100.0);
+        crate::store::write_atomic(&path, &state).unwrap();
+        clock.advance_secs(1);
+        let new = b.forecast_transitions(&["shared".into()]);
+        assert_eq!(new.len(), 1);
+        assert!(new[0].message.contains("run does not fit"), "{}", new[0].message);
+    }))));
+    let a = env.vigil.forecast_transitions(&covered);
+    let again = env.another_process().forecast_transitions(&covered);
+    let new_hold_survives = delayed_prune_preserves_new_verdict().await;
+    assert_eq!(
+        (new_hold_survives, a.into_iter().map(|entry| entry.message).collect::<Vec<_>>(),
+         again.into_iter().map(|entry| entry.message).collect::<Vec<_>>()),
+        ((true, 0), vec![], vec![]),
+        "A must not announce its superseded fit or cause B to repeat its new verdict",
+    );
+}
+
+async fn delayed_prune_preserves_new_verdict() -> (bool, usize) {
+    let env = environment();
+    seed_below_reserve(&env);
+    hold_with_item(&env, "first", "a").await;
+    hold_with_item(&env, "second", "b").await;
+    let watch = env.root().join("watches/second.json");
+    let hidden = env.root().join("second.hidden");
+    std::fs::rename(&watch, &hidden).unwrap();
+    let b = env.another_process();
+    R2_AFTER_VERDICTS.with(|slot| slot.replace(Some(Box::new(move || {
+        // B becomes live after A has enumerated the root.
+        std::fs::rename(hidden, watch).unwrap();
+        assert_eq!(b.forecast_transitions(&["second".into()]).len(), 1);
+    }))));
+    assert_eq!(env.vigil.forecast_transitions(&["first".into()]).len(), 1);
+    (ledger(&env).contains_key("second/b|codex default 5h"),
+     env.another_process().forecast_transitions(&["second".into()]).len())
+}

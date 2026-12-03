@@ -532,6 +532,8 @@ impl Vigil {
         let items = self.live_items(now);
         let candidates: Vec<&OpenItem> = items.iter().filter(|item| covered.contains(&item.watch)).collect();
         let calls = self.verdicts(&items, &candidates, now);
+        #[cfg(test)]
+        tests::r2_after_verdicts();
         if calls.is_empty() && !self.store.root().join(VERDICTS_FILE).exists() {
             return Vec::new();
         }

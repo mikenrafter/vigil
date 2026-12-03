@@ -716,7 +716,10 @@ impl UsageStore {
     /// refresh committed between the two cannot mix samples [module review
     /// S8; usage::forecast::tests::a_verdict_reads_usage_state_once].
     pub(crate) fn snapshot(&self) -> UsageSnapshot {
-        UsageSnapshot { state: self.load(), unpublished: self.load_unpublished() }
+        let state = self.load();
+        #[cfg(test)]
+        tests::r2_after_state_read();
+        UsageSnapshot { state, unpublished: self.load_unpublished() }
     }
 
     /// The window's latest sample, or why there is none to show: no sample,
