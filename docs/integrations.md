@@ -58,16 +58,19 @@ the `env` of the MCP server entry.
 provider usage at most once every 240 s across all vigil processes, and
 stores the latest samples in `<root>/usage-state.json`:
 
-- Claude, when `$HOME/.claude/.credentials.json` exists: the OAuth usage
-  endpoint through `curl`. The token goes to curl on stdin, never on its
-  command line.
+- Claude, when `$HOME/.claude/.credentials.json` holds an OAuth access
+  token: the OAuth usage endpoint through `curl`. The token goes to curl on
+  stdin, never on its command line. When `$HOME/.claude` exists but has no
+  usable token, vigil does not poll Claude, and `vigil usage` and advice show
+  Claude as `unknown` with the reason.
 - Codex, when `codex` is on `PATH`: one `codex app-server` exchange.
 - Gemini, when `agy` is on `PATH`: `agy --print /usage`.
 
 Each probe gets 10 s. `vigil usage` (or `--json`) prints each window's quota
 left and reset time in UTC. Advice shows the same lines. Neither one polls.
 After a failed poll a window reads `unknown` with the error, never the older
-number.
+number. A window that a successful poll no longer reports reads `unknown` at
+once.
 
 A main-session ("orchestrator") call checks every 4 minutes whether the
 Claude account is spending usage credits. It reads the stored Claude windows:
