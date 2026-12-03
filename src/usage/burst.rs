@@ -91,6 +91,8 @@ pub(crate) fn estimate_burst(
         (Some(short), Some(_)) => Some(short),
         (short, whole) => short.or(whole),
     }
+    // tq-mutant M-161 wrong-constant assumes=A-61 killed-by=over_attribution_cannot_consume_live_burn
+    // | .map(|rate| rate);
     .map(|rate| rate.max(0.0));
     let factor = prior_background.map(|prior| decay_factor(prior.at, latest.at, half_life.unwrap_or(DEFAULT_HALF_LIFE)));
     let decayed = prior_background.zip(factor).map(|(prior, factor)| prior.pct_per_hour * factor);

@@ -156,7 +156,7 @@ fn exhaustion(instance: &[WindowSample], rate: f32) -> Option<Timestamp> {
     // filters on the block reset; exhaustion_must_precede_the_reset].
     // ↳ CLAIM(before-reset)
     match first.resets_at {
-        // tq-mutant M-106 boundary assumes=A-06 killed-by=exhaustion_must_precede_the_reset
+        // tq-mutant M-106 boundary assumes=A-06 killed-by=exhaustion_must_precede_the_reset,adjusted_exhaustion_must_strictly_precede_reset
         // | Some(reset) if projected > reset => None,
         Some(reset) if projected >= reset => None,
         _ => Some(projected),

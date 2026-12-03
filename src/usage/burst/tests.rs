@@ -169,3 +169,6 @@ fn decay_scales_only_background_and_carries_an_interval() {
         );
     }
 }
+
+#[path = "burst_holdouts.rs"]
+mod burst_holdouts;
