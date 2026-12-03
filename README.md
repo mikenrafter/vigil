@@ -114,11 +114,10 @@ vigil uses these only when they are installed. [docs/integrations.md](docs/integ
 
 ### Claude context thresholds
 
-For Claude Code models with a `[1m]` suffix, Vigil reports a notice at 400,000
-context tokens and advises at 500,000. For other Claude Code models, set the
-tiers you want in `$XDG_CONFIG_HOME/vigil/context.toml` (default
-`~/.config/vigil/context.toml`). The section uses the exact model name from
-`vigil usage --json`:
+Vigil reports a notice at 400,000 context tokens and advises at 500,000 in
+Claude Code. Set lower tiers for a short-context model in
+`$XDG_CONFIG_HOME/vigil/context.toml` (default `~/.config/vigil/context.toml`).
+Use the exact model name from `vigil usage --json`.
 
 ```toml
 [claude."claude-haiku-5-5"]

@@ -20,7 +20,7 @@ const CODEX: &str = "00000000-0000-4000-8000-000000000002";
 const OTHER_CODEX: &str = "00000000-0000-4000-8000-000000000004";
 const NEON: &str = "00000000-0000-4000-8000-000000000003";
 const AGENT: &str = "abc123def456";
-const CLAUDE_MODEL: &str = "claude-opus-4-6[1m]";
+const CLAUDE_MODEL: &str = "claude-opus-5-5";
 
 struct ContextRig {
     sandbox: Sandbox,
@@ -793,7 +793,7 @@ fn a_model_override_changes_only_that_models_thresholds() {
         &sibling,
         json!({
             "type": "assistant", "isSidechain": true, "timestamp": rig.stamp(2),
-            "message": {"model": "claude-sonnet-4-6[1m]", "usage": {"input_tokens": 101000}}
+            "message": {"model": "claude-haiku-5-5", "usage": {"input_tokens": 101000}}
         }),
     );
     rig.add_run("other-model", "other");
@@ -1197,6 +1197,7 @@ fn t3_task_prefixes_detect_distinct_bindings_and_prefer_full_ids() {
 #[test]
 fn real_claude_model_name_gets_the_default_tiers() {
     // Claude Code records the API model ID even in a 1M-context session.
+    // catches: M-281 suppress the defaults for the bare API model ID.
     let rig = ContextRig::claude();
     rig.hold();
     append_record(
@@ -1217,6 +1218,7 @@ fn real_claude_model_name_gets_the_default_tiers() {
 
 #[test]
 fn claude_short_context_model_can_set_a_lower_threshold() {
+    // catches: M-285 ignore the configured notice threshold.
     let rig = ContextRig::claude();
     rig.hold();
     append_record(

@@ -625,12 +625,9 @@ impl ContextReader {
 fn tiers_of(measured: &Measured, overrides: &Overrides) -> Tiers {
     // CLAIM(context-antigravity-harness): every Antigravity session, whatever its model, gets the 100k fresh-agent tier and the 240 s cache clock; Claude's tiers apply only in Claude Code [spec ruling 1; usage_context_e2e a_claude_model_on_antigravity_gets_the_fresh_agent_rule_not_the_claude_tiers, neon_uses_latest_db_context_and_names_the_fresh_agent_rule]
     let defaults = match measured.harness {
-        // tq-mutant M-281 condition assumes=A-181 replaces=4 killed-by=claude_short_context_models_require_an_explicit_threshold
-        // | Harness::Claude => Tiers { notice: Some(CLAUDE_NOTICE_TOKENS), advise: Some(CLAUDE_ADVISE_TOKENS) },
-        Harness::Claude if measured.model.as_deref().is_some_and(|model| model.ends_with("[1m]")) => {
-            Tiers { notice: Some(CLAUDE_NOTICE_TOKENS), advise: Some(CLAUDE_ADVISE_TOKENS) }
-        }
-        Harness::Claude => Tiers::default(),
+        // tq-mutant M-281 condition assumes=A-181 killed-by=real_claude_model_name_gets_the_default_tiers
+        // | Harness::Claude => Tiers::default(),
+        Harness::Claude => Tiers { notice: Some(CLAUDE_NOTICE_TOKENS), advise: Some(CLAUDE_ADVISE_TOKENS) },
         // CLAIM(context-codex-window): Codex advises at 80% of the session's recorded model window, with no tier when no window is recorded [slice 7 contract "Thresholds"; usage_context_e2e codex_uses_last_token_count_and_each_recorded_context_window]
         // ↳ CLAIM(context-codex-window)
         // tq-mutant M-222 wrong-constant assumes=A-122 replaces=1 killed-by=codex_uses_last_token_count_and_each_recorded_context_window
@@ -642,6 +639,8 @@ fn tiers_of(measured: &Measured, overrides: &Overrides) -> Tiers {
         Harness::Antigravity => Tiers { notice: None, advise: Some(ANTIGRAVITY_ADVISE_TOKENS) },
     };
     match tier_override(measured, overrides) {
+        // tq-mutant M-285 drop-effect assumes=A-185 killed-by=claude_short_context_model_can_set_a_lower_threshold
+        // | Some(tiers) => Tiers { notice: defaults.notice, advise: tiers.advise.or(defaults.advise) },
         Some(tiers) => Tiers { notice: tiers.notice.or(defaults.notice), advise: tiers.advise.or(defaults.advise) },
         None => defaults,
     }
@@ -1127,7 +1126,7 @@ mod tests {
         let id = "context-wait";
         write_transcript(&projects, "project", id, &[json!({
             "type": "assistant", "timestamp": at,
-            "message": {"model": "claude-opus-4-6[1m]", "usage": {"input_tokens": 401000}},
+            "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 401000}},
         }).to_string()]);
         let config = crate::config::Config { claude_projects_dir: Some(projects), ..default_config() };
         let vigil = Vigil::new(env.root(), clock, env.judge.clone(), config)
