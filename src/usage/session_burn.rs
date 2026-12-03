@@ -159,19 +159,31 @@ fn live_transcripts(root: &Path, provider: Provider, holds: &[SessionHold<'_>], 
     live.into_iter().map(|(_, session_id, path)| (session_id, path)).collect()
 }
 
-/// R9 liveness: a transcript written in the last five minutes, or an open hold
-/// still younger than its P80. An open hold past its P80 (or with no P80) on a
-/// quiet transcript is a crashed or forgotten agent and does not count.
+/// R9 liveness. A session with no hold item is live while its transcript was
+/// written in the last five minutes. A session whose hold items are all closed
+/// is not live, however recent its transcript. A session with an open hold is
+/// live while its transcript is recent or the hold is younger than its P80; an
+/// open hold past its P80 (or with no P80) on a quiet transcript is a crashed
+/// or forgotten agent and does not count.
 fn is_live(written_s_ago: i64, session_id: &str, holds: &[SessionHold<'_>], now: Timestamp) -> bool {
-    // CLAIM(transcript-activity): a transcript written in the last five minutes makes its session live, hold or not [spec R3, R9; session_burn::tests::lookback_and_recent_activity_use_separate_clocks]
+    // CLAIM(transcript-activity): a transcript written in the last five minutes makes its session live unless all its hold items are closed [spec R3, R9; session_burn::tests::lookback_and_recent_activity_use_separate_clocks]
     // ↳ CLAIM(transcript-activity)
     // tq-mutant M-137 constant-result assumes=A-37 killed-by=lookback_and_recent_activity_use_separate_clocks
     // | let recently_written = true;
     let recently_written = written_s_ago <= ACTIVE_WRITE_S;
-    // CLAIM(quiet-open-session): a quiet session counts only while an open hold on it is younger than its P80 [spec R9; session_burn::tests::lookback_and_recent_activity_use_separate_clocks, session_burn::tests::an_open_hold_past_its_p80_does_not_keep_a_quiet_session_live]
+    let has_items = holds.iter().any(|hold| hold.session_id == session_id);
     // tq-mutant M-142 skip-branch assumes=A-42 killed-by=ended_hold_cannot_extend_quiet_session_liveness
-    // | let held_within_p80 = holds.iter().filter(|hold| hold.session_id == session_id).any(|hold| {
-    let held_within_p80 = holds.iter().filter(|hold| hold.session_id == session_id && hold.ended_at.is_none()).any(|hold| {
+    // | let open: Vec<&SessionHold<'_>> = holds.iter().filter(|hold| hold.session_id == session_id).collect();
+    let open: Vec<&SessionHold<'_>> = holds.iter().filter(|hold| hold.session_id == session_id && hold.ended_at.is_none()).collect();
+    // CLAIM(closed-hold-ends-liveness): when every hold item on a session is closed, the session leaves the live set at once, overriding the five-minute transcript window, so an ended agent leaves the forecast within one poll [spec R3 floor, liveness override 07:0xZ; session_burn::tests::a_closed_hold_ends_liveness_despite_a_recent_transcript]
+    // ↳ CLAIM(closed-hold-ends-liveness)
+    // tq-mutant M-159 skip-branch assumes=A-59 killed-by=a_closed_hold_ends_liveness_despite_a_recent_transcript
+    // | if open.is_empty() { return recently_written; }
+    if open.is_empty() {
+        return recently_written && !has_items;
+    }
+    // CLAIM(quiet-open-session): a quiet session counts only while an open hold on it is younger than its P80 [spec R9; session_burn::tests::lookback_and_recent_activity_use_separate_clocks, session_burn::tests::an_open_hold_past_its_p80_does_not_keep_a_quiet_session_live]
+    let held_within_p80 = open.iter().any(|hold| {
         let p80_s = hold.p80_s.map_or(0, |p80_s| i64::try_from(p80_s).unwrap_or(i64::MAX));
         // ↳ CLAIM(quiet-open-session)
         // tq-mutant M-140 wrong-constant assumes=A-40 killed-by=an_open_hold_past_its_p80_does_not_keep_a_quiet_session_live

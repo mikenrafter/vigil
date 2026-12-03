@@ -250,5 +250,33 @@ fn an_open_hold_past_its_p80_does_not_keep_a_quiet_session_live() {
     assert_eq!((result.sessions, result.background_pct_per_hour), (vec![], 16.0));
 }
 
+#[test]
+fn a_closed_hold_ends_liveness_despite_a_recent_transcript() {
+    // why: R3 floor. An agent that closed its hold has ended, so its burn must
+    //      leave the live sum at the next poll, not five minutes later when
+    //      its transcript goes quiet. Without a hold, a recent write is the
+    //      only evidence; with an open hold, R9's either-or still applies.
+    // proves: CLAIM(closed-hold-ends-liveness), CLAIM(transcript-activity)
+    // catches: M-159 let a recent transcript keep a session live after its only hold item closed.
+    // reaches: when three recently written sessions have a closed hold, no hold, and an open hold past its P80, then only the closed one contributes nothing.
+    let dir = tempfile::tempdir().unwrap();
+    let now = now();
+    for (id, tokens) in [(ALPHA, 50), (BETA, 100), (GAMMA, 25)] {
+        claude_transcript(dir.path(), id, now.minus_secs(60), &[
+            claude_usage(id, now.minus_secs(60), json!({"input_tokens": tokens})),
+        ]);
+    }
+    let holds = [
+        SessionHold { session_id: ALPHA, added_at: now.minus_secs(300), p80_s: Some(900), ended_at: Some(now.minus_secs(30)) },
+        SessionHold { session_id: GAMMA, added_at: now.minus_secs(700), p80_s: Some(600), ended_at: None },
+    ];
+
+    let result = attribute_sessions(dir.path(), burn_window(Provider::Claude), &holds, now);
+    assert_eq!(
+        (result.sessions, result.background_pct_per_hour),
+        (vec![burn(BETA, 400, 4.0, 0.25), burn(GAMMA, 100, 1.0, 0.0625)], 11.0),
+    );
+}
+
 #[path = "session_burn_holdouts.rs"]
 mod session_burn_holdouts;
