@@ -537,6 +537,19 @@ impl Vigil {
         {
             return Vec::new();
         }
+        // tq-mutant M-252 order assumes=A-152 replaces=11 killed-by=r2_delayed_pass_cannot_overwrite_a_newer_verdict
+        // | let inputs = || {
+        // |     let now = self.clock.now();
+        // |     let watches = self.store.list().ok()?;
+        // |     let items = open_items(&watches, now);
+        // |     let usage = self.usage_snapshot();
+        // |     Some((now, items, usage))
+        // | };
+        // | let stale = inputs();
+        // | #[cfg(test)]
+        // | tests::r2_after_verdicts();
+        // | let pass = |next: &mut BTreeMap<String, Verdict>| {
+        // |     let (now, items, usage) = stale?;
         let inputs = || {
             let now = self.clock.now();
             let watches = self.store.list().ok()?;
@@ -544,12 +557,6 @@ impl Vigil {
             let usage = self.usage_snapshot();
             Some((now, items, usage))
         };
-        // tq-mutant M-252 order assumes=A-152 replaces=4 killed-by=r2_delayed_pass_cannot_overwrite_a_newer_verdict
-        // | let stale = inputs();
-        // | #[cfg(test)]
-        // | tests::r2_after_verdicts();
-        // | let pass = |next: &mut BTreeMap<String, Verdict>| {
-        // | let (now, items, usage) = stale?;
         #[cfg(test)]
         tests::r2_after_verdicts();
         let pass = |next: &mut BTreeMap<String, Verdict>| {
