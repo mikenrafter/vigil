@@ -472,31 +472,8 @@ impl FakeQex {
         for sub in ["jobs", "alias", "removed", "ambiguous", "list", "bin"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
-        let script = format!(
-            r#"#!/bin/sh
-d='{d}'
-echo "$*" >> "$d/calls.log"
-case "$1" in
-  status)
-    ref="$2"
-    id="$ref"
-    if [ -f "$d/alias/$ref" ]; then id=$(cat "$d/alias/$ref"); fi
-    if [ -f "$d/jobs/$id" ]; then cat "$d/jobs/$id"
-    elif [ -f "$d/removed/$id" ]; then cat "$d/removed/$id" >&2; exit 127
-    elif [ -f "$d/ambiguous/$ref" ]; then cat "$d/ambiguous/$ref" >&2; exit 127
-    else echo "qex: there is no job or pipeline with the id or the name \`$ref\`" >&2; exit 127; fi ;;
-  list)
-    key=$(printf '%s' "$*" | tr -c 'A-Za-z0-9.-' '_')
-    if [ -f "$d/list/$key" ]; then cat "$d/list/$key"; else echo "fake qex: unexpected $*" >&2; exit 2; fi ;;
-  *) echo "fake qex: unexpected $*" >&2; exit 2 ;;
-esac
-"#,
-            d = dir.display()
-        );
-        let bin = dir.join("bin/qex");
-        std::fs::write(&bin, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qex/qex");
+        std::os::unix::fs::symlink(fixture, dir.join("bin/qex")).unwrap();
         FakeQex { dir }
     }
     /// Job `id` is in `state`: `qex status id` prints the real record shape.

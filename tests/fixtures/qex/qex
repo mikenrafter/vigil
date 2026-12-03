@@ -1,0 +1,17 @@
+#!/bin/sh
+d="${0%/*}/.."
+echo "$*" >> "$d/calls.log"
+case "$1" in
+  status)
+    ref="$2"
+    id="$ref"
+    if [ -f "$d/alias/$ref" ]; then id=$(cat "$d/alias/$ref"); fi
+    if [ -f "$d/jobs/$id" ]; then cat "$d/jobs/$id"
+    elif [ -f "$d/removed/$id" ]; then cat "$d/removed/$id" >&2; exit 127
+    elif [ -f "$d/ambiguous/$ref" ]; then cat "$d/ambiguous/$ref" >&2; exit 127
+    else echo "qex: there is no job or pipeline with the id or the name \`$ref\`" >&2; exit 127; fi ;;
+  list)
+    key=$(printf '%s' "$*" | tr -c 'A-Za-z0-9.-' '_')
+    if [ -f "$d/list/$key" ]; then cat "$d/list/$key"; else echo "fake qex: unexpected $*" >&2; exit 2; fi ;;
+  *) echo "fake qex: unexpected $*" >&2; exit 2 ;;
+esac

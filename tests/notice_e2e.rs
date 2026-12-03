@@ -294,7 +294,7 @@ fn codex_payload_distinguishes_threads_above_a_shared_ancestor() {
     run(&sandbox, &["create", &json!({"id":"w", "inputs":[{"kind":"file","path":input}], "fire":"change"}).to_string()]);
     std::fs::write(&input, "new").unwrap();
     let harness = sandbox.cwd().join("codex");
-    std::fs::copy("/bin/sh", &harness).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", &harness).unwrap();
     let output = std::process::Command::new(&harness)
         .args(["-c", r#"printf '%s' '{"session_id":"payload-only"}' | "$VIGIL" --root "$ROOT" notices --from-hook
 "$VIGIL" --root "$ROOT" keepalive w"#])
@@ -603,7 +603,7 @@ fn codex_outside_t3_two_threads_on_one_app_server_each_get_notices_once() {
     let sandbox = Sandbox::new();
     add(&sandbox, "neon", "m");
     let harness = sandbox.cwd().join("codex");
-    std::fs::copy("/bin/sh", &harness).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", &harness).unwrap();
     let script = r#"
 printf 'A1=%s\n' "$(printf '%s' '{"session_id":"hook-a"}' | CODEX_SESSION_ID=shared-server CODEX_THREAD_ID=codex-a "$VIGIL" --root "$ROOT" notices --from-hook)"
 printf 'A2=%s\n' "$(CODEX_SESSION_ID=shared-server CODEX_THREAD_ID=codex-a "$VIGIL" --root "$ROOT" notices)"
