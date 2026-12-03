@@ -312,12 +312,13 @@ impl Vigil {
             let now = self.clock.now();
             let account = Account { provider, id: DEFAULT_ACCOUNT };
             // ↳ CLAIM(account-poll-cadence)
-            // tq-mutant M-171 skip-branch assumes=A-71 killed-by=keepalive_polls_gemini_only_while_a_hold_is_live_and_reuses_the_poll,keepalive_announces_the_third_failed_poll_once_across_processes
-            // | let notice: std::io::Result<Option<String>> = { let _ = (&usage, account, self.usage_probes.probe(provider, now, timeout).await); Ok(None) };
+            // tq-mutant M-171 skip-branch assumes=A-71 replaces=1 killed-by=keepalive_polls_gemini_only_while_a_hold_is_live_and_reuses_the_poll,keepalive_announces_the_third_failed_poll_once_across_processes
+            // | let _ = self.usage_probes.probe(provider, now, timeout).await;
+            // | let notice = usage.refresh(account, now, || self.usage_probes.probe(provider, now, timeout)).await;
             let notice = usage.refresh(account, now, || self.usage_probes.probe(provider, now, timeout)).await;
             // ↳ CLAIM(probe-outage-delivery)
             // tq-mutant M-207 drop-effect assumes=A-107 killed-by=keepalive_announces_the_third_failed_poll_once_across_processes
-            // | let _ = notice; let notice: std::io::Result<Option<String>> = Ok(None);
+            // | if let Ok(Some(line)) = notice.map(|_| None::<String>) {
             if let Ok(Some(line)) = notice {
                 let head = format!("{} {DEFAULT_ACCOUNT}", serde_json::to_value(provider).ok().and_then(|name| name.as_str().map(str::to_owned)).unwrap_or_default());
                 notices.push(Advice {

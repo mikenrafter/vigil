@@ -176,11 +176,11 @@ fn is_live(written_s_ago: i64, session_id: &str, holds: &[SessionHold<'_>], now:
     let open: Vec<&SessionHold<'_>> = holds.iter().filter(|hold| hold.session_id == session_id && hold.ended_at.is_none()).collect();
     // CLAIM(holds-only-live-burn): only an open hold item makes a session live; a session without one, or whose items are all closed, stays in the background however recent its transcript, so an ended agent leaves the forecast within one poll [spec UWT-10, R3 floor; session_burn::tests::a_recent_transcript_without_an_open_item_does_not_add_live_burn, session_burn::tests::a_closed_hold_ends_liveness_despite_a_recent_transcript]
     // ↳ CLAIM(holds-only-live-burn)
-    // tq-mutant M-209 wrong-fallback assumes=A-109 replaces=3 killed-by=a_recent_transcript_without_an_open_item_does_not_add_live_burn
+    // tq-mutant M-209 wrong-fallback assumes=A-109 replaces=5 killed-by=a_recent_transcript_without_an_open_item_does_not_add_live_burn
     // | if open.is_empty() { return recently_written && !holds.iter().any(|hold| hold.session_id == session_id); }
-    // tq-mutant M-159 skip-branch assumes=A-59 replaces=3 killed-by=a_closed_hold_ends_liveness_despite_a_recent_transcript
-    // | if open.is_empty() { return recently_written; }
     if open.is_empty() {
+        // tq-mutant M-159 wrong-fallback assumes=A-59 killed-by=a_closed_hold_ends_liveness_despite_a_recent_transcript
+        // | return recently_written;
         return false;
     }
     // CLAIM(quiet-open-session): a quiet session counts only while an open hold on it is younger than its P80 [spec R9; session_burn::tests::lookback_and_recent_activity_use_separate_clocks, session_burn::tests::an_open_hold_past_its_p80_does_not_keep_a_quiet_session_live]
