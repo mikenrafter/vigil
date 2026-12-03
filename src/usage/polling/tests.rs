@@ -723,3 +723,79 @@ fn r2_recovery_cannot_unmask_a_pre_failure_snapshot() {
     assert!(unknown_or_recovered);
     assert!(matches!(&store.rows(now)[0].reading, Reading::Known(sample) if sample.used_pct == 82.0));
 }
+
+#[tokio::test]
+// tq: allow guarded-assert The re-executed reader checks the TTL, and the parent requires its successful exit.
+// why: if the state path refuses both writes, only the process that tried them knows why the quota is unknown.
+// catches: M-259 suppress the state-write advisory; M-117 treat cached quota as current past its TTL.
+// reaches: when both writes to a readable state path fail, then the writer warns and a fresh reader still obeys the TTL.
+async fn r3_unwritable_state_warns_the_writer_and_bounds_other_readers() {
+    let first = spec_instant();
+    if let Some(root) = std::env::var_os("VIGIL_USAGE_TEST_OBSERVER_ROOT") {
+        let reader = UsageStore::new(Store::new(Path::new(&root)));
+        let observe = |age| used(reader.read(ACCOUNT, &SHORT, first.plus_secs(age)));
+        assert_eq!(observe(480), Ok(55.0));
+        assert!(matches!(observe(481), Err(reason) if reason.contains("cache lifetime")));
+        return;
+    }
+    let env = environment();
+    active(&env).await;
+    let root = env.root();
+    let path = root.join("usage-state.json");
+    let reset = first.plus_secs(18_000);
+    let store = Store::new(&root);
+    UsageStore::new(store.clone())
+        .refresh(ACCOUNT, first, || ready(payload(SHORT, first, 55.0, reset)))
+        .await.unwrap();
+
+    let faults = FaultPlan::parse("credit@rename:13:all:usage-state.json").unwrap();
+    let failures = env.vigil.usage_unpublished.clone();
+    let writer = UsageStore::with_failures(store.clone().with_faults(faults.clone()), failures.clone());
+    let due = first.plus_secs(AFTER_POLL);
+    assert!(writer.refresh(ACCOUNT, due, || ready(Err("provider refused the poll".into()))).await.is_err());
+    assert_eq!(faults.injected(crate::fault::WriteKind::CreditState, crate::fault::Stage::Rename), 2);
+
+    let module = module_path!().strip_prefix("vigil::").unwrap();
+    let mut observer = tokio::process::Command::new(std::env::current_exe().unwrap());
+    observer.args(["--exact", &format!("{module}::r3_unwritable_state_warns_the_writer_and_bounds_other_readers")])
+        .env("VIGIL_USAGE_TEST_OBSERVER_ROOT", &root)
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(6), observer.output()).await.unwrap().unwrap();
+    assert!(output.status.success(), "observer failed: {}", String::from_utf8_lossy(&output.stdout));
+    assert!(matches!(writer.read(ACCOUNT, &SHORT, due), Reading::Unknown(_)));
+
+    let warning = || env.vigil.usage_advice().into_iter().find(|row| row.id == "usage-state-unwritable");
+    let message = warning().map(|row| (row.kind, row.message));
+    assert!(matches!(&message, Some((crate::advisory_eval::AdviceKind::Unavailable, message)) if message.contains(path.to_str().unwrap())), "expected the writer to warn about {}: {message:?}", path.display());
+
+    UsageStore::with_failures(store, failures)
+        .refresh(ACCOUNT, first.plus_secs(480), || ready(payload(SHORT, first.plus_secs(480), 60.0, reset)))
+        .await.unwrap();
+    assert!(warning().is_none(), "a successful publication clears the warning");
+}
+
+#[tokio::test]
+// why: an undecodable snapshot must not reopen polling before the local attempt's interval expires.
+// catches: M-260 discard the local attempt when the usage file is unreadable.
+// reaches: when an unreadable destination prevents publication, then both scheduling and polling honor the local attempt.
+async fn r3_unreadable_state_keeps_local_poll_cadence() {
+    let env = environment();
+    active(&env).await;
+    let root = env.root();
+    fs::create_dir(root.join("usage-state.json")).unwrap();
+    let usage = UsageStore::new(Store::new(&root));
+    let first = spec_instant();
+    let calls = Cell::new(0);
+    let probe = || {
+        calls.set(calls.get() + 1);
+        ready(Err("provider refused the poll".into()))
+    };
+
+    assert!(usage.refresh(ACCOUNT, first, probe).await.is_err());
+    let early = first.plus_secs(1);
+    let due = first.plus_secs(AFTER_POLL);
+    let scheduled = usage.next_due(std::iter::once(ACCOUNT), early);
+    let skipped = usage.refresh(ACCOUNT, early, probe).await.ok();
+    let retried = usage.refresh(ACCOUNT, due, probe).await.is_err();
+    assert_eq!((scheduled, skipped, retried, calls.get()), (Some(due), Some(None), true, 2));
+}
