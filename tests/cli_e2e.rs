@@ -1421,30 +1421,16 @@ fn two_real_processes_race_for_one_credit_change_and_the_lock_covers_hook_and_st
     //      the state file still says off. A lock released after the hook but
     //      before the state update would show here as a free lock and, a moment
     //      later, as a second hook run by B. B announces actual contention
-    //      through a checkpoint and stays parked until its deadline is made
-    //      past. No sleeps or wall-clock race decide either observation.
+    //      through a checkpoint. The test holds B's watch lock from before
+    //      spawn until it sets B's deadline to the past, so B's first tick
+    //      cannot load a stale deadline.
     //      At the end exactly one process reports the change, B expires with
     //      no events, the hook ran once, and the file says on.
     // proves: CLAIM(N1), CLAIM(S9)
     let sandbox = auto_sandbox(false);
     seed_claude_usage(&sandbox, 100.0);
     assert!(create_with(&sandbox, "a", serde_json::json!({})).status.success());
-    let read_gate = ProcessBarrier::new(&sandbox, "read-release");
-    let arm_read = sandbox.input("arm-read");
-    let read_script = sandbox.input("read.sh");
-    vigil::testing::write_script(
-        &read_script,
-        &format!(
-            "if [ -e '{}' ]; then : > '{}.waiting'; while [ ! -e '{}' ]; do sleep 0.01; done; fi\necho stable",
-            arm_read.display(),
-            read_gate.0.display(),
-            read_gate.0.display(),
-        ),
-    );
-    assert!(create_with(&sandbox, "b", serde_json::json!({
-        "inputs": [{"kind": "cmd", "argv": ["sh", read_script], "timeout_s": 19}],
-    })).status.success());
-    std::fs::write(arm_read, "").unwrap();
+    assert!(create_with(&sandbox, "b", serde_json::json!({})).status.success());
     // These are two main-session watches. The peer pilot exempts confirmed
     // watches, so name them as own even though this credit fixture disables
     // the token challenge. Keep the credit-lock assertions independent of
@@ -1489,8 +1475,9 @@ fn two_real_processes_race_for_one_credit_change_and_the_lock_covers_hook_and_st
     let mut a = spawn("a");
     hook_gate.wait();
     assert!(credit_lock_is_held(&sandbox.state_root()), "credit.lock must be held while the hook runs");
+    let store = vigil::Store::new(sandbox.state_root());
+    let watch_lock = store.lock_watch(&vigil::WatchId::parse("b").unwrap()).unwrap();
     let mut b = spawn("b");
-    read_gate.wait();
     contender.wait();
     assert_eq!(lines_of(&log), 1, "B must wait for the lock, not run its own hook");
     assert!(matches!(b.try_wait(), Ok(None)), "B is still waiting for the lock");
@@ -1503,12 +1490,12 @@ fn two_real_processes_race_for_one_credit_change_and_the_lock_covers_hook_and_st
     assert_eq!(lines_of(&log), 1, "B must not run the hook while A has not recorded the change");
     assert!(matches!(a.try_wait(), Ok(None)) && matches!(b.try_wait(), Ok(None)), "both are parked, A at the commit, B at the lock");
 
-    // The input barrier proves B loaded the original deadline before this
-    // fixture write. Releasing it lets that stale tick overwrite the deadline.
+    // B is parked on credit.lock. Set the deadline under the watch lock so
+    // B's first tick reads it after release and expires without sensing.
     let mut watch_b = sandbox.watch_file("b").unwrap();
     watch_b["deadline_at"] = serde_json::json!("2000-01-01T00:00:00Z");
     vigil::store::write_atomic(&sandbox.state_root().join("watches/b.json"), &watch_b).unwrap();
-    read_gate.release();
+    drop(watch_lock);
     commit.release();
     contender.release();
     let (out_a, out_b) = (finish_within(a, Duration::from_secs(15)), finish_within(b, Duration::from_secs(20)));
