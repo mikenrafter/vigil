@@ -806,3 +806,15 @@ async fn an_unsaved_refresh_unlinks_the_previous_usage_snapshot() {
         (false, Err("no sample".into())),
     );
 }
+
+#[test]
+fn claude_prefers_numeric_precise_utilization_and_falls_back_to_rounded() {
+    // why: integer utilization loses the fractional change used by the burn estimator.
+    // catches: M-280 always take the rounded field.
+    // The seven-day pair comes from the tier-2 live read. The nonnumeric five-hour field tests fallback.
+    let body = r#"{"seven_day":{"utilization":86.0,"utilization_precise":85.4},"five_hour":{"utilization":6.0,"utilization_precise":"unavailable"}}"#;
+    assert_eq!(
+        window_values(decode(Provider::Claude, body, spec_instant())),
+        Ok(vec![(300, 6.0, None), (10_080, 85.4, None)]),
+    );
+}

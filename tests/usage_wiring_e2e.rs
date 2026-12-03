@@ -337,3 +337,19 @@ fn credit_falls_back_to_transcripts_after_an_unsaved_refresh() {
     assert_eq!((credit["source"].as_str(), credit["on_credits"].as_bool()),
         (Some("transcripts"), Some(true)), "{envelope}");
 }
+
+#[test]
+fn keepalive_skips_entry_poll_for_a_previously_fired_watch() {
+    // why: a return that is ready before admission should never wait for a provider.
+    // catches: M-279 unconditionally refresh usage before sensing.
+    let rig = Rig::new();
+    let fired = rig.tick("already-fired", &[]);
+    write_script(&rig.bin.join("agy"), include_str!("fixtures/usage_wiring/agy.sh"));
+    rig.hold();
+    let again = stdout_json(&rig.run(&["keepalive", "already-fired", "--max-s", "30"]));
+    let before_pending = rig.calls();
+    rig.tick("still-pending", &[]);
+
+    assert_eq!((fired["status"].as_str(), again["status"].as_str(), before_pending, rig.calls()),
+        (Some("fired"), Some("fired"), vec![], vec!["agy".to_owned()]));
+}

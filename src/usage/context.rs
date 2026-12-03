@@ -1059,3 +1059,51 @@ fn parse_overrides(text: &str) -> Result<Overrides, String> {
     }
     Ok(overrides)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        cache::AgentEnv,
+        hold::HoldRequest,
+        keepalive::KeepaliveRequest,
+        testing::{Env, ManualClock, change_request, default_config, spec_instant, write_transcript},
+    };
+    use std::{fs, sync::Arc};
+
+    #[tokio::test]
+    async fn a_context_ledger_wait_releases_the_async_worker() {
+        // why: a blocking retry prevents even the task that can release the
+        // ledger lock from running on a single async worker.
+        // catches: M-282 wait on the ledger directly on the async worker.
+        let at = spec_instant();
+        let clock = Arc::new(ManualClock::new(at));
+        let env = Env::with_clock(clock.clone());
+        let projects = env.dir.path().join("projects");
+        let id = "context-wait";
+        write_transcript(&projects, "project", id, &[json!({
+            "type": "assistant", "timestamp": at,
+            "message": {"model": "claude-opus-4-6[1m]", "usage": {"input_tokens": 401000}},
+        }).to_string()]);
+        let config = crate::config::Config { claude_projects_dir: Some(projects), ..default_config() };
+        let vigil = Vigil::new(env.root(), clock, env.judge.clone(), config)
+            .with_agent_env(AgentEnv { claude_session_id: Some(id.into()), ..AgentEnv::default() });
+        vigil.hold(HoldRequest { orchestrator: Some(false), ..HoldRequest::default() }).await.unwrap();
+        let path = env.dir.path().join("input");
+        fs::write(&path, "before").unwrap();
+        let watch = vigil.create(change_request("wake", &path, 20)).await.unwrap().watch_id;
+        fs::write(path, "after").unwrap();
+        let lock = fs::File::create(env.root().join(format!("{CROSSINGS_FILE}.lock"))).unwrap();
+        lock.lock().unwrap();
+
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            lock.unlock().unwrap();
+        };
+        let (envelope, ()) = tokio::join!(vigil.keepalive(KeepaliveRequest {
+            watch_id: Some(watch), ..KeepaliveRequest::default()
+        }), release);
+        let ids: Vec<_> = envelope.unwrap().advice.unwrap_or_default().into_iter().map(|row| row.id).collect();
+        assert_eq!(ids, ["context-context-wait:notice"]);
+    }
+}

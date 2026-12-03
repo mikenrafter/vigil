@@ -394,3 +394,25 @@ async fn the_server_instructions_mention_advice() {
     assert!(instructions.chars().count() < 512, "{} chars", instructions.chars().count());
     client.cancel().await.unwrap();
 }
+
+#[test]
+fn advice_warns_when_a_legacy_usage_probe_is_still_configured() {
+    // why: a legacy usage advisory can carry older numbers next to live provider rows.
+    // catches: M-283 evaluate legacy advisories without the migration warning.
+    let rig = Rig::new(100.0);
+    let probe = rig.sandbox.dir.path().join("bin/usage-budget-probe");
+    vigil::testing::write_script(&probe, "printf '{\"pct_left\":45}\\n'");
+    std::fs::create_dir_all(rig.advisories.parent().unwrap()).unwrap();
+    std::fs::write(&rig.advisories, format!(r#"
+[advisories.legacy]
+probe = {{ kind = "cmd", argv = ["sh", "{}"] }}
+extract = {{ json = "pct_left", name = "pct" }}
+condition = "pct < 15"
+message_when_true = "Legacy low"
+message_when_false = "Legacy {{pct}}"
+"#, probe.display())).unwrap();
+    let advice = rig.advice_json();
+    let entries: Vec<_> = advice["advice"].as_array().unwrap().iter()
+        .map(|entry| (entry["id"].as_str(), entry["value"].as_f64())).collect();
+    assert_eq!(entries, [(Some("legacy"), Some(45.0)), (Some("usage-legacy-advisories"), None)]);
+}

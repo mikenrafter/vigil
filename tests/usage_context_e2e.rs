@@ -1193,3 +1193,24 @@ fn t3_task_prefixes_detect_distinct_bindings_and_prefer_full_ids() {
         "{report}"
     );
 }
+
+#[test]
+fn claude_short_context_models_require_an_explicit_threshold() {
+    // why: 400k and 500k defaults only describe 1M Claude models.
+    // catches: M-281 apply the 1M defaults to every Claude model.
+    let rig = ContextRig::claude();
+    rig.hold();
+    // Oversized input discriminates a disabled tier from an unreachable default.
+    append_record(&rig.claude_path(), json!({
+        "type": "assistant", "timestamp": rig.stamp(2),
+        "message": {"model": "claude-haiku-5-5", "usage": {"input_tokens": 510000}},
+    }));
+    let default = rig.usage();
+    let path = rig.sandbox.dir.path().join("config/vigil/context.toml");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, "[claude.\"claude-haiku-5-5\"]\nnotice_tokens = 150000\n").unwrap();
+    let configured = rig.usage();
+
+    assert_eq!(thresholds(&default), vec![]);
+    assert_eq!(thresholds(&configured), vec![(concat!("00000000-0000-4000-8000-000000000001", ":notice"), Some(510_000.0))]);
+}
