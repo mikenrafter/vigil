@@ -26,7 +26,7 @@ use crate::clock::Timestamp;
 use crate::config::Config;
 use crate::judge::BoxFuture;
 use crate::process::{lead_own_group, GroupGuard};
-use crate::usage::polling::{Provider, Reading, UsageStore};
+use crate::usage::polling::{Provider, PublicationFailures, Reading, UsageStore};
 
 /// A10, S7: the whole check (stored usage, then the transcript fallback)
 /// answers within this.
@@ -160,18 +160,31 @@ pub fn hook_input(state: &CreditState, at: Timestamp) -> serde_json::Value {
 pub struct SystemCreditProbe {
     state_root: PathBuf,
     projects_dir: Option<PathBuf>,
+    publication_failures: PublicationFailures,
 }
 
 impl SystemCreditProbe {
     pub fn new(state_root: &Path, config: &Config) -> SystemCreditProbe {
-        SystemCreditProbe { state_root: state_root.to_path_buf(), projects_dir: config.claude_projects_dir.clone() }
+        SystemCreditProbe {
+            state_root: state_root.to_path_buf(),
+            projects_dir: config.claude_projects_dir.clone(),
+            publication_failures: PublicationFailures::default(),
+        }
+    }
+
+    pub(crate) fn with_publication_failures(mut self, failures: PublicationFailures) -> Self {
+        self.publication_failures = failures;
+        self
     }
 }
 
 impl CreditProbe for SystemCreditProbe {
     fn check<'a>(&'a self, now: Timestamp) -> BoxFuture<'a, CreditState> {
         Box::pin(async move {
-            let usage = UsageStore::new(crate::store::Store::new(&self.state_root));
+            let store = crate::store::Store::new(&self.state_root);
+            // tq-mutant M-256 wrong-argument assumes=A-156 killed-by=r2_credit_checks_the_failed_refresh_when_both_writes_fail
+            // | let usage = UsageStore::with_failures(store, PublicationFailures::default());
+            let usage = UsageStore::with_failures(store, self.publication_failures.clone());
             // ↳ CLAIM(usage-credit-reader)
             // tq-mutant M-175 drop-effect assumes=A-75 killed-by=credit_prefers_the_module_then_falls_back_to_transcripts_on_probe_failure,current_claude_usage_decides_over_the_transcripts_and_keeps_its_windows_as_evidence
             // | match None::<CreditState>.filter(|_| usage_credit_state(&usage, now).is_some()) {
@@ -355,7 +368,7 @@ mod tests {
     }
 
     fn probe(state_root: &Path, projects: &Path) -> SystemCreditProbe {
-        SystemCreditProbe { state_root: state_root.to_path_buf(), projects_dir: Some(projects.to_path_buf()) }
+        SystemCreditProbe { state_root: state_root.to_path_buf(), projects_dir: Some(projects.to_path_buf()), publication_failures: PublicationFailures::default() }
     }
 
     // ---- transcript_credit_state (AI2' step 2) ----
@@ -660,7 +673,7 @@ mod tests {
         let nowhere = probe(dir.path(), &dir.path().join("no-projects"));
         let state = nowhere.check(spec_instant()).await;
         assert_eq!((state.on_credits, state.source), (None, CreditSource::Transcripts), "projects dir does not exist");
-        let unset = SystemCreditProbe { state_root: dir.path().to_path_buf(), projects_dir: None };
+        let unset = SystemCreditProbe { state_root: dir.path().to_path_buf(), projects_dir: None, publication_failures: PublicationFailures::default() };
         assert_eq!(unset.check(spec_instant()).await.on_credits, None, "no projects dir configured");
     }
 
@@ -673,7 +686,7 @@ mod tests {
         //      that falsely reports off fails this wire assertion too.
         // proves: CLAIM(S5), CLAIM(S9)
         let dir = tempfile::tempdir().unwrap();
-        let state = SystemCreditProbe { state_root: dir.path().join("missing"), projects_dir: None }.check(spec_instant()).await;
+        let state = SystemCreditProbe { state_root: dir.path().join("missing"), projects_dir: None, publication_failures: PublicationFailures::default() }.check(spec_instant()).await;
         let check = CreditCheck { at: at("2026-10-29T14:07:11Z"), source: state.source, on_credits: state.on_credits };
         assert_eq!(serde_json::to_string(&check).unwrap(), r#"{"at":"2026-10-29T14:07:11Z","source":"transcripts","on_credits":null}"#);
         let file = CreditStateFile { on_credits: Some(false), checked_at: at("2026-10-29T14:07:11Z") };

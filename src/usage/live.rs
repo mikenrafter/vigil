@@ -23,7 +23,7 @@
 //! call senses; `decode` in `polling.rs` turns each body into samples.
 
 use super::polling::{
-    Account, MAX_PROBE_OUTPUT_BYTES, ProbeResult, Provider, UnpublishedRefresh, UsageStore, decode,
+    Account, MAX_PROBE_OUTPUT_BYTES, POLL_INTERVAL_S, ProbeResult, Provider, UsageStore, decode,
     probe_command, probe_command_fed,
 };
 use crate::{
@@ -350,7 +350,7 @@ impl Vigil {
     /// failure threshold, as advice for this call's envelope [spec R1
     /// ceiling, ruling 9; keepalive_announces_the_third_failed_poll_once_across_processes].
     pub(crate) async fn refresh_usage(&self, budget_end: Instant) -> Vec<Advice> {
-        let usage = UsageStore::new(self.store.clone());
+        let usage = self.usage_store();
         let mut notices = Vec::new();
         // ↳ CLAIM(usage-keepalive-entry)
         // tq-mutant M-170 drop-effect assumes=A-70 killed-by=keepalive_polls_gemini_only_while_a_hold_is_live_and_reuses_the_poll,cancelling_a_call_during_a_usage_probe_leaves_no_probe_descendants
@@ -372,12 +372,6 @@ impl Vigil {
             // provider unavailable, and this process masks its rows.
             if let Err(error) = &notice {
                 let head = format!("{} {DEFAULT_ACCOUNT}", provider_label(provider));
-                self.usage_unpublished.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(UnpublishedRefresh {
-                    provider,
-                    id: DEFAULT_ACCOUNT.to_owned(),
-                    at: now,
-                    error: error.to_string(),
-                });
                 notices.push(Advice {
                     id: format!("usage-{}-unpublished", head.replace(' ', "-")),
                     kind: AdviceKind::Unavailable,
@@ -413,9 +407,20 @@ impl Vigil {
 }
 
 impl Vigil {
-    /// CLAIM(usage-keepalive-cadence) ↳ the in-call refresh: once the vigil
-    /// clock reaches `due`, refresh as at entry and move `due` one poll
-    /// interval on, whatever the refresh did.
+    /// A due account left after the sweep lost the shared lock or ran out
+    /// of budget. Retry from the sensing loop, within the same call budget.
+    pub(crate) fn next_usage_due(&self) -> Timestamp {
+        let now = self.clock.now();
+        let accounts = self.usage_probes.providers().into_iter().map(|provider| Account { provider, id: DEFAULT_ACCOUNT });
+        let due = self.usage_store().next_due(accounts, now)
+            .unwrap_or_else(|| now.plus_secs(POLL_INTERVAL_S.unsigned_abs()));
+        // tq-mutant M-253 wrong-constant assumes=A-153 killed-by=r2_contention_at_the_usage_wake_lets_a_live_sample_expire
+        // | due.max(now.plus_secs(POLL_INTERVAL_S.unsigned_abs()))
+        due.max(now.plus_secs(1))
+    }
+
+    /// CLAIM(usage-keepalive-cadence) ↳ refresh when the next account is due,
+    /// then schedule from the attempts the sweep actually recorded.
     pub(crate) async fn refresh_usage_when_due(&self, due: &mut Timestamp, budget_end: Instant) -> Vec<Advice> {
         let now = self.clock.now();
         // ↳ CLAIM(usage-keepalive-cadence)
@@ -424,8 +429,9 @@ impl Vigil {
         if now < *due {
             return Vec::new();
         }
-        *due = now.plus_secs(super::polling::POLL_INTERVAL_S.unsigned_abs());
-        self.refresh_usage(budget_end).await
+        let notices = self.refresh_usage(budget_end).await;
+        *due = self.next_usage_due();
+        notices
     }
 }
 
@@ -438,8 +444,11 @@ impl Vigil {
     /// One load of the usage state for this process's readers, with the
     /// refreshes this process could not publish masked.
     pub(crate) fn usage_snapshot(&self) -> super::polling::UsageSnapshot {
-        let marks = self.usage_unpublished.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        UsageStore::new(self.store.clone()).snapshot().with_unpublished(marks)
+        self.usage_store().snapshot()
+    }
+
+    fn usage_store(&self) -> UsageStore {
+        UsageStore::with_failures(self.store.clone(), self.usage_unpublished.clone())
     }
 }
 

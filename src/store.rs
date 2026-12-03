@@ -179,10 +179,13 @@ pub fn write_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreErr
 /// each stage, see `fault.rs`). `Err` is the failing stage's own error; a
 /// failed cleanup of the `.tmp` never replaces it (N3).
 fn write_staged(path: &Path, bytes: &[u8], attempt: &Attempt) -> io::Result<()> {
+    write_from_stage(path, &tmp_path(path), bytes, attempt)
+}
+
+fn write_from_stage(path: &Path, tmp: &Path, bytes: &[u8], attempt: &Attempt) -> io::Result<()> {
     use std::io::Write;
-    let tmp = tmp_path(path);
     attempt.at(Stage::Create)?;
-    let mut file = File::create(&tmp)?;
+    let mut file = File::create(tmp)?;
     let written = (|| {
         attempt.at(Stage::Write)?;
         if let Err(injected) = attempt.at(Stage::ShortWrite) {
@@ -195,14 +198,14 @@ fn write_staged(path: &Path, bytes: &[u8], attempt: &Attempt) -> io::Result<()> 
         file.sync_all()?;
         // ↳ CLAIM(DF6): the rename is the commit point; every earlier failure leaves the old file whole [spec S4; store test a_failure_at_any_write_stage_keeps_the_old_file_and_leaves_no_tmp]
         attempt.at(Stage::Rename)?;
-        std::fs::rename(&tmp, path)
+        std::fs::rename(tmp, path)
     })();
     if written.is_err() {
         drop(file);
         // Best effort: a `.tmp` that cannot be removed is overwritten by this
         // watch's next write, and is not what the caller needs to hear about.
         if attempt.at(Stage::Cleanup).is_ok() {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(tmp);
         }
     }
     written
@@ -482,12 +485,13 @@ impl Store {
             .map_err(|error| StoreError::write_failed(&error, WriteContext { path: path.clone(), state_root: Some(self.root.clone()), first_error: None }))
     }
 
-    /// Commit a small usage bookkeeping file `<root>/<name>` atomically under
-    /// the credit lock, as [`Store::save_usage_state`] does.
-    pub(crate) fn save_usage_marks(&self, _held: &CreditLock, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
-        let path = self.root.join(name);
+    /// Publish the masked generation to the same state path under the credit
+    /// lock, even if the primary staging path is unusable.
+    pub(crate) fn save_usage_failure(&self, _held: &CreditLock, bytes: &[u8]) -> Result<(), StoreError> {
+        let path = self.usage_state_path();
+        let stage = self.root.join("usage-unpublished.json.tmp");
         let attempt = self.faults.begin(WriteKind::CreditState, &path);
-        write_staged(&path, bytes, &attempt)
+        write_from_stage(&path, &stage, bytes, &attempt)
             .map_err(|error| StoreError::write_failed(&error, WriteContext { path: path.clone(), state_root: Some(self.root.clone()), first_error: None }))
     }
 

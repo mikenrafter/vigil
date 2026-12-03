@@ -33,7 +33,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{future::Future, io, io::Read as _, process::Stdio, time::Duration};
+use std::{future::Future, io, io::Read as _, process::Stdio, sync::{Arc, Mutex}, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,8 +97,7 @@ const INSTANCES_KEPT: usize = 2;
 /// the whole-instance rate's anchor; the newest cover the short lookback.
 const SAMPLES_PER_INSTANCE: usize = 12;
 
-/// `<root>/usage-unpublished.json`: refreshes whose outcome could not be
-/// written to the state file.
+/// The legacy marker file, read only for pre-migration state.
 const UNPUBLISHED_FILE: &str = "usage-unpublished.json";
 
 /// The largest unpublished-refresh file read.
@@ -369,13 +368,17 @@ pub(crate) struct UsageRow {
 }
 
 /// `<root>/usage-state.json`.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct UsageState {
     #[serde(default)]
     accounts: Vec<AccountState>,
+    /// Absent in the legacy format. An empty list is a committed generation
+    /// with no publication failures, even if the old marker file remains.
+    #[serde(default)]
+    unpublished: Option<Vec<UnpublishedRefresh>>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct AccountState {
     provider: Provider,
     id: String,
@@ -388,18 +391,42 @@ struct AccountState {
     windows: Vec<WindowHistory>,
 }
 
-/// A refresh whose outcome could not be written to the state file. While the
-/// account's stored poll is older than `at`, its windows read as unknown
-/// with `error` (CLAIM(unpublished-refresh-unknown)).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct UnpublishedRefresh {
-    pub(crate) provider: Provider,
-    pub(crate) id: String,
-    pub(crate) at: Timestamp,
-    pub(crate) error: String,
+/// A refresh whose outcome could not be written to the state file. Its windows read as unknown with `error` until a poll is published
+/// (CLAIM(unpublished-refresh-unknown)).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct UnpublishedRefresh {
+    provider: Provider,
+    id: String,
+    at: Timestamp,
+    error: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+impl UnpublishedRefresh {
+    fn account(&self) -> Account<'_> {
+        Account { provider: self.provider, id: &self.id }
+    }
+
+    fn is(&self, account: Account<'_>) -> bool {
+        self.provider == account.provider && self.id == account.id
+    }
+}
+
+#[derive(Debug)]
+struct LocalFailure {
+    mark: UnpublishedRefresh,
+    polled_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PublicationFailures(Arc<Mutex<Vec<LocalFailure>>>);
+
+impl PublicationFailures {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<LocalFailure>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Outage {
     /// The first failed poll of the run.
     since: Timestamp,
@@ -408,7 +435,7 @@ struct Outage {
     error: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct WindowHistory {
     window: Window,
     /// Oldest first; at most [`INSTANCES_KEPT`] reset instances.
@@ -480,26 +507,51 @@ impl AccountState {
 }
 
 impl UsageState {
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(self)?;
+        if bytes.len() as u64 > MAX_STATE_BYTES {
+            return Err(io::Error::other(format!("usage state of {} bytes exceeds the {MAX_STATE_BYTES}-byte read limit", bytes.len())));
+        }
+        Ok(bytes)
+    }
+
     fn account(&self, account: Account<'_>) -> Option<&AccountState> {
         self.accounts.iter().find(|state| state.is(account))
     }
 
-    /// CLAIM(account-poll-cadence): an account is polled again once
-    /// [`POLL_INTERVAL_S`] have passed since its latest poll, successful or
-    /// failed, inclusive; a clock that went backwards past that poll allows
-    /// one too [spec R1, R2; refresh_opens_at_two_hundred_forty_seconds;
-    /// a_failed_attempt_uses_the_same_shared_poll_interval].
-    fn is_due(&self, account: Account<'_>, now: Timestamp) -> bool {
+    fn unpublished(&self, account: Account<'_>) -> Option<&UnpublishedRefresh> {
+        self.unpublished.iter().flatten().find(|mark| mark.is(account))
+    }
+
+    /// CLAIM(account-poll-cadence): each account's latest attempt sets its
+    /// next due time, including a poll error or a publication failure.
+    /// A clock that went backwards allows a new poll [spec R1, R2;
+    /// refresh_opens_at_two_hundred_forty_seconds;
+    /// r2_failed_publication_still_counts_as_an_attempt].
+    fn next_due(&self, account: Account<'_>, now: Timestamp) -> Option<Timestamp> {
         // ↳ CLAIM(account-poll-cadence)
         // tq-mutant M-123 skip-branch assumes=A-23 killed-by=a_failed_attempt_uses_the_same_shared_poll_interval
-        // | self.account(account).filter(|state| state.outage.is_none()).is_none_or(|state| {
-        self.account(account).is_none_or(|state| {
-            let elapsed = now.secs_since(state.polled_at);
-            // ↳ CLAIM(account-poll-cadence)
-            // tq-mutant M-116 boundary assumes=A-16 killed-by=refresh_opens_at_two_hundred_forty_seconds
-            // | !(0..=POLL_INTERVAL_S).contains(&elapsed)
-            !(0..POLL_INTERVAL_S).contains(&elapsed)
-        })
+        // | let polled_at = self.account(account).filter(|state| state.outage.is_none()).map(|state| state.polled_at);
+        let polled_at = self.account(account).map(|state| state.polled_at);
+        // tq-mutant M-255 wrong-argument assumes=A-155 killed-by=r2_failed_publication_still_counts_as_an_attempt
+        // | let attempt = polled_at;
+        let attempt = self.unpublished(account).map(|mark| mark.at).or(polled_at);
+        let attempt = attempt?;
+        let elapsed = now.secs_since(attempt);
+        // ↳ CLAIM(account-poll-cadence)
+        // tq-mutant M-116 boundary assumes=A-16 killed-by=refresh_opens_at_two_hundred_forty_seconds
+        // | if (0..=POLL_INTERVAL_S).contains(&elapsed) {
+        if (0..POLL_INTERVAL_S).contains(&elapsed) {
+            Some(attempt.plus_secs(POLL_INTERVAL_S.unsigned_abs()))
+        } else {
+            None
+        }
+    }
+
+    fn mark_unpublished(&mut self, mark: UnpublishedRefresh) {
+        let marks = self.unpublished.get_or_insert_default();
+        marks.retain(|older| !older.is(mark.account()));
+        marks.push(mark);
     }
 
     /// Record one poll's outcome. Returns the outage line on the poll that
@@ -624,23 +676,28 @@ fn truncated(mut text: String, limit: usize) -> String {
 /// than [`MAX_STATE_BYTES`] + 1 bytes of it.
 pub(crate) struct UsageStore {
     store: Store,
+    failures: PublicationFailures,
 }
 
 impl UsageStore {
+    #[cfg(test)]
     pub(crate) fn new(store: Store) -> Self {
-        Self { store }
+        Self::with_failures(store, PublicationFailures::default())
+    }
+
+    pub(crate) fn with_failures(store: Store, failures: PublicationFailures) -> Self {
+        Self { store, failures }
     }
 
     /// Makes a due poll while a hold is live. Returns a one-time outage line
     /// when this refresh crosses the consecutive-failure threshold.
     ///
     /// Does nothing (`Ok(None)`, `probe` not called) when no hold is live,
-    /// when the account was polled less than [`POLL_INTERVAL_S`] ago, or when
-    /// another process holds `credit.lock`. A credit check can hold that
-    /// lock without polling usage.
+    /// when the account attempted a poll less than [`POLL_INTERVAL_S`] ago,
+    /// or when another process holds `credit.lock`.
     ///
-    /// Errors: `credit.lock` cannot be opened, or the state cannot be written.
-    /// A failed write keeps the previous state file.
+    /// Errors: `credit.lock` cannot be opened, or the poll cannot be
+    /// published. A failed publication masks the previous sample.
     pub(crate) async fn refresh<F: Future<Output = ProbeResult>>(
         &self,
         account: Account<'_>,
@@ -653,7 +710,7 @@ impl UsageStore {
         // tq-mutant M-118 constant-result assumes=A-18 killed-by=refresh_requires_a_live_hold
         // | let live = true;
         let live = self.has_live_hold(now);
-        if !live || !self.load().unwrap_or_default().is_due(account, now) {
+        if !live || self.snapshot().next_due(account, now).is_some() {
             return Ok(None);
         }
         // CLAIM(shared-usage-lock): the due check, the probe and the commit run
@@ -664,70 +721,111 @@ impl UsageStore {
         // tq-mutant M-119 order assumes=A-19 replaces=6 killed-by=contending_processes_share_the_credit_lock_and_persist_one_sample
         // | let outcome = probe().await;
         // | let Some(lock) = self.store.try_lock_credit()? else { return Ok(None) };
-        // | let mut state = self.load().unwrap_or_default();
-        // | if !state.is_due(account, now) { return Ok(None) }
+        // | let state = self.snapshot().state.unwrap_or_default();
+        // | if state.next_due(account, now).is_some() { return Ok(None) }
         let Some(lock) = self.store.try_lock_credit()? else { return Ok(None) };
-        let mut state = self.load().unwrap_or_default();
-        if !state.is_due(account, now) {
+        let state = self.snapshot().state.unwrap_or_default();
+        if state.next_due(account, now).is_some() {
             return Ok(None);
         }
         let outcome = probe().await;
-        let notice = state.record(account, now, outcome);
-        let bytes = serde_json::to_vec(&state).map_err(io::Error::other)?;
-        let saved = if bytes.len() as u64 > MAX_STATE_BYTES {
-            Err(format!("usage state of {} bytes exceeds the {MAX_STATE_BYTES}-byte read limit", bytes.len()))
-        } else {
-            self.store.save_usage_state(&lock, &bytes).map_err(|error| error.to_string())
-        };
-        // CLAIM(unpublished-refresh-unknown): a refresh whose outcome cannot
-        // be written is recorded, where the disk allows, in
-        // `usage-unpublished.json`, so every later reader shows that
-        // account's windows as unknown until a newer poll is stored; the
-        // error is returned so the polling call masks them too [module
-        // review S6; a_refresh_that_cannot_publish_masks_the_provider].
-        let mut marks: Vec<UnpublishedRefresh> = self.load_unpublished();
-        marks.retain(|mark| !(mark.provider == account.provider && mark.id == account.id));
-        if let Err(error) = &saved {
-            marks.push(UnpublishedRefresh { provider: account.provider, id: account.id.to_owned(), at: now, error: format!("usage refresh at {} was not saved: {error}", rfc3339(now)) });
+        let mut next = state.clone();
+        next.unpublished.get_or_insert_default().retain(|mark| !mark.is(account));
+        let notice = next.record(account, now, outcome);
+        let mut local = self.failures.lock();
+        let saved = next.encode().and_then(|bytes| {
+            self.store.save_usage_state(&lock, &bytes).map_err(io::Error::other)
+        });
+        local.retain(|failure| !failure.mark.is(account));
+        match saved {
+            Ok(()) => Ok(notice),
+            Err(error) => {
+                // CLAIM(unpublished-refresh-unknown): a failed publication
+                // masks the older sample in the same atomic file; if that
+                // write also fails, this process still masks it [S6, S15–17;
+                // a_refresh_that_cannot_publish_masks_the_provider].
+                let error = format!("usage refresh at {} was not saved: {error}", rfc3339(now));
+                let mark = UnpublishedRefresh {
+                    provider: account.provider,
+                    id: account.id.to_owned(),
+                    at: now,
+                    error: truncated(error.clone(), MAX_ERROR_BYTES),
+                };
+                let polled_at = state.account(account).map(|state| state.polled_at);
+                let mut masked = state;
+                masked.mark_unpublished(mark.clone());
+                if masked.encode().and_then(|bytes| {
+                    self.store.save_usage_failure(&lock, &bytes).map_err(io::Error::other)
+                }).is_err() {
+                    local.push(LocalFailure { mark, polled_at });
+                }
+                Err(io::Error::other(error))
+            }
         }
-        if saved.is_err() || self.store.root().join(UNPUBLISHED_FILE).exists() {
-            let _ = self.store.save_usage_marks(&lock, UNPUBLISHED_FILE, &serde_json::to_vec(&marks).unwrap_or_default());
+    }
+
+    /// Earliest account eligible to poll, if any configured account can poll
+    /// while this root has a live hold. One snapshot covers all due times.
+    pub(crate) fn next_due<'a>(&self, accounts: impl Iterator<Item = Account<'a>>, now: Timestamp) -> Option<Timestamp> {
+        let mut accounts = accounts.peekable();
+        accounts.peek()?;
+        if !self.has_live_hold(now) {
+            return None;
         }
-        saved.map_err(|error| io::Error::other(format!("usage refresh at {} was not saved: {error}", rfc3339(now))))?;
-        Ok(notice)
+        let usage = self.snapshot();
+        accounts.map(|account| usage.next_due(account, now).unwrap_or(now)).min()
     }
 
     /// The recorded unpublished refreshes; none when the file is missing,
     /// oversized or not a list.
-    fn load_unpublished(&self) -> Vec<UnpublishedRefresh> {
+    fn load_legacy_unpublished(&self, state: &UsageState) -> Vec<UnpublishedRefresh> {
         let Ok(file) = MeteredFile::open(&self.store.root().join(UNPUBLISHED_FILE)) else { return Vec::new() };
         let mut bytes = Vec::new();
         if file.take(MAX_UNPUBLISHED_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_UNPUBLISHED_BYTES {
             return Vec::new();
         }
-        serde_json::from_slice(&bytes).unwrap_or_default()
+        let mut marks: Vec<UnpublishedRefresh> = serde_json::from_slice(&bytes).unwrap_or_default();
+        marks.retain(|mark| state.account(mark.account()).is_none_or(|account| mark.at > account.polled_at));
+        marks
     }
 
-    /// One bounded load of the state file (and the unpublished marks) that
-    /// every row and history of one reader comes from.
-    ///
-    /// CLAIM(one-usage-snapshot): a reader that needs both a window's
-    /// current reading and its history takes them from one load, so a
-    /// refresh committed between the two cannot mix samples [module review
-    /// S8; usage::forecast::tests::a_verdict_reads_usage_state_once].
+    /// CLAIM(one-usage-snapshot): samples, publication failures and history
+    /// come from one load of the current state [S8, S15;
+    /// a_verdict_reads_usage_state_once;
+    /// r2_recovery_cannot_unmask_a_pre_failure_snapshot].
     pub(crate) fn snapshot(&self) -> UsageSnapshot {
-        let state = self.load();
+        let local = self.failures.lock();
+        let mut state = self.load();
         #[cfg(test)]
         tests::r2_after_state_read();
-        UsageSnapshot { state, unpublished: self.load_unpublished() }
+        if let Ok(state) = &mut state {
+            // The legacy sidecar is immutable for new writers, even after migration.
+            // tq-mutant M-254 condition assumes=A-154 killed-by=r2_recovery_cannot_unmask_a_pre_failure_snapshot
+            // | if true {
+            if state.unpublished.is_none() {
+                state.unpublished = Some(self.load_legacy_unpublished(state));
+            }
+            for failure in local.iter() {
+                let account = failure.mark.account();
+                let polled_at = state.account(account).map(|state| state.polled_at);
+                let no_newer_failure = state.unpublished(account).is_none_or(|mark| mark.at < failure.mark.at);
+                if polled_at == failure.polled_at && no_newer_failure {
+                    state.mark_unpublished(failure.mark.clone());
+                }
+            }
+        }
+        UsageSnapshot { state }
     }
 
-    /// The window's latest sample, or why there is none to show: no sample,
-    /// the account's latest poll failed (its error), the sample is older than
-    /// [`CACHE_LIFETIME_S`], or the state file is unreadable.
+    #[cfg(test)]
     pub(crate) fn read(&self, account: Account<'_>, window: &Window, now: Timestamp) -> Reading {
-        match self.load() {
-            Ok(state) => state.account(account).map_or_else(|| Reading::Unknown("no sample".into()), |account| account.reading(window, now)),
+        match self.snapshot().state {
+            Ok(state) => {
+                if let Some(mark) = state.unpublished(account) {
+                    return Reading::Unknown(mark.error.clone());
+                }
+                state.account(account).map_or_else(|| Reading::Unknown("no sample".into()), |account| account.reading(window, now))
+            }
             Err(reason) => Reading::Unknown(reason),
         }
     }
@@ -783,24 +881,21 @@ impl UsageStore {
 }
 
 /// One load of the usage state; see [`UsageStore::snapshot`].
+#[derive(PartialEq)]
 pub(crate) struct UsageSnapshot {
     state: Result<UsageState, String>,
-    unpublished: Vec<UnpublishedRefresh>,
 }
 
 impl UsageSnapshot {
-    /// Also mask the accounts of `marks` (refreshes this process could not
-    /// publish), as the shared marks are.
-    pub(crate) fn with_unpublished(mut self, marks: impl IntoIterator<Item = UnpublishedRefresh>) -> Self {
-        self.unpublished.extend(marks);
-        self
+    fn next_due(&self, account: Account<'_>, now: Timestamp) -> Option<Timestamp> {
+        self.state.as_ref().ok().and_then(|state| state.next_due(account, now))
     }
 
     /// Every stored window's reading: per account its
     /// windows in stored order, and an account with no window yet as one row
     /// with no window. An unreadable state file is one row with no provider.
-    /// An account with an unpublished refresh newer than its stored poll
-    /// reads as unknown with that refresh's error. Never probes.
+    /// An account with an unpublished refresh reads as unknown with
+    /// that refresh's error. Never probes.
     pub(crate) fn rows(&self, now: Timestamp) -> Vec<UsageRow> {
         let state = match &self.state {
             Ok(state) => state,
@@ -817,7 +912,7 @@ impl UsageSnapshot {
             // ↳ CLAIM(unpublished-refresh-unknown)
             // tq-mutant M-246 drop-effect assumes=A-146 killed-by=a_refresh_that_cannot_publish_masks_the_provider
             // | let unpublished = None::<&UnpublishedRefresh>;
-            let unpublished = self.unpublished.iter().rev().find(|mark| mark.provider == account.provider && mark.id == account.id && mark.at > account.polled_at);
+            let unpublished = state.unpublished(Account { provider: account.provider, id: &account.id });
             if account.windows.is_empty() {
                 let reason = unpublished.map(|mark| mark.error.clone()).or_else(|| account.outage.as_ref().map(|outage| outage.error.clone()));
                 rows.push(row(None, Reading::Unknown(reason.unwrap_or_else(|| "no sample".to_owned()))));
@@ -825,6 +920,16 @@ impl UsageSnapshot {
             for history in &account.windows {
                 let reading = unpublished.map_or_else(|| account.reading(&history.window, now), |mark| Reading::Unknown(mark.error.clone()));
                 rows.push(row(Some(&history.window), reading));
+            }
+        }
+        for mark in state.unpublished.iter().flatten() {
+            if state.account(Account { provider: mark.provider, id: &mark.id }).is_none() {
+                rows.push(UsageRow {
+                    provider: Some(mark.provider),
+                    account: Some(mark.id.clone()),
+                    window: None,
+                    reading: Reading::Unknown(mark.error.clone()),
+                });
             }
         }
         rows

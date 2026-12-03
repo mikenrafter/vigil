@@ -23,8 +23,8 @@
 //! verdict until the owner sets a conversion (or R6 learns one).
 //!
 //! Mating parts: [`super::burst::estimate_burst`] supplies the burn and its
-//! interval; [`Vigil::usage_snapshot`] the stored windows, read once per
-//! pass with the readers' availability rules; `hold.rs`, `advisory_ops.rs`
+//! interval; [`Vigil::usage_snapshot`] the stored windows, with the readers'
+//! availability rules; `hold.rs`, `advisory_ops.rs`
 //! and `keepalive.rs` the three readers; [`crate::store::Store::update_ledger`]
 //! the verdict ledger.
 
@@ -32,7 +32,7 @@ use super::{
     WindowSample,
     burst::{BurstEstimate, BurstSample, PriorBackground, estimate_burst},
     live::DEFAULT_ACCOUNT,
-    polling::{Account, Provider, Reading},
+    polling::{Account, Provider, Reading, UsageSnapshot},
     report::{remaining_pct, rfc3339, subject},
     same_instance,
 };
@@ -40,7 +40,8 @@ use crate::{
     advisory_eval::{Advice, AdviceKind},
     clock::Timestamp,
     engine::Vigil,
-    watch::{FireRule, WatchFile, WatchStatus},
+    error::StoreError,
+    watch::{FireRule, WatchFile, WatchId, WatchStatus},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -76,8 +77,7 @@ const VERDICTS_FILE: &str = "usage-verdicts.json";
 /// The largest verdict ledger read or written.
 const MAX_VERDICT_BYTES: u64 = 1024 * 1024;
 
-/// The most verdicts the ledger keeps; only open items' verdicts are kept,
-/// so this is a backstop far above any real count.
+/// The most verdicts a transition pass can admit to the ledger.
 const MAX_VERDICT_KEYS: usize = 2048;
 
 /// How long a verdict pass waits for another process's pass to finish.
@@ -93,6 +93,7 @@ enum Verdict {
 }
 
 /// One open item of a live hold.
+#[derive(PartialEq)]
 struct OpenItem {
     watch: String,
     label: String,
@@ -402,10 +403,14 @@ fn window_verdict(candidate: &OpenItem, (workload, note): (f64, &str), estimate:
 }
 
 /// The open items of every live hold in the state root.
+fn is_live_hold(watch: &WatchFile, now: Timestamp) -> bool {
+    matches!(watch.spec.fire, FireRule::Hold) && watch.status == WatchStatus::Pending && watch.deadline_at > now
+}
+
 fn open_items(watches: &[WatchFile], now: Timestamp) -> Vec<OpenItem> {
     watches
         .iter()
-        .filter(|watch| matches!(watch.spec.fire, FireRule::Hold) && watch.status == WatchStatus::Pending && watch.deadline_at > now)
+        .filter(|watch| is_live_hold(watch, now))
         .flat_map(|watch| {
             // ↳ CLAIM(dispatch-live-plan-sum)
             // tq-mutant M-201 condition assumes=A-101 killed-by=dispatch_sums_open_items_and_only_the_remaining_tasks_of_live_plans
@@ -434,12 +439,11 @@ impl Vigil {
     /// refresh that was not published is unknown here too and gets no
     /// verdict [module review S7; dispatch_ignores_a_provider_that_can_no_longer_be_polled].
     /// Rows and history come from one load (CLAIM(one-usage-snapshot)).
-    fn verdicts(&self, items: &[OpenItem], candidates: &[&OpenItem], now: Timestamp) -> Vec<WindowCall> {
-        let usage = self.usage_snapshot();
+    fn verdicts(&self, usage: &UsageSnapshot, items: &[OpenItem], candidates: &[&OpenItem], now: Timestamp) -> Vec<WindowCall> {
         // ↳ CLAIM(forecast-availability)
         // tq-mutant M-247 wrong-argument assumes=A-147 killed-by=dispatch_ignores_a_provider_that_can_no_longer_be_polled
         // | let rows = usage.rows(now);
-        let rows = self.usage_rows_from(&usage, now);
+        let rows = self.usage_rows_from(usage, now);
         let mut calls = Vec::new();
         for candidate in candidates {
             // ↳ CLAIM(dispatch-live-plan-sum)
@@ -463,7 +467,7 @@ impl Vigil {
                 let account = Account { provider: candidate.provider, id: DEFAULT_ACCOUNT };
                 // ↳ CLAIM(one-usage-snapshot)
                 // tq-mutant M-248 wrong-argument assumes=A-148 killed-by=a_verdict_reads_usage_state_once
-                // | let Some(estimate) = forecast(&super::polling::UsageStore::new(self.store.clone()).snapshot().history(account, window, HISTORY_LIMIT)) else { continue };
+                // | let Some(estimate) = forecast(&self.usage_snapshot().history(account, window, HISTORY_LIMIT)) else { continue };
                 let Some(estimate) = forecast(&usage.history(account, window, HISTORY_LIMIT)) else { continue };
                 let head = subject(row);
                 let (verdict, message) = window_verdict(candidate, (workload, &note), &estimate, *latest, &head, now);
@@ -501,8 +505,8 @@ impl Vigil {
         let candidate = items.iter().find(|item| item.watch == watch && item.label == label)?;
         // ↳ CLAIM(dispatch-transport-parity)
         // tq-mutant M-194 wrong-argument assumes=A-94 killed-by=dispatch_reserve_keeps_quota_visible_and_flags_nonfitting_cli_and_mcp_runs
-        // | let advice: Vec<Advice> = self.verdicts(&items, &[candidate], now).into_iter().flat_map(|call| [call.advice.clone(), call.advice]).collect();
-        let advice: Vec<Advice> = self.verdicts(&items, &[candidate], now).into_iter().map(|call| call.advice).collect();
+        // | let advice: Vec<Advice> = self.verdicts(&self.usage_snapshot(), &items, &[candidate], now).into_iter().flat_map(|call| [call.advice.clone(), call.advice]).collect();
+        let advice: Vec<Advice> = self.verdicts(&self.usage_snapshot(), &items, &[candidate], now).into_iter().map(|call| call.advice).collect();
         (!advice.is_empty()).then_some(advice)
     }
 
@@ -512,7 +516,7 @@ impl Vigil {
         let now = self.clock.now();
         let items = self.live_items(now);
         let candidates: Vec<&OpenItem> = items.iter().collect();
-        self.verdicts(&items, &candidates, now).into_iter().map(|call| call.advice).collect()
+        self.verdicts(&self.usage_snapshot(), &items, &candidates, now).into_iter().map(|call| call.advice).collect()
     }
 
     /// CLAIM(verdict-transition): keepalive announces a covered item's
@@ -520,34 +524,70 @@ impl Vigil {
     /// announced for that item and window, across processes; a changed burn
     /// or end alone is not a new verdict [spec R5 ceiling, ruling 8].
     ///
-    /// CLAIM(verdict-ledger-bound): the compare and the write are one
-    /// locked pass over the ledger (CLAIM(json-ledger-lock)); a pass that
-    /// cannot get the lock within [`LEDGER_WAIT`] announces nothing, and the
-    /// next one does. The ledger keeps only verdicts of items still open on a
-    /// live hold, at most [`MAX_VERDICT_KEYS`] of them in
-    /// [`MAX_VERDICT_BYTES`] [module review S1, S11;
-    /// verdict_ledger_prunes_gone_holds_and_reads_boundedly].
+    /// CLAIM(verdict-ledger-bound): inputs and ledger are read inside the
+    /// same ledger lock (CLAIM(json-ledger-lock)). A pass whose locks or
+    /// inputs cannot be validated announces nothing. Closed holds are
+    /// cleaned up while live verdicts stay until they change [S1, S11, S13;
+    /// verdict_ledger_prunes_gone_holds_and_reads_boundedly;
+    /// r2_delayed_pass_cannot_overwrite_a_newer_verdict].
     pub(crate) fn forecast_transitions(&self, covered: &[String]) -> Vec<Advice> {
-        let now = self.clock.now();
-        let items = self.live_items(now);
-        let candidates: Vec<&OpenItem> = items.iter().filter(|item| covered.contains(&item.watch)).collect();
-        let calls = self.verdicts(&items, &candidates, now);
-        #[cfg(test)]
-        tests::r2_after_verdicts();
-        if calls.is_empty() && !self.store.root().join(VERDICTS_FILE).exists() {
+        if !self.store.root().join(VERDICTS_FILE).exists()
+            && (!self.store.usage_state_path().exists()
+                || !self.live_items(self.clock.now()).iter().any(|item| covered.contains(&item.watch)))
+        {
             return Vec::new();
         }
-        let open: BTreeSet<String> = items.iter().map(|item| format!("{}/{}", item.watch, item.label)).collect();
+        let inputs = || {
+            let now = self.clock.now();
+            let watches = self.store.list().ok()?;
+            let items = open_items(&watches, now);
+            let usage = self.usage_snapshot();
+            Some((now, items, usage))
+        };
+        // tq-mutant M-252 order assumes=A-152 replaces=4 killed-by=r2_delayed_pass_cannot_overwrite_a_newer_verdict
+        // | let stale = inputs();
+        // | #[cfg(test)]
+        // | tests::r2_after_verdicts();
+        // | let pass = |next: &mut BTreeMap<String, Verdict>| {
+        // | let (now, items, usage) = stale?;
+        #[cfg(test)]
+        tests::r2_after_verdicts();
         let pass = |next: &mut BTreeMap<String, Verdict>| {
-            let previous = next.clone();
+            let (now, items, usage) = inputs()?;
+            let candidates: Vec<&OpenItem> = items.iter().filter(|item| covered.contains(&item.watch)).collect();
+            let calls = self.verdicts(&usage, &items, &candidates, now);
+            let watches = self.store.list().ok()?;
+            if open_items(&watches, now) != items || self.usage_snapshot() != usage {
+                return None;
+            }
+
+            // Missing or unreadable entries in Store::list are ambiguous.
+            // Only remove keys for a hold we can read as closed or confirm gone.
+            let mut closed = BTreeMap::new();
+            let mut hold_is_closed = |key: &str| {
+                let Some((id, _)) = key.split_once('/') else { return false };
+                *closed.entry(id.to_owned()).or_insert_with(|| {
+                    match watches.binary_search_by(|watch| watch.spec.id.as_str().cmp(id)) {
+                        Ok(index) => !is_live_hold(&watches[index], now),
+                        Err(_) => WatchId::parse(id).is_ok_and(|id| match self.store.load(&id) {
+                            Ok(watch) => !is_live_hold(&watch, now),
+                            Err(StoreError::NotFound(_)) => true,
+                            Err(_) => false,
+                        }),
+                    }
+                })
+            };
             // ↳ CLAIM(verdict-ledger-bound)
             // tq-mutant M-250 drop-effect assumes=A-150 killed-by=verdict_ledger_prunes_gone_holds_and_reads_boundedly
-            // | next.retain(|key, _| !covered.iter().any(|watch| key.starts_with(&format!("{watch}/"))));
-            next.retain(|key, _| !covered.iter().any(|watch| key.starts_with(&format!("{watch}/"))) && key.rsplit_once('|').is_some_and(|(item, _)| open.contains(item)));
+            // | next.retain(|key, _| !hold_is_closed(key) || !covered.iter().any(|watch| key.starts_with(&format!("{watch}/"))));
+            next.retain(|key, _| !hold_is_closed(key));
             let mut announced = Vec::new();
             for call in calls {
+                if next.len() >= MAX_VERDICT_KEYS && !next.contains_key(&call.key) {
+                    continue;
+                }
                 // ↳ CLAIM(verdict-transition)
-                if previous.get(&call.key) != Some(&call.verdict) {
+                if next.get(&call.key) != Some(&call.verdict) {
                     // tq-mutant M-210 drop-effect assumes=A-110 killed-by=a_probe_jump_is_announced_once_even_when_the_next_poll_also_exhausts_the_window
                     // | if call.verdict != Verdict::DoesNotFit { announced.push(call.advice); }
                     announced.push(call.advice);
@@ -556,12 +596,9 @@ impl Vigil {
                 // | if call.verdict != Verdict::DoesNotFit { next.insert(call.key, call.verdict); }
                 next.insert(call.key, call.verdict);
             }
-            while next.len() > MAX_VERDICT_KEYS {
-                next.pop_first();
-            }
-            announced
+            Some(announced)
         };
-        self.store.update_ledger(VERDICTS_FILE, MAX_VERDICT_BYTES, LEDGER_WAIT, pass).ok().flatten().unwrap_or_default()
+        self.store.update_ledger(VERDICTS_FILE, MAX_VERDICT_BYTES, LEDGER_WAIT, pass).ok().flatten().flatten().unwrap_or_default()
     }
 }
 

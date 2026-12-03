@@ -418,9 +418,9 @@ impl crate::engine::Vigil {
         let mut registration = self.register_call(&covered, plan.orchestrator, plan.window.interval_s).ok();
         let finish = async {
             // ↳ CLAIM(usage-keepalive-entry)
-            let usage_from = self.clock.now();
             let mut usage_advice = self.refresh_usage(budget_end).await;
-            let mut call = self.sense(&mut covered, request.session, &mut registration, (budget_end, usage_from), progress, &plan).await?;
+            let usage_due = self.next_usage_due();
+            let mut call = self.sense(&mut covered, request.session, &mut registration, (budget_end, usage_due), progress, &plan).await?;
             usage_advice.append(&mut call.usage_notices);
             let answer = self.keepalive_envelope(&covered, &call, &plan, waited_secs(started.elapsed()))?;
             // ↳ CLAIM(DF1a-hold): the one pacing for MCP and CLI keepalive [spec DF1a revised, review T1; disk_full_tests a_quiet_tick_that_cannot_save_is_held_for_one_interval_and_not_ticked_again, mcp::tests the_mcp_call_is_held_one_interval_after_a_quiet_failed_save_and_a_cancel_ends_the_hold]
@@ -498,21 +498,17 @@ impl crate::engine::Vigil {
     /// At most one tick per watch runs at a time, starting only with its
     /// reserve (X4), except the first due tick of the call. Expiry needs no
     /// sensing reserve (C7).
-    /// `usage_from` is when the call's entry refresh began.
-    async fn sense(&self, covered: &mut Vec<WatchId>, session_scope: bool, registration: &mut Option<crate::peers::CallGuard>, (budget_end, usage_from): (Instant, Timestamp), progress: &dyn ProgressSink, plan: &CallPlan) -> Result<CallRecord, VigilError> {
+    async fn sense(&self, covered: &mut Vec<WatchId>, session_scope: bool, registration: &mut Option<crate::peers::CallGuard>, (budget_end, mut usage_due): (Instant, Timestamp), progress: &dyn ProgressSink, plan: &CallPlan) -> Result<CallRecord, VigilError> {
         let mut call = CallRecord::default();
         let mut ticks_in_call = 0u64;
         let mut first_pass = true;
         let mut credit = plan.orchestrator.then(|| self.credit_plan(plan.window.interval_s));
         let mut reminder_check = Instant::now();
         let mut attention_retries: BTreeMap<WatchId, Instant> = BTreeMap::new();
-        // CLAIM(usage-keepalive-cadence): a call that outlives the poll
-        // interval refreshes usage again each POLL_INTERVAL_S of the vigil
-        // clock, counted from its entry refresh's start, through the same gates (live hold,
-        // shared cadence, credit.lock), as a wake of its own; a cancel drops
-        // a refresh in flight with the rest of the call [module review S5;
-        // a_long_keepalive_refreshes_usage_on_schedule_while_its_hold_is_live].
-        let mut usage_due = usage_from.plus_secs(crate::usage::polling::POLL_INTERVAL_S.unsigned_abs());
+        // CLAIM(usage-keepalive-cadence): a call wakes for the earliest
+        // account due time, retrying a contested poll within its budget
+        // [S5, S14; a_long_keepalive_refreshes_usage_on_schedule_while_its_hold_is_live;
+        // r2_contention_at_the_usage_wake_lets_a_live_sample_expire].
         // Active membership ends on completion. Retained slots protect reports
         // during cancelled saves; they must never forbid a later due tick.
         let mut active = BTreeSet::new();

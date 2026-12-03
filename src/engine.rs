@@ -182,14 +182,16 @@ pub struct Vigil {
     pub(crate) usage_probes: crate::usage::live::LiveProbes,
     /// Refreshes this process polled but could not publish; they mask their
     /// accounts for this process's readers (CLAIM(unpublished-refresh-unknown)).
-    pub(crate) usage_unpublished: Mutex<Vec<crate::usage::polling::UnpublishedRefresh>>,
+    pub(crate) usage_unpublished: crate::usage::polling::PublicationFailures,
 }
 
 impl Vigil {
     /// The creating cwd is the process's current directory.
     pub fn new(root: impl Into<PathBuf>, clock: Arc<dyn Clock>, judge: Arc<dyn Judge>, config: Config) -> Vigil {
         let root = root.into();
-        let credit_probe = Arc::new(crate::credit::SystemCreditProbe::new(&root, &config));
+        let usage_unpublished = crate::usage::polling::PublicationFailures::default();
+        let credit_probe = Arc::new(crate::credit::SystemCreditProbe::new(&root, &config)
+            .with_publication_failures(usage_unpublished.clone()));
         let usage_probes = crate::usage::live::LiveProbes::from_config(&config);
         Vigil {
             reminder_refresh: Mutex::new(None),
@@ -208,7 +210,7 @@ impl Vigil {
             credit_probe,
             hook_runner: Arc::new(crate::credit::ProcessHookRunner),
             usage_probes,
-            usage_unpublished: Mutex::new(Vec::new()),
+            usage_unpublished,
         }
     }
 
