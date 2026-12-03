@@ -297,6 +297,10 @@ pub struct ItemReport {
     pub ended_at: Option<Timestamp>,
     /// How many items the hold has now.
     pub items: usize,
+    /// `hold add` only: the new run's forecast verdicts, one per window of
+    /// its provider account below the usage reserve (`usage/forecast.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advice: Option<Vec<crate::advisory_eval::Advice>>,
 }
 
 impl ItemReport {
@@ -307,6 +311,7 @@ impl ItemReport {
             added_at: item.added_at,
             ended_at: item.ended_at,
             items: watch.items.as_ref().map_or(0, Vec::len),
+            advice: None,
         }
     }
 }
@@ -482,7 +487,9 @@ impl Vigil {
         self.store.save_async(&watch).await?;
         drop(_lock);
         self.publish_waiting_panel(Some(&watch), now, None);
-        Ok(ItemReport::of(&watch, &item))
+        // ↳ CLAIM(dispatch-transport-parity)
+        let advice = self.dispatch_advice(&watch.spec.id.to_string(), &item.label);
+        Ok(ItemReport { advice, ..ItemReport::of(&watch, &item) })
     }
 
     /// W42-H5, D4, D5: end the `none` item `label` of the live hold `id`.

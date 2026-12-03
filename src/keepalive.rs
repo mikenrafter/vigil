@@ -364,6 +364,12 @@ impl crate::engine::Vigil {
             (envelope.reminders, envelope.reminders_error) = self.reminder_report().await;
         }
         if let Some((envelope, delivery)) = outcome.as_mut() {
+            // ↳ CLAIM(probe-outage-delivery) ↳ CLAIM(verdict-transition): this call's one-time usage lines follow the snapshot.
+            if !delivery.usage_advice.is_empty() {
+                envelope.advice.get_or_insert_with(Vec::new).append(&mut delivery.usage_advice);
+            }
+        }
+        if let Some((envelope, delivery)) = outcome.as_mut() {
             // CLAIM(notice-once) ↳ the claim rides in the Delivery: committed with it,
             // released when it is dropped uncommitted (the print failed or the call was cancelled).
             match self.claim_notices(None, None) {
@@ -410,7 +416,7 @@ impl crate::engine::Vigil {
         let mut registration = self.register_call(&covered, plan.orchestrator, plan.window.interval_s).ok();
         let finish = async {
             // ↳ CLAIM(usage-keepalive-entry)
-            self.refresh_usage(budget_end).await;
+            let mut usage_advice = self.refresh_usage(budget_end).await;
             let call = self.sense(&mut covered, request.session, &mut registration, budget_end, progress, &plan).await?;
             let answer = self.keepalive_envelope(&covered, &call, &plan, waited_secs(started.elapsed()))?;
             // ↳ CLAIM(DF1a-hold): the one pacing for MCP and CLI keepalive [spec DF1a revised, review T1; disk_full_tests a_quiet_tick_that_cannot_save_is_held_for_one_interval_and_not_ticked_again, mcp::tests the_mcp_call_is_held_one_interval_after_a_quiet_failed_save_and_a_cancel_ends_the_hold]
@@ -425,6 +431,9 @@ impl crate::engine::Vigil {
             };
             self.remember_last_call(&covered, &call, answer.0.now).await;
             answer.1.pipeline_alarms = call.pipeline_alarms;
+            // ↳ CLAIM(verdict-transition)
+            usage_advice.extend(self.forecast_transitions(&covered.iter().map(ToString::to_string).collect::<Vec<_>>()));
+            answer.1.usage_advice = usage_advice;
             Ok(answer)
         };
         tokio::select! {
@@ -968,7 +977,7 @@ impl crate::engine::Vigil {
         envelope.cache = Some(CacheNote { credit_check: call.credit_check.clone(), ..plan.window.clone() });
         let since_last_call_s = primary.last_call_at.map(|at| now.secs_since(at).max(0) as u64);
         envelope.clock = Some(ClockNote::new(waited_s, envelope.elapsed_s, since_last_call_s));
-        Ok((envelope, Delivery { returned: delivered, acknowledged: acknowledgements, notice_claim: None, pipeline_alarms: Vec::new() }))
+        Ok((envelope, Delivery { returned: delivered, acknowledged: acknowledgements, notice_claim: None, pipeline_alarms: Vec::new(), usage_advice: Vec::new() }))
     }
 
     /// Record that a call's envelope reached the caller (V7): its terminal
@@ -1046,6 +1055,9 @@ pub struct Delivery {
     /// Notices recorded as delivered by this envelope (see `notice.rs`).
     notice_claim: Option<crate::notice::NoticeClaim>,
     pipeline_alarms: Vec<crate::pipeline::AlarmDelivery>,
+    /// One-time usage lines of this call: outage announcements and changed
+    /// forecast verdicts.
+    usage_advice: Vec<crate::advisory_eval::Advice>,
 }
 
 impl Drop for Delivery {

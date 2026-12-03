@@ -48,12 +48,13 @@ fn appended_codex_record_counts_once_after_completion() {
     writer.write_all(prefix.as_bytes()).unwrap();
     set_modified(&writer, now);
 
-    let read = || attribute_sessions(dir.path(), burn_window(Provider::Codex), &[], now).sessions;
+    let holds = [open_hold(ALPHA)];
+    let read = || attribute_sessions(dir.path(), burn_window(Provider::Codex), &holds, now).sessions;
     let before = read();
     writeln!(writer, "{suffix}").unwrap();
     set_modified(&writer, now.plus_secs(1));
-    let updated = attribute_sessions(dir.path(), burn_window(Provider::Codex), &[], now.plus_secs(1)).sessions;
-    let repeated = attribute_sessions(dir.path(), burn_window(Provider::Codex), &[], now.plus_secs(1)).sessions;
+    let updated = attribute_sessions(dir.path(), burn_window(Provider::Codex), &holds, now.plus_secs(1)).sessions;
+    let repeated = attribute_sessions(dir.path(), burn_window(Provider::Codex), &holds, now.plus_secs(1)).sessions;
     assert_eq!(
         (before, updated, repeated),
         (

@@ -49,7 +49,12 @@ impl Vigil {
             .identity()
             .has_antigravity()
             .then(|| tokio::time::Instant::now() + crate::keepalive::ADVICE_TAIL_BUDGET);
-        let advice: Option<Vec<Advice>> = self.envelope_advice_until(deadline).await;
+        let mut advice: Option<Vec<Advice>> = self.envelope_advice_until(deadline).await;
+        // ↳ CLAIM(dispatch-run-target): explicit advice is a repeatable snapshot of every open item's verdicts.
+        let forecasts = self.open_item_forecasts();
+        if !forecasts.is_empty() {
+            advice.get_or_insert_with(Vec::new).extend(forecasts);
+        }
         let (reminders, reminders_error) = self.reminder_report().await;
         // Advice remains usable for project reminders when advisories are off.
         if advice.is_none() && reminders.is_none() && reminders_error.is_none() { return Err(AdvisoryError::Disabled); }

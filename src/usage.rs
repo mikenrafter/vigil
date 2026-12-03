@@ -172,3 +172,4 @@ pub(crate) mod report;
 mod session_burn;
 
 mod burst;
+mod forecast;

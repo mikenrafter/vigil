@@ -532,9 +532,12 @@ impl UsageState {
                 // naming the run's first failure [spec R1 ceiling;
                 // a_consecutive_outage_announces_once_at_the_threshold].
                 // ↳ CLAIM(probe-outage-announcement)
-                // tq-mutant M-121 boundary assumes=A-21 killed-by=a_consecutive_outage_announces_once_at_the_threshold
+                // tq-mutant M-121 boundary assumes=A-21 killed-by=a_consecutive_outage_announces_once_at_the_threshold,keepalive_announces_the_third_failed_poll_once_across_processes
                 // | (outage.failures >= BROKEN_AFTER).then(|| {
                 (outage.failures == BROKEN_AFTER).then(|| {
+                    // ↳ CLAIM(probe-outage-announcement)
+                    // tq-mutant M-215 wrong-argument assumes=A-115 killed-by=keepalive_announces_the_third_failed_poll_once_across_processes
+                    // | let since = now.0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
                     let since = outage.since.0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
                     format!("probe broken since {since}")
                 })

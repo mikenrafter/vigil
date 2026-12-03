@@ -473,6 +473,9 @@ impl VigilServer {
     #[tool(description = "Add one item of work to a live hold (for: one spec, or \"none\" with a label for a delegated run with no pid or file to watch). The same keepalive on the hold covers it; it raises \"item ended\" when it ends and \"item overdue\" past 1.5x expect_s.")]
     async fn hold_add(&self, Parameters(args): Parameters<HoldAddArgs>) -> Result<CallToolResult, ErrorData> {
         Ok(match parse_id(&args.watch_id) {
+            // ↳ CLAIM(dispatch-transport-parity)
+            // tq-mutant M-192 drop-effect assumes=A-92 killed-by=dispatch_reserve_keeps_quota_visible_and_flags_nonfitting_cli_and_mcp_runs
+            // | Ok(id) => reply(self.vigil.hold_add(&id, crate::hold::HoldItemRequest { work: args.work, expect_s: args.expect_s, label: args.label, cap: args.cap, meta: args.meta }).await.map(|report| crate::hold::ItemReport { advice: None, ..report })),
             Ok(id) => reply(self.vigil.hold_add(&id, crate::hold::HoldItemRequest { work: args.work, expect_s: args.expect_s, label: args.label, cap: args.cap, meta: args.meta }).await),
             Err(error) => reply::<()>(Err(error)),
         })

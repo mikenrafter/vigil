@@ -62,6 +62,11 @@ fn burn_window(provider: Provider) -> BurnWindow {
     }
 }
 
+/// An open hold item younger than its P80: the session is live (UWT-10).
+fn open_hold(session_id: &str) -> SessionHold<'_> {
+    SessionHold { session_id, added_at: now().minus_secs(60), p80_s: Some(900), ended_at: None }
+}
+
 fn burn(id: &str, tokens_per_hour: u64, window_pct_per_hour: f64, share_of_burn: f64) -> SessionBurn {
     SessionBurn {
         session_id: id.into(),
@@ -94,7 +99,8 @@ fn claude_cache_tokens_rank_sessions_and_leave_background() {
         claude_usage(BETA, at.plus_secs(1), json!({"input_tokens": 81, "output_tokens": 19})),
     ]);
 
-    let result = attribute_sessions(dir.path(), burn_window(Provider::Claude), &[], now());
+    let holds = [open_hold(ALPHA), open_hold(BETA)];
+    let result = attribute_sessions(dir.path(), burn_window(Provider::Claude), &holds, now());
     let rate_source = serde_json::to_value(&result).unwrap()["rate_source"].clone();
     // 200 and 50 tokens in 15 min are 800 and 200 tokens/h. With 100
     // tokens/point, the rates are 8 and 2 points/h out of 16 observed.
@@ -103,7 +109,7 @@ fn claude_cache_tokens_rank_sessions_and_leave_background() {
         tokens_per_percent: 200,
         ..burn_window(Provider::Claude)
     };
-    let other = attribute_sessions(dir.path(), other_window, &[], now());
+    let other = attribute_sessions(dir.path(), other_window, &holds, now());
     assert_eq!(
         (
             result.sessions,
@@ -144,7 +150,7 @@ fn codex_counts_turn_usage_in_nested_rollouts() {
             json!({"type": "token_usage_record", "payload": {"usage": {"total_tokens": 900}}}),
         ],
     );
-    let result = attribute_sessions(dir.path(), burn_window(Provider::Codex), &[], now());
+    let result = attribute_sessions(dir.path(), burn_window(Provider::Codex), &[open_hold(ALPHA)], now());
     assert_eq!(result.sessions, [burn(ALPHA, 400, 4.0, 0.25)]);
 }
 
@@ -172,12 +178,19 @@ fn lookback_and_recent_activity_use_separate_clocks() {
     claude_transcript(dir.path(), GAMMA, now.minus_secs(380), &[
         usage(GAMMA, now.minus_secs(380), 25),
     ]);
-    let holds = [SessionHold {
-        session_id: GAMMA,
-        added_at: now.minus_secs(475),
-        p80_s: Some(600),
-        ended_at: None,
-    }];
+    // ALPHA and BETA hold open items past their P80 (UWT-10: only a held
+    // session is live), so only their transcript recency decides.
+    let past_p80 = |session_id| SessionHold { session_id, added_at: now.minus_secs(1000), p80_s: Some(600), ended_at: None };
+    let holds = [
+        past_p80(ALPHA),
+        past_p80(BETA),
+        SessionHold {
+            session_id: GAMMA,
+            added_at: now.minus_secs(475),
+            p80_s: Some(600),
+            ended_at: None,
+        },
+    ];
 
     let result = attribute_sessions(dir.path(), burn_window(Provider::Claude), &holds, now);
     assert_eq!(
@@ -215,7 +228,7 @@ fn attribution_skips_stale_files_and_reads_only_the_tail() {
     drop(file);
 
     let tap = ReadTap::on(dir.path());
-    let result = attribute_sessions(dir.path(), burn_window(Provider::Claude), &[], now);
+    let result = attribute_sessions(dir.path(), burn_window(Provider::Claude), &[open_hold(ALPHA)], now);
     let recent_bytes = tap.of(&recent).bytes_read;
     assert_eq!(
         (
@@ -254,12 +267,12 @@ fn an_open_hold_past_its_p80_does_not_keep_a_quiet_session_live() {
 fn a_closed_hold_ends_liveness_despite_a_recent_transcript() {
     // why: R3 floor. An agent that closed its hold has ended, so its burn must
     //      leave the live sum at the next poll, not five minutes later when
-    //      its transcript goes quiet. Without a hold, a recent write is the
-    //      only evidence; with an open hold, R9's either-or still applies.
+    //      its transcript goes quiet. With an open hold, R9's either-or
+    //      still applies (UWT-10: without one, nothing makes a session live).
     // proves: CLAIM(closed-hold-ends-liveness), CLAIM(transcript-activity)
     // catches: M-159 let a recent transcript keep a session live after its only hold item closed.
     // catches: M-142 treat a closed hold item as open.
-    // reaches: when three recently written sessions have a closed hold, no hold, and an open hold past its P80, then only the closed one contributes nothing.
+    // reaches: when three recently written sessions have a closed hold, an open hold within its P80, and an open hold past its P80, then only the closed one contributes nothing.
     let dir = tempfile::tempdir().unwrap();
     let now = now();
     for (id, tokens) in [(ALPHA, 50), (BETA, 100), (GAMMA, 25)] {
@@ -269,6 +282,7 @@ fn a_closed_hold_ends_liveness_despite_a_recent_transcript() {
     }
     let holds = [
         SessionHold { session_id: ALPHA, added_at: now.minus_secs(300), p80_s: Some(900), ended_at: Some(now.minus_secs(30)) },
+        SessionHold { session_id: BETA, added_at: now.minus_secs(300), p80_s: Some(900), ended_at: None },
         SessionHold { session_id: GAMMA, added_at: now.minus_secs(700), p80_s: Some(600), ended_at: None },
     ];
 

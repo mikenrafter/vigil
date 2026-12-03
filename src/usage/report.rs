@@ -16,6 +16,9 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+/// Why a usable provider with nothing stored has no reading.
+const NOT_POLLED: &str = "not polled yet";
+
 /// One `windows` row of `vigil usage --json`.
 fn row_json(row: &UsageRow) -> Value {
     let (remaining_pct, resets_at, error) = match &row.reading {
@@ -35,14 +38,14 @@ fn row_json(row: &UsageRow) -> Value {
 /// CLAIM(usage-remaining): a window shows the quota left, 100 minus the
 /// stored used percentage, to one decimal place [slice 5 contract;
 /// usage_reports_percent_left_and_reset_from_fresh_store_in_both_modes].
-fn remaining_pct(used_pct: f32) -> f64 {
+pub(super) fn remaining_pct(used_pct: f32) -> f64 {
     // ↳ CLAIM(usage-remaining)
     // tq-mutant M-173 wrong-constant assumes=A-73 killed-by=usage_reports_percent_left_and_reset_from_fresh_store_in_both_modes
     // | ((f64::from(used_pct)) * 10.0).round() / 10.0
     ((100.0 - f64::from(used_pct)) * 10.0).round() / 10.0
 }
 
-fn rfc3339(at: Timestamp) -> String {
+pub(super) fn rfc3339(at: Timestamp) -> String {
     at.0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
@@ -67,7 +70,7 @@ fn provider_name(provider: Option<Provider>) -> &'static str {
 }
 
 /// `gemini default 5h`, the subject of a text line.
-fn subject(row: &UsageRow) -> String {
+pub(super) fn subject(row: &UsageRow) -> String {
     let account = row.account.as_deref().unwrap_or("state");
     format!("{} {account} {}", provider_name(row.provider), window_label(row.window.as_ref()))
 }
@@ -94,7 +97,18 @@ impl Vigil {
     fn usage_rows(&self) -> Vec<UsageRow> {
         let mut rows = UsageStore::new(self.store.clone()).rows(self.clock.now());
         for (provider, usable) in self.usage_probes.setup() {
-            let Err(reason) = usable else { continue };
+            // CLAIM(usage-prepoll-row): a usable provider with nothing stored
+            // yet is listed as unknown, "not polled yet", one row per known
+            // window or one `window: null` row, with no figures and without
+            // starting a probe [ruling 10; usable_codex_and_gemini_appear_before_the_first_poll].
+            let reason = match usable {
+                Err(reason) => reason,
+                // ↳ CLAIM(usage-prepoll-row)
+                // tq-mutant M-205 skip-branch assumes=A-105 killed-by=usable_codex_and_gemini_appear_before_the_first_poll
+                // | Ok(()) => continue,
+                Ok(()) if rows.iter().any(|row| row.provider == Some(provider)) => continue,
+                Ok(()) => NOT_POLLED.to_owned(),
+            };
             let mut stored = false;
             for row in rows.iter_mut().filter(|row| row.provider == Some(provider)) {
                 stored = true;
@@ -112,11 +126,15 @@ impl Vigil {
                 // tq-mutant M-187 condition assumes=A-87 killed-by=a_set_up_provider_without_credentials_is_a_row_with_its_reason
                 // | let windows: Vec<Option<Window>> = if true { vec![None] } else { known.into_iter().map(Some).collect() };
                 let windows: Vec<Option<Window>> = if known.is_empty() { vec![None] } else { known.into_iter().map(Some).collect() };
+                // ↳ CLAIM(usage-prepoll-row)
+                // tq-mutant M-206 wrong-constant assumes=A-106 killed-by=usable_codex_and_gemini_appear_before_the_first_poll
+                // | let reading = || if reason == NOT_POLLED { Reading::Known(super::WindowSample { at: self.clock.now(), used_pct: 0.0, resets_at: None }) } else { Reading::Unknown(reason.clone()) };
+                let reading = || Reading::Unknown(reason.clone());
                 rows.extend(windows.into_iter().map(|window| UsageRow {
                     provider: Some(provider),
                     account: Some(DEFAULT_ACCOUNT.to_owned()),
                     window,
-                    reading: Reading::Unknown(reason.clone()),
+                    reading: reading(),
                 }));
             }
         }

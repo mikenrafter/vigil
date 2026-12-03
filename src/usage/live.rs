@@ -26,6 +26,7 @@ use super::polling::{
     probe_command_fed,
 };
 use crate::{
+    advisory_eval::{Advice, AdviceKind},
     clock::Timestamp,
     config::{Config, find_on_path},
     engine::Vigil,
@@ -291,15 +292,21 @@ impl Vigil {
     /// (live hold, poll interval, `credit.lock`) and bounded by the probe
     /// timeout and the call's budget. Failures are recorded, never raised
     /// [spec §2, slice 5; keepalive_polls_gemini_only_while_a_hold_is_live_and_reuses_the_poll].
-    pub(crate) async fn refresh_usage(&self, budget_end: Instant) {
+    ///
+    /// CLAIM(probe-outage-delivery): returns the one-time `probe broken since
+    /// <first failure>` line of each provider whose refresh crossed the
+    /// failure threshold, as advice for this call's envelope [spec R1
+    /// ceiling, ruling 9; keepalive_announces_the_third_failed_poll_once_across_processes].
+    pub(crate) async fn refresh_usage(&self, budget_end: Instant) -> Vec<Advice> {
         let usage = UsageStore::new(self.store.clone());
+        let mut notices = Vec::new();
         // ↳ CLAIM(usage-keepalive-entry)
         // tq-mutant M-170 drop-effect assumes=A-70 killed-by=keepalive_polls_gemini_only_while_a_hold_is_live_and_reuses_the_poll,cancelling_a_call_during_a_usage_probe_leaves_no_probe_descendants
         // | for provider in Vec::<Provider>::new() {
         for provider in self.usage_probes.providers() {
             let left = budget_end.saturating_duration_since(Instant::now()).saturating_sub(crate::credit::CALL_MARGIN);
             if left.is_zero() {
-                return;
+                return notices;
             }
             let timeout = PROBE_TIMEOUT.min(left);
             let now = self.clock.now();
@@ -307,8 +314,26 @@ impl Vigil {
             // ↳ CLAIM(account-poll-cadence)
             // tq-mutant M-171 skip-branch assumes=A-71 killed-by=keepalive_polls_gemini_only_while_a_hold_is_live_and_reuses_the_poll
             // | let _ = (&usage, account, self.usage_probes.probe(provider, now, timeout).await);
-            let _ = usage.refresh(account, now, || self.usage_probes.probe(provider, now, timeout)).await;
+            let notice = usage.refresh(account, now, || self.usage_probes.probe(provider, now, timeout)).await;
+            // ↳ CLAIM(probe-outage-delivery)
+            // tq-mutant M-207 drop-effect assumes=A-107 killed-by=keepalive_announces_the_third_failed_poll_once_across_processes
+            // | let _ = notice; let notice: std::io::Result<Option<String>> = Ok(None);
+            if let Ok(Some(line)) = notice {
+                let head = format!("{} {DEFAULT_ACCOUNT}", serde_json::to_value(provider).ok().and_then(|name| name.as_str().map(str::to_owned)).unwrap_or_default());
+                notices.push(Advice {
+                    id: format!("usage-{}-outage", head.replace(' ', "-")),
+                    kind: AdviceKind::Unavailable,
+                    message: format!("{head}: {line}"),
+                    checked_at: now,
+                    value: None,
+                    resets_at: None,
+                    resets_error: None,
+                    window: None,
+                    unit: None,
+                });
+            }
         }
+        notices
     }
 }
 

@@ -465,6 +465,9 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             Ok(0)
         }
         Command::Hold { item: Some(HoldItemCommand::Add { id, work, label, expect_s, cap, meta }), .. } => {
+            // ↳ CLAIM(dispatch-transport-parity)
+            // tq-mutant M-191 drop-effect assumes=A-91 killed-by=dispatch_reserve_keeps_quota_visible_and_flags_nonfitting_cli_and_mcp_runs
+            // | print_json(&vigil::ItemReport { advice: None, ..vigil.hold_add(&WatchId::parse(&id)?, vigil::HoldItemRequest { work, expect_s, label, cap, meta: meta.into_iter().collect() }).await? })?;
             print_json(&vigil.hold_add(&WatchId::parse(&id)?, vigil::HoldItemRequest { work, expect_s, label, cap, meta: meta.into_iter().collect() }).await?)?;
             Ok(0)
         }
