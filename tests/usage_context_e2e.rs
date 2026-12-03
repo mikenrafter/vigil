@@ -9,6 +9,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Command,
+    sync::Barrier,
     time::{Duration, SystemTime},
 };
 
@@ -553,6 +554,61 @@ fn threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate() {
             "step {step}"
         );
     }
+}
+
+#[test]
+fn concurrent_keepalives_claim_a_context_crossing_once() {
+    // why: two processes can both return a notice if delivery precedes the ledger claim.
+    // proves: CLAIM(context-agent-delivery)
+    // catches: M-262 return context notices without acquiring the crossing ledger lock.
+    // reaches: when two keepalives find the same crossing, then only a committed claim can announce it.
+    let rig = ContextRig::claude();
+    rig.hold();
+    rig.claude_turn(&rig.claude_path(), 401_000, 2, 0, 0);
+    let race = |ids: [&str; 2]| {
+        for id in ids {
+            rig.prepare_tick(id);
+        }
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let workers = ids.map(|id| {
+                let start = &start;
+                let rig = &rig;
+                scope.spawn(move || {
+                    start.wait();
+                    rig.run(&["keepalive", id, "--max-s", "30"])
+                })
+            });
+            workers.map(|worker| worker.join().unwrap())
+        })
+    };
+    let lock = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(rig.sandbox.state_root().join("context-crossings.json.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let blocked = race(["blocked-left", "blocked-right"]);
+    lock.unlock().unwrap();
+
+    let released = race(["released-left", "released-right"]);
+    let notices = |envelopes: &[Value; 2]| {
+        envelopes
+            .iter()
+            .flat_map(thresholds)
+            .map(|(id, value)| (id.to_owned(), value))
+            .collect::<Vec<_>>()
+    };
+    let statuses = [&blocked, &released].map(|pair| pair.each_ref().map(|report| &report["status"]));
+    let notice = format!("{CLAUDE}:notice");
+    assert_eq!(
+        (statuses, notices(&blocked), notices(&released)),
+        (
+            [[&json!("fired"); 2]; 2],
+            vec![],
+            vec![(notice, Some(401_000.0))],
+        )
+    );
 }
 
 #[test]
