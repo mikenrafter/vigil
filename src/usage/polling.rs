@@ -269,6 +269,9 @@ fn observation(at: Timestamp, used: f64, resets_at: Option<Timestamp>) -> Result
     // tq-mutant M-113 condition assumes=A-13 killed-by=invalid_percentages_do_not_become_samples
     // | if used.is_finite() {
     if (0.0..=100.0).contains(&used) {
+        // tq-mutant M-276 wrong-fallback assumes=A-176 replaces=2 killed-by=claude_reset_equal_to_observation_is_unset,codex_past_reset_is_unset,antigravity_untouched_pool_has_no_reset
+        // | return Ok(WindowSample { at, used_pct: used as f32, resets_at });
+        let resets_at = resets_at.filter(|reset| *reset > at);
         Ok(WindowSample { at, used_pct: used as f32, resets_at })
     } else {
         Err(format!("used percentage {used} is outside 0..=100"))
