@@ -169,7 +169,8 @@ impl Vigil {
     /// [spec §6, R1; advice_replaces_the_reading_with_the_probe_error].
     pub(crate) fn usage_advice(&self) -> Vec<Advice> {
         let now = self.clock.now();
-        self.usage_rows()
+        let snapshot = self.usage_snapshot();
+        let mut advice: Vec<_> = self.usage_rows_from(&snapshot, now)
             .iter()
             .map(|row| {
                 let id = format!("usage-{}", subject(row).replace(' ', "-"));
@@ -200,7 +201,22 @@ impl Vigil {
                     },
                 }
             })
-            .collect()
+            .collect();
+        // CLAIM(usage-state-unwritable): the process that could not publish
+        // either generation warns until the snapshot supersedes its failure
+        // [review S18; r3_unwritable_state_warns_the_writer_and_bounds_other_readers].
+        // ↳ CLAIM(usage-state-unwritable)
+        // tq-mutant M-259 drop-effect assumes=A-159 killed-by=r3_unwritable_state_warns_the_writer_and_bounds_other_readers
+        // | if let Some(at) = snapshot.last_unpublished_attempt().filter(|_| false) {
+        if let Some(at) = snapshot.last_unpublished_attempt() {
+            let path = self.store.usage_state_path();
+            advice.push(Advice::unavailable(
+                "usage-state-unwritable",
+                &format!("could not publish provider usage to {}", path.display()),
+                at,
+            ));
+        }
+        advice
     }
 }
 

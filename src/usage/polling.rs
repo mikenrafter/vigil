@@ -487,7 +487,7 @@ impl AccountState {
         // inclusive, then unknown [spec R2 ceiling;
         // a_cache_read_expires_only_after_two_poll_intervals].
         // ↳ CLAIM(cache-freshness)
-        // tq-mutant M-117 wrong-constant assumes=A-17 killed-by=a_cache_read_expires_only_after_two_poll_intervals
+        // tq-mutant M-117 wrong-constant assumes=A-17 killed-by=a_cache_read_expires_only_after_two_poll_intervals,r3_unwritable_state_warns_the_writer_and_bounds_other_readers
         // | if age <= i64::MAX {
         if age <= CACHE_LIFETIME_S {
             Reading::Known(*latest)
@@ -523,29 +523,14 @@ impl UsageState {
         self.unpublished.iter().flatten().find(|mark| mark.is(account))
     }
 
-    /// CLAIM(account-poll-cadence): each account's latest attempt sets its
-    /// next due time, including a poll error or a publication failure.
-    /// A clock that went backwards allows a new poll [spec R1, R2;
-    /// refresh_opens_at_two_hundred_forty_seconds;
-    /// r2_failed_publication_still_counts_as_an_attempt].
-    fn next_due(&self, account: Account<'_>, now: Timestamp) -> Option<Timestamp> {
+    fn last_attempt(&self, account: Account<'_>) -> Option<Timestamp> {
         // ↳ CLAIM(account-poll-cadence)
         // tq-mutant M-123 skip-branch assumes=A-23 killed-by=a_failed_attempt_uses_the_same_shared_poll_interval
         // | let polled_at = self.account(account).filter(|state| state.outage.is_none()).map(|state| state.polled_at);
         let polled_at = self.account(account).map(|state| state.polled_at);
         // tq-mutant M-255 wrong-argument assumes=A-155 killed-by=r2_failed_publication_still_counts_as_an_attempt
-        // | let attempt = polled_at;
-        let attempt = self.unpublished(account).map(|mark| mark.at).or(polled_at);
-        let attempt = attempt?;
-        let elapsed = now.secs_since(attempt);
-        // ↳ CLAIM(account-poll-cadence)
-        // tq-mutant M-116 boundary assumes=A-16 killed-by=refresh_opens_at_two_hundred_forty_seconds
-        // | if (0..=POLL_INTERVAL_S).contains(&elapsed) {
-        if (0..POLL_INTERVAL_S).contains(&elapsed) {
-            Some(attempt.plus_secs(POLL_INTERVAL_S.unsigned_abs()))
-        } else {
-            None
-        }
+        // | polled_at
+        self.unpublished(account).map(|mark| mark.at).or(polled_at)
     }
 
     fn mark_unpublished(&mut self, mark: UnpublishedRefresh) {
@@ -718,16 +703,18 @@ impl UsageStore {
         // reaches the provider however many processes refresh at once
         // [spec R2; contending_processes_share_the_credit_lock_and_persist_one_sample].
         // ↳ CLAIM(shared-usage-lock)
-        // tq-mutant M-119 order assumes=A-19 replaces=6 killed-by=contending_processes_share_the_credit_lock_and_persist_one_sample
+        // tq-mutant M-119 order assumes=A-19 replaces=7 killed-by=contending_processes_share_the_credit_lock_and_persist_one_sample
         // | let outcome = probe().await;
         // | let Some(lock) = self.store.try_lock_credit()? else { return Ok(None) };
-        // | let state = self.snapshot().state.unwrap_or_default();
-        // | if state.next_due(account, now).is_some() { return Ok(None) }
+        // | let snapshot = self.snapshot();
+        // | if snapshot.next_due(account, now).is_some() { return Ok(None) }
+        // | let state = snapshot.state.unwrap_or_default();
         let Some(lock) = self.store.try_lock_credit()? else { return Ok(None) };
-        let state = self.snapshot().state.unwrap_or_default();
-        if state.next_due(account, now).is_some() {
+        let snapshot = self.snapshot();
+        if snapshot.next_due(account, now).is_some() {
             return Ok(None);
         }
+        let state = snapshot.state.unwrap_or_default();
         let outcome = probe().await;
         let mut next = state.clone();
         next.unpublished.get_or_insert_default().retain(|mark| !mark.is(account));
@@ -805,16 +792,21 @@ impl UsageStore {
             if state.unpublished.is_none() {
                 state.unpublished = Some(self.load_legacy_unpublished(state));
             }
-            for failure in local.iter() {
+        }
+        let mut unpublished_locally = Vec::new();
+        for failure in local.iter() {
+            if let Ok(state) = &mut state {
                 let account = failure.mark.account();
                 let polled_at = state.account(account).map(|state| state.polled_at);
                 let no_newer_failure = state.unpublished(account).is_none_or(|mark| mark.at < failure.mark.at);
-                if polled_at == failure.polled_at && no_newer_failure {
-                    state.mark_unpublished(failure.mark.clone());
+                if polled_at != failure.polled_at || !no_newer_failure {
+                    continue;
                 }
+                state.mark_unpublished(failure.mark.clone());
             }
+            unpublished_locally.push(failure.mark.clone());
         }
-        UsageSnapshot { state }
+        UsageSnapshot { state, unpublished_locally }
     }
 
     #[cfg(test)]
@@ -884,11 +876,36 @@ impl UsageStore {
 #[derive(PartialEq)]
 pub(crate) struct UsageSnapshot {
     state: Result<UsageState, String>,
+    unpublished_locally: Vec<UnpublishedRefresh>,
 }
 
 impl UsageSnapshot {
+    /// CLAIM(account-poll-cadence): each account's latest attempt sets its
+    /// next due time, including a local attempt when state is unreadable.
+    /// A clock that went backwards allows a new poll [spec R1, R2, review S19;
+    /// refresh_opens_at_two_hundred_forty_seconds;
+    /// r3_unreadable_state_keeps_local_poll_cadence].
     fn next_due(&self, account: Account<'_>, now: Timestamp) -> Option<Timestamp> {
-        self.state.as_ref().ok().and_then(|state| state.next_due(account, now))
+        let attempt = match &self.state {
+            Ok(state) => state.last_attempt(account),
+            // ↳ CLAIM(account-poll-cadence)
+            // tq-mutant M-260 wrong-fallback assumes=A-160 killed-by=r3_unreadable_state_keeps_local_poll_cadence
+            // | Err(_) => None,
+            Err(_) => self.unpublished_locally.iter().find(|mark| mark.is(account)).map(|mark| mark.at),
+        }?;
+        let elapsed = now.secs_since(attempt);
+        // ↳ CLAIM(account-poll-cadence)
+        // tq-mutant M-116 boundary assumes=A-16 killed-by=refresh_opens_at_two_hundred_forty_seconds
+        // | if (0..=POLL_INTERVAL_S).contains(&elapsed) {
+        if (0..POLL_INTERVAL_S).contains(&elapsed) {
+            Some(attempt.plus_secs(POLL_INTERVAL_S.unsigned_abs()))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn last_unpublished_attempt(&self) -> Option<Timestamp> {
+        self.unpublished_locally.iter().map(|mark| mark.at).max()
     }
 
     /// Every stored window's reading: per account its
