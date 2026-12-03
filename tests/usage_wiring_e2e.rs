@@ -304,7 +304,7 @@ fn a_refresh_that_cannot_publish_warns_and_discards_the_provider_snapshot() {
 
 #[test]
 // why: failed usage saves force the same call's credit check to fall back to transcripts.
-// catches: M-175 bypass the usage reader and its fallback order.
+// catches: M-246 keep the previous quota file after falling back to transcripts.
 // reaches: when the Claude poll cannot be saved, then advice and credit treat the quota as unknown.
 fn credit_falls_back_to_transcripts_after_an_unsaved_refresh() {
     let rig = Rig::new();
@@ -334,8 +334,8 @@ fn credit_falls_back_to_transcripts_after_an_unsaved_refresh() {
         .find(|entry| entry["id"] == "usage-claude-default-5h").unwrap();
     assert_eq!(row["kind"], "unavailable", "{envelope}");
     let credit = &envelope["cache"]["credit_check"];
-    assert_eq!((credit["source"].as_str(), credit["on_credits"].as_bool()),
-        (Some("transcripts"), Some(true)), "{envelope}");
+    assert_eq!((credit["source"].as_str(), credit["on_credits"].as_bool(), root.join("usage-state.json").exists()),
+        (Some("transcripts"), Some(true), false), "{envelope}");
 }
 
 #[test]

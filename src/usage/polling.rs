@@ -695,7 +695,7 @@ impl UsageStore {
                 // possible. The writer masks its readings even if unlink fails
                 // [an_unsaved_refresh_unlinks_the_previous_usage_snapshot,
                 // r3_unwritable_state_warns_the_writer_and_bounds_other_readers].
-                // tq-mutant M-246 drop-effect assumes=A-146 killed-by=an_unsaved_refresh_unlinks_the_previous_usage_snapshot
+                // tq-mutant M-246 drop-effect assumes=A-146 killed-by=an_unsaved_refresh_unlinks_the_previous_usage_snapshot,a_refresh_that_cannot_publish_warns_and_discards_the_provider_snapshot,credit_falls_back_to_transcripts_after_an_unsaved_refresh
                 // | let _ = &lock;
                 self.store.discard_usage_state(&lock);
                 *local = Some(now);

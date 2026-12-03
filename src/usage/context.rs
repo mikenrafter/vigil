@@ -205,6 +205,9 @@ impl Vigil {
 
     pub(crate) async fn context_transitions(&self, interval_s: u64) -> Vec<Advice> {
         let reader = self.context_reader();
+        if reader.live_runs(self.clock.now()).is_none() {
+            return Vec::new();
+        }
         // tq-mutant M-282 wrong-fallback assumes=A-182 replaces=6 killed-by=a_context_ledger_wait_releases_the_async_worker
         // | reader.context_transitions(interval_s)
         match tokio::task::spawn_blocking(move || reader.context_transitions(interval_s)).await {
@@ -466,9 +469,6 @@ impl ContextReader {
     /// threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate,
     /// cache_expiry_follows_the_last_write_and_the_keepalive_window].
     fn context_transitions(&self, interval_s: u64) -> Vec<Advice> {
-        if self.live_runs(self.clock.now()).is_none() {
-            return Vec::new();
-        }
         let collect = |mut states: Option<&mut BTreeMap<String, SessionState>>| {
             let now = self.clock.now();
             let Some(live) = self.live_runs(now) else { return Vec::new() };

@@ -502,7 +502,7 @@ impl Vigil {
         for candidate in candidates {
             // ↳ CLAIM(dispatch-live-plan-sum)
             // tq-mutant M-214 condition assumes=A-114 killed-by=dispatch_sums_open_items_and_only_the_remaining_tasks_of_live_plans
-            // | let account: Vec<&OpenItem> = items.iter().collect();
+            // | let account: Vec<&OpenItem> = items.iter().filter(|_| true).collect();
             let account: Vec<&OpenItem> = items.iter().filter(|item| item.pool == candidate.pool).collect();
             let workload = workload_s(&account, now);
             let note = overdue_note(&account, candidate, now);
