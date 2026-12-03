@@ -151,7 +151,17 @@ struct PublisherState {
 struct Sent {
     fingerprint: String,
     page: PathBuf,
+    /// The page's device and inode right after it was written. T3 pins them at
+    /// PUT, so a page replaced by rename must be sent again.
+    #[serde(default)]
+    file_id: Option<(u64, u64)>,
     idle_since: Option<Timestamp>,
+}
+
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
 }
 
 pub async fn run_worker(update: &str, lookup: impl Fn(&str) -> Option<String>) {
@@ -209,7 +219,11 @@ async fn publish(update: Update, target: PanelTarget) -> Result<(), String> {
         ])
         .to_string(),
     );
-    if state.sent.as_ref().is_some_and(|sent| sent.fingerprint == fingerprint) {
+    if state
+        .sent
+        .as_ref()
+        .is_some_and(|sent| sent.fingerprint == fingerprint && sent.file_id.is_some() && sent.file_id == file_id(&sent.page))
+    {
         return checkpoint(&state_path, &state).map_err(Into::into);
     }
 
@@ -237,6 +251,7 @@ async fn publish(update: Update, target: PanelTarget) -> Result<(), String> {
         let _ = std::fs::remove_file(&page);
         return Err("HTML path is not UTF-8".into());
     };
+    let page_id = file_id(&page);
     body["html"] = json!({"path": path});
     let encoded = body.to_string();
     if encoded.len() > 2048 {
@@ -289,6 +304,7 @@ async fn publish(update: Update, target: PanelTarget) -> Result<(), String> {
     let previous = state.sent.replace(Sent {
         fingerprint,
         page,
+        file_id: page_id,
         idle_since,
     });
     checkpoint(&state_path, &state)?;
