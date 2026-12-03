@@ -19,8 +19,9 @@
 //!
 //! Mating parts: the estimator in `usage.rs` consumes [`UsageStore::history`];
 //! `Store::save_usage_state` is the only writer of the state file and
-//! [`UsageStore`]'s bounded load its only reader. Usage readers (advice,
-//! `vigil usage`, credit) are switched over in slice 4.
+//! [`UsageStore`]'s bounded load its only reader. `live.rs` supplies the
+//! probes and calls refresh from keepalive; `report.rs` (advice, `vigil
+//! usage`) and `credit.rs` read through [`UsageStore::rows`].
 
 use super::{WindowSample, same_instance};
 use crate::{
@@ -267,10 +268,21 @@ pub(crate) async fn probe_command(
     command: &mut tokio::process::Command,
     timeout: Duration,
 ) -> Result<String, String> {
-    use tokio::io::AsyncReadExt as _;
+    probe_command_fed(command, None, timeout).await
+}
+
+/// [`probe_command`] with `input` written to the probe's stdin and then
+/// closed, so a secret reaches the probe without its command line or
+/// environment. `None` gives no stdin, as [`probe_command`].
+pub(crate) async fn probe_command_fed(
+    command: &mut tokio::process::Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<String, String> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let program = command.as_std().get_program().to_string_lossy().into_owned();
     command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
@@ -280,7 +292,14 @@ pub(crate) async fn probe_command(
         .map_err(|error| format!("cannot start {program}: {error}"))?;
     let mut guard = GroupGuard::of(&child);
     let mut stdout = child.stdout.take().ok_or("probe stdout is not piped")?;
+    let stdin = child.stdin.take();
     let run = async {
+        if let (Some(mut stdin), Some(input)) = (stdin, input) {
+            stdin
+                .write_all(input)
+                .await
+                .map_err(|error| format!("writing to {program}: {error}"))?;
+        }
         let mut output = Vec::new();
         (&mut stdout)
             .take(MAX_PROBE_OUTPUT_BYTES as u64 + 1)
@@ -314,6 +333,16 @@ pub(crate) async fn probe_command(
 pub(crate) enum Reading {
     Known(WindowSample),
     Unknown(String),
+}
+
+/// One row of [`UsageStore::rows`]. `provider` and `account` are `None` only
+/// for an unreadable state file, `window` for an account with no window yet.
+#[derive(Debug)]
+pub(crate) struct UsageRow {
+    pub(crate) provider: Option<Provider>,
+    pub(crate) account: Option<String>,
+    pub(crate) window: Option<Window>,
+    pub(crate) reading: Reading,
 }
 
 /// `<root>/usage-state.json`.
@@ -355,6 +384,39 @@ struct WindowHistory {
 impl AccountState {
     fn is(&self, account: Account<'_>) -> bool {
         self.provider == account.provider && self.id == account.id
+    }
+
+
+    /// The window's latest sample, or why there is none to show (see
+    /// [`UsageStore::read`]).
+    fn reading(&self, window: &Window, now: Timestamp) -> Reading {
+        // CLAIM(failure-is-unknown): after a failed poll every window of the
+        // account reads as unknown with that poll's error, even while its
+        // last sample is within the cache lifetime [spec §1, R1;
+        // failed_refresh_replaces_a_fresh_reading_with_its_error].
+        // ↳ CLAIM(failure-is-unknown)
+        // tq-mutant M-114 wrong-fallback assumes=A-14 killed-by=failed_refresh_replaces_a_fresh_reading_with_its_error
+        // | if let Some(outage) = self.outage.as_ref().filter(|_| self.samples(window).is_empty()) {
+        if let Some(outage) = &self.outage {
+            return Reading::Unknown(outage.error.clone());
+        }
+        let Some(latest) = self.samples(window).last() else {
+            return Reading::Unknown("no sample".into());
+        };
+        let age = now.secs_since(latest.at);
+        // CLAIM(cache-freshness): a sample is current for CACHE_LIFETIME_S
+        // inclusive, then unknown [spec R2 ceiling;
+        // a_cache_read_expires_only_after_two_poll_intervals].
+        // ↳ CLAIM(cache-freshness)
+        // tq-mutant M-117 wrong-constant assumes=A-17 killed-by=a_cache_read_expires_only_after_two_poll_intervals
+        // | if age <= i64::MAX {
+        if age <= CACHE_LIFETIME_S {
+            Reading::Known(*latest)
+        } else {
+            Reading::Unknown(format!(
+                "latest sample is {age} s old, past the {CACHE_LIFETIME_S} s cache lifetime"
+            ))
+        }
     }
 
     fn samples(&self, window: &Window) -> &[WindowSample] {
@@ -561,40 +623,38 @@ impl UsageStore {
     /// the account's latest poll failed (its error), the sample is older than
     /// [`CACHE_LIFETIME_S`], or the state file is unreadable.
     pub(crate) fn read(&self, account: Account<'_>, window: &Window, now: Timestamp) -> Reading {
+        match self.load() {
+            Ok(state) => state.account(account).map_or_else(|| Reading::Unknown("no sample".into()), |account| account.reading(window, now)),
+            Err(reason) => Reading::Unknown(reason),
+        }
+    }
+
+    /// Every stored window's [`UsageStore::read`] answer, from one bounded
+    /// load: per account its windows in stored order, and an account with no
+    /// window yet as one row with no window. An unreadable state file is one
+    /// row with no provider. Never probes.
+    pub(crate) fn rows(&self, now: Timestamp) -> Vec<UsageRow> {
         let state = match self.load() {
             Ok(state) => state,
-            Err(reason) => return Reading::Unknown(reason),
+            Err(reason) => return vec![UsageRow { provider: None, account: None, window: None, reading: Reading::Unknown(reason) }],
         };
-        let Some(account) = state.account(account) else {
-            return Reading::Unknown("no sample".into());
-        };
-        // CLAIM(failure-is-unknown): after a failed poll every window of the
-        // account reads as unknown with that poll's error, even while its
-        // last sample is within the cache lifetime [spec §1, R1;
-        // failed_refresh_replaces_a_fresh_reading_with_its_error].
-        // ↳ CLAIM(failure-is-unknown)
-        // tq-mutant M-114 wrong-fallback assumes=A-14 killed-by=failed_refresh_replaces_a_fresh_reading_with_its_error
-        // | if let Some(outage) = account.outage.as_ref().filter(|_| account.samples(window).is_empty()) {
-        if let Some(outage) = &account.outage {
-            return Reading::Unknown(outage.error.clone());
+        let mut rows = Vec::new();
+        for account in &state.accounts {
+            let row = |window: Option<&Window>, reading| UsageRow {
+                provider: Some(account.provider),
+                account: Some(account.id.clone()),
+                window: window.cloned(),
+                reading,
+            };
+            if account.windows.is_empty() {
+                let reason = account.outage.as_ref().map_or_else(|| "no sample".to_owned(), |outage| outage.error.clone());
+                rows.push(row(None, Reading::Unknown(reason)));
+            }
+            for history in &account.windows {
+                rows.push(row(Some(&history.window), account.reading(&history.window, now)));
+            }
         }
-        let Some(latest) = account.samples(window).last() else {
-            return Reading::Unknown("no sample".into());
-        };
-        let age = now.secs_since(latest.at);
-        // CLAIM(cache-freshness): a sample is current for CACHE_LIFETIME_S
-        // inclusive, then unknown [spec R2 ceiling;
-        // a_cache_read_expires_only_after_two_poll_intervals].
-        // ↳ CLAIM(cache-freshness)
-        // tq-mutant M-117 wrong-constant assumes=A-17 killed-by=a_cache_read_expires_only_after_two_poll_intervals
-        // | if age <= i64::MAX {
-        if age <= CACHE_LIFETIME_S {
-            Reading::Known(*latest)
-        } else {
-            Reading::Unknown(format!(
-                "latest sample is {age} s old, past the {CACHE_LIFETIME_S} s cache lifetime"
-            ))
-        }
+        rows
     }
 
     /// Up to `limit` newest retained observations, oldest first.

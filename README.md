@@ -107,7 +107,7 @@ vigil uses these only when they are installed. [docs/integrations.md](docs/integ
 | Tool | What vigil does with it |
 |---|---|
 | [qex](https://github.com/stephenc/qex) | Hold items `qex:<job>` and `idle:<dir>` wait on queued jobs. |
-| [usagewindow](https://github.com/mikenrafter/usagewindow) (`uw`) | On main-session calls, notices changes in Claude usage-credit state, ends the current wait with an event, and can run your hook. Without `uw`, vigil reads recent Claude Code session transcripts instead. |
+| `curl` with Claude credentials, `codex`, `agy` | While a hold is live, vigil polls each provider's usage windows at most every 240 s. `vigil usage` and advice show the quota left and reset time. On main-session calls, the stored Claude windows decide whether the account is on usage credits; a change ends the current wait with an event and can run your hook. Without a Claude reading, vigil reads recent Claude Code session transcripts instead. |
 | [Boat](https://boat.dev) | A first-use advisory counts remaining plan plus credit hours and warns at 10 hours or less. Seeded only if `boat` is on `PATH` and the advisories file does not exist. |
 | T3 Code | Delegated runs with nothing to sense join a hold as `none` items and end with `vigil hold done`. |
 | BabelTele | Set `VIGIL_COLD_SUMMARY` to change the summary `vigil cold` asks for. |

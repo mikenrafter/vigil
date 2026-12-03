@@ -1079,23 +1079,33 @@ fn a_failure_at_the_rename_stage_through_the_binary_keeps_the_old_file_and_still
 // ---- auto-interval (docs/specs/auto-interval.md) --------------------------------
 //
 // The sandbox HOME is the only place vigil looks for `~/.claude/projects`, and
-// `VIGIL_UW_COMMAND` points at a fake `uw`, so none of these touches the real
-// transcripts or the real usagewindow. Every watch fires on its first tick, so
+// the sandbox state root holds a seeded usage store, so none of these touches
+// the real transcripts or a real provider. Every watch fires on its first tick, so
 // no test waits out a window; what is checked is the window vigil CHOSE
 // (`max_s`, `cache`), which is reported on the envelope.
 
 const SESSION: &str = "sess-1";
 
 /// A sandbox with a Claude transcript for `SESSION` whose newest write is `1h`
-/// (or `5m` when `one_hour` is false), and a fake `uw` that reports no credits.
-fn auto_sandbox(one_hour: bool) -> (Sandbox, std::path::PathBuf) {
-    use vigil::testing::{assistant_line, write_script, write_transcript};
+/// (or `5m` when `one_hour` is false), and a stored, current Claude usage
+/// window that reports no credits.
+fn auto_sandbox(one_hour: bool) -> Sandbox {
+    use vigil::testing::{assistant_line, write_transcript};
     let sandbox = Sandbox::new();
     let lines = if one_hour { vec![assistant_line(0, 500), assistant_line(900, 0)] } else { vec![assistant_line(900, 0), assistant_line(0, 500)] };
     write_transcript(&sandbox.home().join(".claude/projects"), "p", SESSION, &lines);
-    let fake_uw = sandbox.dir.path().join("fake-uw");
-    write_script(&fake_uw, "echo '{\"usage\": []}'");
-    (sandbox, fake_uw)
+    seed_claude_usage(&sandbox, 10.0);
+    sandbox
+}
+
+/// A current Claude 5-hour reading with `used_pct` used, as the usage probe
+/// of another live call would have stored it.
+fn seed_claude_usage(sandbox: &Sandbox, used_pct: f64) {
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let state = serde_json::json!({"accounts": [{"provider": "claude", "id": "default", "polled_at": now,
+        "windows": [{"window": {"rolling": 300}, "samples": [{"at": now, "used_pct": used_pct, "resets_at": null}]}]}]});
+    std::fs::create_dir_all(sandbox.state_root()).unwrap();
+    std::fs::write(sandbox.state_root().join("usage-state.json"), state.to_string()).unwrap();
 }
 
 fn create_with(sandbox: &Sandbox, id: &str, extra: serde_json::Value) -> std::process::Output {
@@ -1110,10 +1120,10 @@ fn create_with(sandbox: &Sandbox, id: &str, extra: serde_json::Value) -> std::pr
 
 /// `vigil keepalive <id> <args>` after one write to the watch's input, with
 /// extra environment variables, finishing inside 10 s.
-fn fire_and_keepalive(sandbox: &Sandbox, fake_uw: &std::path::Path, id: &str, args: &[&str], env: &[(&str, &str)]) -> serde_json::Value {
+fn fire_and_keepalive(sandbox: &Sandbox, id: &str, args: &[&str], env: &[(&str, &str)]) -> serde_json::Value {
     append_once(&sandbox.input(&format!("{id}.log")), "go");
     let mut command = sandbox.command();
-    command.arg("keepalive").arg(id).args(args).env("VIGIL_UW_COMMAND", fake_uw);
+    command.arg("keepalive").arg(id).args(args);
     for (name, value) in env {
         command.env(name, value);
     }
@@ -1124,12 +1134,12 @@ fn fire_and_keepalive(sandbox: &Sandbox, fake_uw: &std::path::Path, id: &str, ar
 
 /// Review S3: the first orchestrator call on a state root owes its due credit
 /// check even when its watch fires at once, so its `cache` also holds
-/// `credit_check` (the fake `uw` reports no credits). Returns `cache` without
+/// `credit_check` (the stored usage reports no credits). Returns `cache` without
 /// that key, after asserting it is there and says "not on credits".
 fn cache_without_credit_check(envelope: &serde_json::Value) -> serde_json::Value {
     let mut cache = envelope["cache"].clone();
     let check = cache.as_object_mut().expect("cache object").remove("credit_check").expect("S3: an orchestrator call that fires at once still makes its due credit check");
-    assert_eq!((&check["on_credits"], &check["source"]), (&serde_json::json!(false), &serde_json::json!("uw")), "{check}");
+    assert_eq!((&check["on_credits"], &check["source"]), (&serde_json::json!(false), &serde_json::json!("usage")), "{check}");
     cache
 }
 
@@ -1142,9 +1152,9 @@ fn the_cli_orchestrator_flag_on_a_one_hour_cache_chooses_a_3000_s_window() {
     //      watch fires at once, so the call returns immediately; AI4's clock
     //      block is there too (first call: since_last_call_s null).
     // proves: CLAIM(AI1'), CLAIM(AI3), CLAIM(AI4)
-    let (sandbox, fake_uw) = auto_sandbox(true);
+    let sandbox = auto_sandbox(true);
     assert!(create_with(&sandbox, "w", serde_json::json!({})).status.success());
-    let envelope = fire_and_keepalive(&sandbox, &fake_uw, "w", &["--orchestrator"], &[("CLAUDE_CODE_SESSION_ID", SESSION)]);
+    let envelope = fire_and_keepalive(&sandbox, "w", &["--orchestrator"], &[("CLAUDE_CODE_SESSION_ID", SESSION)]);
     assert_eq!(envelope["status"], "fired");
     assert_eq!(envelope["max_s"], 3000);
     assert_eq!(envelope["cache"]["ttl"], "1h");
@@ -1163,9 +1173,9 @@ fn without_the_flag_the_cli_window_stays_270_s() {
     //      -> 270 s and "unknown / default" (vigil did not look). A subagent
     //      shares CLAUDE_CODE_SESSION_ID, so the flag is the only difference.
     // proves: CLAIM(AI1'), CLAIM(AI6)
-    let (sandbox, fake_uw) = auto_sandbox(true);
+    let sandbox = auto_sandbox(true);
     assert!(create_with(&sandbox, "w", serde_json::json!({})).status.success());
-    let envelope = fire_and_keepalive(&sandbox, &fake_uw, "w", &[], &[("CLAUDE_CODE_SESSION_ID", SESSION)]);
+    let envelope = fire_and_keepalive(&sandbox, "w", &[], &[("CLAUDE_CODE_SESSION_ID", SESSION)]);
     assert_eq!(envelope["max_s"], 270);
     assert_eq!(envelope["cache"], serde_json::json!({"ttl": "unknown", "source": "default", "interval_s": 270}));
 }
@@ -1175,9 +1185,9 @@ fn an_explicit_max_s_beats_the_flag_and_the_cache() {
     // why: AI1' "explicit max_s still wins": --max-s 60 --orchestrator on a 1h
     //      cache -> 60 s, source explicit.
     // proves: CLAIM(AI1'), CLAIM(AI3)
-    let (sandbox, fake_uw) = auto_sandbox(true);
+    let sandbox = auto_sandbox(true);
     assert!(create_with(&sandbox, "w", serde_json::json!({})).status.success());
-    let envelope = fire_and_keepalive(&sandbox, &fake_uw, "w", &["--orchestrator", "--max-s", "60"], &[("CLAUDE_CODE_SESSION_ID", SESSION)]);
+    let envelope = fire_and_keepalive(&sandbox, "w", &["--orchestrator", "--max-s", "60"], &[("CLAUDE_CODE_SESSION_ID", SESSION)]);
     assert_eq!(envelope["max_s"], 60);
     assert_eq!(cache_without_credit_check(&envelope), serde_json::json!({"ttl": "unknown", "source": "explicit", "interval_s": 60}));
 }
@@ -1188,10 +1198,10 @@ fn a_watch_created_with_orchestrator_true_gets_the_long_window_without_the_flag(
     //      fields must be accepted over the CLI (expect_s, stall_s). The
     //      keepalive carries no flag.
     // proves: CLAIM(AI1'), CLAIM(AI5)
-    let (sandbox, fake_uw) = auto_sandbox(true);
+    let sandbox = auto_sandbox(true);
     let created = create_with(&sandbox, "w", serde_json::json!({"orchestrator": true, "expect_s": 600, "stall_s": 120}));
     assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
-    let envelope = fire_and_keepalive(&sandbox, &fake_uw, "w", &[], &[("CLAUDE_CODE_SESSION_ID", SESSION)]);
+    let envelope = fire_and_keepalive(&sandbox, "w", &[], &[("CLAUDE_CODE_SESSION_ID", SESSION)]);
     assert_eq!(envelope["max_s"], 3000);
     assert_eq!(envelope["cache"]["source"], "claude-transcript");
 }
@@ -1202,13 +1212,13 @@ fn codex_is_recognised_from_the_environment_and_gets_the_codex_default() {
     //      270 s, 5m / codex-default. AGENT=claude, as on the dev machine, is
     //      not Codex (checked in the same test: it falls to unknown/default).
     // proves: CLAIM(AI1'), CLAIM(AI3)
-    let (sandbox, fake_uw) = auto_sandbox(true);
+    let sandbox = auto_sandbox(true);
     assert!(create_with(&sandbox, "w", serde_json::json!({})).status.success());
-    let envelope = fire_and_keepalive(&sandbox, &fake_uw, "w", &["--orchestrator"], &[("AGENT", "codex")]);
+    let envelope = fire_and_keepalive(&sandbox, "w", &["--orchestrator"], &[("AGENT", "codex")]);
     assert_eq!(cache_without_credit_check(&envelope), serde_json::json!({"ttl": "5m", "source": "codex-default", "interval_s": 270}));
 
     assert!(create_with(&sandbox, "v", serde_json::json!({})).status.success());
-    let claude = fire_and_keepalive(&sandbox, &fake_uw, "v", &["--orchestrator"], &[("AGENT", "claude")]);
+    let claude = fire_and_keepalive(&sandbox, "v", &["--orchestrator"], &[("AGENT", "claude")]);
     assert_eq!(claude["cache"], serde_json::json!({"ttl": "unknown", "source": "default", "interval_s": 270}));
 }
 
@@ -1227,9 +1237,9 @@ fn antigravity_is_recognised_from_the_environment_and_gets_a_150_s_window() {
         ("agy-conv", "ANTIGRAVITY_CONVERSATION_ID", "conv-1"),
         ("agy-flag", "ANTIGRAVITY_AGENT", "1"),
     ] {
-        let (case_sandbox, case_uw) = auto_sandbox(true);
+        let case_sandbox = auto_sandbox(true);
         assert!(create_with(&case_sandbox, id, serde_json::json!({})).status.success());
-        let envelope = fire_and_keepalive(&case_sandbox, &case_uw, id, &["--orchestrator"], &[(env_var, val)]);
+        let envelope = fire_and_keepalive(&case_sandbox, id, &["--orchestrator"], &[(env_var, val)]);
         assert_eq!(envelope["max_s"], 150, "{id}");
         assert_eq!(
             cache_without_credit_check(&envelope),
@@ -1238,16 +1248,16 @@ fn antigravity_is_recognised_from_the_environment_and_gets_a_150_s_window() {
         );
     }
 
-    let (sandbox, fake_uw) = auto_sandbox(true);
+    let sandbox = auto_sandbox(true);
 
     assert!(create_with(&sandbox, "agy-sub", serde_json::json!({})).status.success());
-    let sub = fire_and_keepalive(&sandbox, &fake_uw, "agy-sub", &[], &[("ANTIGRAVITY_CONVERSATION_ID", "conv-1")]);
+    let sub = fire_and_keepalive(&sandbox, "agy-sub", &[], &[("ANTIGRAVITY_CONVERSATION_ID", "conv-1")]);
     assert_eq!(sub["max_s"], 150);
     assert_eq!(sub["cache"], serde_json::json!({"ttl": "unknown", "source": "default", "interval_s": 150}));
 
     // Positive control: Claude alone with the 1h transcript still gets 3000 s.
     assert!(create_with(&sandbox, "claude-ctrl", serde_json::json!({})).status.success());
-    let ctrl = fire_and_keepalive(&sandbox, &fake_uw, "claude-ctrl", &["--orchestrator"], &[("CLAUDE_CODE_SESSION_ID", SESSION)]);
+    let ctrl = fire_and_keepalive(&sandbox, "claude-ctrl", &["--orchestrator"], &[("CLAUDE_CODE_SESSION_ID", SESSION)]);
     assert_eq!(ctrl["cache"]["interval_s"], 3000);
 
     for (id, extra) in [
@@ -1257,7 +1267,6 @@ fn antigravity_is_recognised_from_the_environment_and_gets_a_150_s_window() {
         assert!(create_with(&sandbox, id, serde_json::json!({})).status.success());
         let mixed = fire_and_keepalive(
             &sandbox,
-            &fake_uw,
             id,
             &["--orchestrator"],
             &[("ANTIGRAVITY_CONVERSATION_ID", "conv-1"), extra],
@@ -1273,7 +1282,7 @@ fn antigravity_is_recognised_from_the_environment_and_gets_a_150_s_window() {
 /// `parent_name`, after one write to the watch's input. The environment is
 /// cleared except for what `fire_and_keepalive` would pass, so the only
 /// Antigravity evidence is the process tree.
-fn fire_and_keepalive_under(sandbox: &Sandbox, fake_uw: &std::path::Path, parent_name: &str, id: &str, args: &[&str], env: &[(&str, &str)]) -> serde_json::Value {
+fn fire_and_keepalive_under(sandbox: &Sandbox, parent_name: &str, id: &str, args: &[&str], env: &[(&str, &str)]) -> serde_json::Value {
     append_once(&sandbox.input(&format!("{id}.log")), "go");
     let bin_dir = sandbox.dir.path().join("fake-parents");
     std::fs::create_dir_all(&bin_dir).unwrap();
@@ -1286,7 +1295,7 @@ fn fire_and_keepalive_under(sandbox: &Sandbox, fake_uw: &std::path::Path, parent
     let mut command = std::process::Command::new(&parent);
     sandbox.configure(&mut command);
     // `"$@"; exit $?` keeps the shell alive as vigil's parent (no exec of the last command).
-    command.args(["-c", "\"$@\"; exit $?", "sh", vigil_bin(), "keepalive", id]).args(args).env("VIGIL_UW_COMMAND", fake_uw);
+    command.args(["-c", "\"$@\"; exit $?", "sh", vigil_bin(), "keepalive", id]).args(args);
     for (name, value) in env {
         command.env(name, value);
     }
@@ -1307,10 +1316,10 @@ fn a_vigil_whose_parent_is_agy_gets_the_150_s_bound_without_any_antigravity_vari
     // catches: not wiring antigravity_in_ancestry into main.rs, matching the
     //          wrong comm, or applying the tree signal only to orchestrators.
     // proves: CLAIM(neon-mcp-bound)
-    let (sandbox, fake_uw) = auto_sandbox(true);
+    let sandbox = auto_sandbox(true);
     let run = |parent: &str, id: &str, args: &[&str], env: &[(&str, &str)]| {
         assert!(create_with(&sandbox, id, serde_json::json!({})).status.success());
-        fire_and_keepalive_under(&sandbox, &fake_uw, parent, id, args, env)
+        fire_and_keepalive_under(&sandbox, parent, id, args, env)
     };
 
     let orchestrator = run("agy", "agy-orch", &["--orchestrator"], &[]);
@@ -1347,13 +1356,13 @@ fn cli_both_agent_signals_cap_both_nesting_directions_at_270() {
     //      session id in AGENT=codex are ambiguous. Claude-only control proves
     //      the real transcript is otherwise sufficient for 3000.
     // proves: CLAIM(S4)
-    let (sandbox, fake_uw) = auto_sandbox(true);
+    let sandbox = auto_sandbox(true);
     assert!(create_with(&sandbox, "control", serde_json::json!({})).status.success());
-    let control = fire_and_keepalive(&sandbox, &fake_uw, "control", &["--orchestrator"], &[("CLAUDE_CODE_SESSION_ID", SESSION)]);
+    let control = fire_and_keepalive(&sandbox, "control", &["--orchestrator"], &[("CLAUDE_CODE_SESSION_ID", SESSION)]);
     assert_eq!(control["cache"]["interval_s"], 3000);
     for (id, signal, value) in [("claude-in-codex", "CODEX_HOME", "/inherited"), ("codex-in-claude", "AGENT", "codex")] {
         assert!(create_with(&sandbox, id, serde_json::json!({})).status.success());
-        let answer = fire_and_keepalive(&sandbox, &fake_uw, id, &["--orchestrator"], &[("CLAUDE_CODE_SESSION_ID", SESSION), (signal, value)]);
+        let answer = fire_and_keepalive(&sandbox, id, &["--orchestrator"], &[("CLAUDE_CODE_SESSION_ID", SESSION), (signal, value)]);
         assert_eq!(answer["cache"]["interval_s"], 270, "{id}");
         assert_eq!(answer["cache"]["ttl"], "unknown", "{id}");
         assert_eq!(answer["cache"]["source"], "default", "{id}");
@@ -1401,8 +1410,8 @@ fn lines_of(path: &std::path::Path) -> usize {
 #[test]
 fn two_real_processes_race_for_one_credit_change_and_the_lock_covers_hook_and_state_update() {
     // why: N1 / S9 through the real binary. Both processes are orchestrators on
-    //      watches of their own, credit-state.json says off, a fake `uw` says
-    //      on. Process A takes `credit.lock` and runs the hook, which parks on
+    //      watches of their own, credit-state.json says off, the stored
+    //      Claude usage says on (a used-up window). Process A takes `credit.lock` and runs the hook, which parks on
     //      a barrier file (`hook-release`); B starts while A is inside the hook.
     //      Then A is frozen a second time, by the test-only fault seam, AFTER
     //      the hook and BEFORE the commit of credit-state.json
@@ -1417,8 +1426,8 @@ fn two_real_processes_race_for_one_credit_change_and_the_lock_covers_hook_and_st
     //      At the end exactly one process reports the change, B expires with
     //      no events, the hook ran once, and the file says on.
     // proves: CLAIM(N1), CLAIM(S9)
-    let (sandbox, fake_uw) = auto_sandbox(false);
-    vigil::testing::write_script(&fake_uw, "echo '{\"usage\":[{\"provider\":\"ClaudeCode\",\"windows\":[{\"window\":\"weekly\",\"exceeded\":true}]}]}'");
+    let sandbox = auto_sandbox(false);
+    seed_claude_usage(&sandbox, 100.0);
     assert!(create_with(&sandbox, "a", serde_json::json!({})).status.success());
     assert!(create_with(&sandbox, "b", serde_json::json!({})).status.success());
     // These are two main-session watches. The peer pilot exempts confirmed
@@ -1454,7 +1463,6 @@ fn two_real_processes_race_for_one_credit_change_and_the_lock_covers_hook_and_st
         command
             .args(["keepalive", id, "--orchestrator"])
             .env("CLAUDE_CODE_SESSION_ID", SESSION)
-            .env("VIGIL_UW_COMMAND", &fake_uw)
             .env("VIGIL_ON_CREDIT_CHANGE", &hook)
             .env("VIGIL_TEST_FAULT", format!("credit@rename:hold={}:all{}", commit.0.display(),
                 if id == "b" { format!(",lock-wait:hold={}:1:credit.lock", contender.0.display()) } else { String::new() }))
@@ -1699,12 +1707,12 @@ fn a_hold_defaults_to_the_orchestrator_window_and_hold_orchestrator_false_turns_
     //      stores orchestrator = true (a plain watch would be 270 s); a hold
     //      made with `--orchestrator false` is 270 s.
     // proves: CLAIM(H9)
-    let (sandbox, fake_uw) = auto_sandbox(true);
+    let sandbox = auto_sandbox(true);
     let qex = FakeQex::new(&sandbox);
     qex.set_job(J1, "completed");
     let keepalive = |id: &str| {
         let mut command = sandbox.command();
-        command.args(["keepalive", id]).env("PATH", qex.path()).env("VIGIL_UW_COMMAND", &fake_uw).env("CLAUDE_CODE_SESSION_ID", SESSION);
+        command.args(["keepalive", id]).env("PATH", qex.path()).env("CLAUDE_CODE_SESSION_ID", SESSION);
         let output = finish_within(piped(command), Duration::from_secs(10));
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         stdout_json(&output)

@@ -1,0 +1,141 @@
+//! Readers of the stored usage windows: `vigil usage [--json]` and the usage
+//! lines of advice. Both read `<root>/usage-state.json` once through
+//! [`UsageStore::rows`] and never start a probe.
+//!
+//! Mating parts: `main.rs` (the `usage` subcommand), `engine.rs`
+//! (`envelope_advice_until` appends [`Vigil::usage_advice`]).
+
+use super::polling::{Provider, Reading, UsageRow, UsageStore, Window};
+use crate::{
+    advisory_eval::{Advice, AdviceKind},
+    clock::Timestamp,
+    engine::Vigil,
+};
+use serde_json::{Value, json};
+
+/// One `windows` row of `vigil usage --json`.
+fn row_json(row: &UsageRow) -> Value {
+    let (remaining_pct, resets_at, error) = match &row.reading {
+        Reading::Known(sample) => (json!(remaining_pct(sample.used_pct)), json!(sample.resets_at.map(rfc3339)), Value::Null),
+        Reading::Unknown(reason) => (Value::Null, Value::Null, json!(reason)),
+    };
+    json!({
+        "provider": row.provider,
+        "account": row.account,
+        "window": row.window,
+        "remaining_pct": remaining_pct,
+        "resets_at": resets_at,
+        "error": error,
+    })
+}
+
+/// CLAIM(usage-remaining): a window shows the quota left, 100 minus the
+/// stored used percentage, to one decimal place [slice 5 contract;
+/// usage_reports_percent_left_and_reset_from_fresh_store_in_both_modes].
+fn remaining_pct(used_pct: f32) -> f64 {
+    // ↳ CLAIM(usage-remaining)
+    // tq-mutant M-173 wrong-constant assumes=A-73 killed-by=usage_reports_percent_left_and_reset_from_fresh_store_in_both_modes
+    // | ((f64::from(used_pct)) * 10.0).round() / 10.0
+    ((100.0 - f64::from(used_pct)) * 10.0).round() / 10.0
+}
+
+fn rfc3339(at: Timestamp) -> String {
+    at.0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// `5h`, `7d`, `90m`, or a named window's label.
+fn window_label(window: Option<&Window>) -> String {
+    match window {
+        Some(Window::Rolling(minutes)) if minutes % 1440 == 0 => format!("{}d", minutes / 1440),
+        Some(Window::Rolling(minutes)) if minutes % 60 == 0 => format!("{}h", minutes / 60),
+        Some(Window::Rolling(minutes)) => format!("{minutes}m"),
+        Some(Window::Named(name)) => name.clone(),
+        None => "usage".into(),
+    }
+}
+
+fn provider_name(provider: Option<Provider>) -> &'static str {
+    match provider {
+        Some(Provider::Claude) => "claude",
+        Some(Provider::Codex) => "codex",
+        Some(Provider::Gemini) => "gemini",
+        None => "usage",
+    }
+}
+
+/// `gemini default 5h`, the subject of a text line.
+fn subject(row: &UsageRow) -> String {
+    let account = row.account.as_deref().unwrap_or("state");
+    format!("{} {account} {}", provider_name(row.provider), window_label(row.window.as_ref()))
+}
+
+/// The text of one row: `17% left, resets <UTC>` or `unknown (<error>)`.
+fn status(row: &UsageRow) -> String {
+    match &row.reading {
+        Reading::Known(sample) => {
+            let reset = sample.resets_at.map_or_else(|| "no reset reported".to_owned(), |at| format!("resets {}", rfc3339(at)));
+            format!("{}% left, {reset}", remaining_pct(sample.used_pct))
+        }
+        Reading::Unknown(reason) => format!("unknown ({reason})"),
+    }
+}
+
+impl Vigil {
+    fn usage_rows(&self) -> Vec<UsageRow> {
+        UsageStore::new(self.store.clone()).rows(self.clock.now())
+    }
+
+    /// `vigil usage --json`: `{"windows": [...]}`, one row per stored
+    /// provider, account and window: `provider`, `account`, `window`
+    /// (`{"rolling": minutes}` or `{"named": label}`), `remaining_pct`,
+    /// `resets_at` (UTC RFC 3339) and `error` (set only when the reading is
+    /// unknown, which nulls the two figures).
+    pub fn usage_report(&self) -> Value {
+        json!({"windows": self.usage_rows().iter().map(row_json).collect::<Vec<_>>()})
+    }
+
+    /// `vigil usage`: one `provider account window: status` line per row.
+    pub fn usage_lines(&self) -> Vec<String> {
+        self.usage_rows().iter().map(|row| format!("{}: {}", subject(row), status(row))).collect()
+    }
+
+    /// CLAIM(usage-advice-store): advice carries one entry per stored
+    /// window: its quota left and reset while current, `unknown` with the
+    /// probe error after a failed poll, never the older number
+    /// [spec §6, R1; advice_replaces_the_reading_with_the_probe_error].
+    pub(crate) fn usage_advice(&self) -> Vec<Advice> {
+        let now = self.clock.now();
+        self.usage_rows()
+            .iter()
+            .map(|row| {
+                let id = format!("usage-{}", subject(row).replace(' ', "-"));
+                let message = format!("{}: {}", subject(row), status(row));
+                let window = Some(window_label(row.window.as_ref()));
+                match &row.reading {
+                    Reading::Known(sample) => Advice {
+                        id,
+                        kind: AdviceKind::Advice,
+                        message,
+                        checked_at: sample.at,
+                        value: Some(remaining_pct(sample.used_pct)),
+                        resets_at: sample.resets_at,
+                        resets_error: None,
+                        window,
+                        unit: Some("%".into()),
+                    },
+                    Reading::Unknown(_) => Advice {
+                        id,
+                        kind: AdviceKind::Unavailable,
+                        message,
+                        checked_at: now,
+                        value: None,
+                        resets_at: None,
+                        resets_error: None,
+                        window,
+                        unit: None,
+                    },
+                }
+            })
+            .collect()
+    }
+}

@@ -475,12 +475,12 @@ must be named as such.
 
 **Environment variables.** All optional. `VIGIL_JUDGE_URL` (the judge, D5);
 `VIGIL_JUDGE_STATE_BYTES`, `VIGIL_DIGEST_MAX_BYTES` (W2, W3);
-`VIGIL_CLAUDE_PROJECTS_DIR`, `CLAUDE_CONFIG_DIR`, `VIGIL_UW_COMMAND`,
-`VIGIL_ON_CREDIT_CHANGE` (credit check, AI1'-AI8); `VIGIL_ADVISORIES_FILE`,
+`VIGIL_CLAUDE_PROJECTS_DIR`, `CLAUDE_CONFIG_DIR`, `VIGIL_CLAUDE_USAGE_URL`,
+`VIGIL_ON_CREDIT_CHANGE` (credit check and usage, AI1'-AI8); `VIGIL_ADVISORIES_FILE`,
 `VIGIL_REMINDERS_FILE` (`off` turns each off); `VIGIL_ORCHESTRATOR_CONFIRM`
 (`off` turns the orchestrator challenge off); `VIGIL_TEST_FAULT` (test-only);
 `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `HOME` (where files live); `PATH` (where
-`boat`, `qex` and `uw` are looked for). `VIGIL_COLD_SUMMARY` replaces the
+`boat`, `qex`, `curl`, `codex` and `agy` are looked for). `VIGIL_COLD_SUMMARY` replaces the
 phrase `cold` uses to say what to do before the turn ends; the default is
 "compact the session: queue one /compact carrying a summary of it (task,
 progress, in-flight ids, tools, the user's standing rules); a final message
@@ -773,12 +773,11 @@ the terminal one). A window over 270 s also re-checks every 240 s inside the
 call. One check runs under
 `credit.lock`: re-read the state file (another process may just have checked),
 probe, compare with the recorded KNOWN state, run the hook on a change, commit
-`credit-state.json`, release. Probe: `uw --json status` (`VIGIL_UW_COMMAND`;
-only `ClaudeCode` windows count; output capped at 64 KiB; own process group),
-else any main-session transcript modified in the last 10 minutes (20 newest)
-whose newest cache write is 5m after an earlier 1h write. The probe has one
-5 s deadline: `uw` may use four fifths of it (4 s), so a hung `uw` still leaves
-the transcript fallback its last second. The verdict is
+`credit-state.json`, release. Probe: the stored Claude usage windows
+(`usage-state.json`; on credits when a current window is 100% used; a failed
+latest poll or a sample older than 480 s cannot say), else any main-session
+transcript modified in the last 10 minutes (20 newest) whose newest cache
+write is 5m after an earlier 1h write. The probe has one 5 s deadline. The verdict is
 tri-state: on, off, unknown (no source could say). Unknown keeps the last
 known state, never makes an event or a hook, and still counts as a check. The
 first known verdict is a baseline. A change ends the call with one
@@ -822,8 +821,7 @@ ENOSPC) exits 1 and leaves the events to be replayed by the next call.
 **Environment.** `CLAUDE_CODE_SESSION_ID`, `AGENT`, `CODEX_*`,
 `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_AGENT` (identity);
 `VIGIL_CLAUDE_PROJECTS_DIR`, `CLAUDE_CONFIG_DIR`, `HOME` (transcripts);
-`VIGIL_UW_COMMAND` (default `uw`; a `uw` that is missing, fails or is slow is
-treated exactly as "not available", silently, and the transcripts decide);
+`VIGIL_CLAUDE_USAGE_URL` (test-only: replaces the Claude usage endpoint);
 `VIGIL_ON_CREDIT_CHANGE`. `VIGIL_TEST_FAULT` gains the write
 kind `credit` and `hold=PATH` rules (test-only, trusted environment).
 

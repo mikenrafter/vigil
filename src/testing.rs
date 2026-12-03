@@ -36,7 +36,8 @@ pub fn default_config() -> Config {
         judge_timeout: Duration::from_secs(10),
         health_timeout: Duration::from_secs(2),
         claude_projects_dir: None,
-        uw_command: "uw".into(),
+        home: None,
+        claude_usage_url: "http://127.0.0.1:9/usage".into(),
         on_credit_change: None,
         credit_check_every: Duration::from_secs(240),
         credit_hook_timeout: Duration::from_secs(10),
@@ -801,7 +802,7 @@ pub fn set_age(path: &Path, now: Timestamp, age_s: u64) {
     file.set_modified(modified).unwrap();
 }
 
-/// An executable `#!/bin/sh` script (a fake `uw`, a hook).
+/// An executable `#!/bin/sh` script (a fake probe, a hook).
 pub fn write_script(path: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
     write_file(path, &format!("#!/bin/sh\n{body}\n"));
@@ -810,10 +811,10 @@ pub fn write_script(path: &Path, body: &str) {
 
 /// A credit verdict for `ScriptedCreditProbe`.
 pub fn credit_state(on_credits: bool, source: crate::credit::CreditSource) -> crate::credit::CreditState {
-    // A10: the `uw` source carries its ClaudeCode windows as evidence; the
+    // A10: the `usage` source carries its Claude windows as evidence; the
     // transcript source has none.
     let windows = match source {
-        crate::credit::CreditSource::Uw => vec![serde_json::json!({"window": {"Rolling": {"minutes": 10080}}, "exceeded": on_credits})],
+        crate::credit::CreditSource::Usage => vec![serde_json::json!({"window": {"rolling": 10080}, "exceeded": on_credits})],
         crate::credit::CreditSource::Transcripts => Vec::new(),
     };
     crate::credit::CreditState { on_credits: Some(on_credits), source, windows }
@@ -824,10 +825,10 @@ pub fn credit_unknown(source: crate::credit::CreditSource) -> crate::credit::Cre
     crate::credit::CreditState { on_credits: None, source, windows: Vec::new() }
 }
 
-/// `n` `uw`-style windows, all `exceeded` as given (an oversized evidence list).
+/// `n` usage windows, all `exceeded` as given (an oversized evidence list).
 pub fn credit_state_with_windows(on_credits: bool, count: usize) -> crate::credit::CreditState {
-    let windows = (0..count).map(|n| serde_json::json!({"window": {"Rolling": {"minutes": 60 + n}}, "exceeded": on_credits})).collect();
-    crate::credit::CreditState { on_credits: Some(on_credits), source: crate::credit::CreditSource::Uw, windows }
+    let windows = (0..count).map(|n| serde_json::json!({"window": {"rolling": 60 + n}, "exceeded": on_credits})).collect();
+    crate::credit::CreditState { on_credits: Some(on_credits), source: crate::credit::CreditSource::Usage, windows }
 }
 
 /// One run of the hook as `ScriptedHookRunner` saw it.

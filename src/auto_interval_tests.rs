@@ -4,12 +4,12 @@
 //! the wire format is what is pinned, not the Rust types behind it.
 //!
 //! Seams (all injected, none of these tests touches the real `~/.claude` or
-//! the real `uw`):
+//! a real provider):
 //! * transcript root: `Config::claude_projects_dir` -> a tempdir;
 //! * agent: `Vigil::with_agent_env`;
-//! * credit state: `Vigil::with_credit_probe` + `ScriptedCreditProbe` (and
-//!   `Config::uw_command` pointed at a path that does not exist, so a missed
-//!   injection fails loudly instead of running `uw`);
+//! * credit state: `Vigil::with_credit_probe` + `ScriptedCreditProbe`;
+//! * usage probes: `Config::home` and `Config::path` unset, so no provider
+//!   is set up and no live call polls one;
 //! * time: `TokioClock` on paused tokio time (virtual seconds, instant), or
 //!   the real clock for the few tests that must run a real hook process.
 //!
@@ -57,7 +57,6 @@ impl Rig {
         let projects = tempfile::tempdir().unwrap();
         let mut config = default_config();
         config.claude_projects_dir = Some(projects.path().to_path_buf());
-        config.uw_command = PathBuf::from("/nonexistent/vigil-tests-must-not-run-uw");
         adjust(&mut config);
         Rig { env: Env::with_clock_and_config(clock, config), projects }
     }
@@ -125,7 +124,7 @@ fn antigravity() -> AgentEnv {
 }
 
 fn quiet_probe() -> Arc<ScriptedCreditProbe> {
-    ScriptedCreditProbe::new(credit_state(false, CreditSource::Uw))
+    ScriptedCreditProbe::new(credit_state(false, CreditSource::Usage))
 }
 
 async fn quiet_watch(rig: &Rig, vigil: &Vigil, id: &str, interval_s: u64, deadline_s: u64, tweak: impl FnOnce(&mut CreateRequest)) -> (WatchId, PathBuf) {
@@ -311,7 +310,7 @@ async fn usage_credits_do_not_change_the_window_only_the_observed_ttl_does() {
     // proves: CLAIM(AI1'), CLAIM(AI2')
     let rig = Rig::new();
     rig.one_hour_cache();
-    let probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Uw));
+    let probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Usage));
     let vigil = rig.vigil(claude(), &probe);
     let (id, _) = quiet_watch(&rig, &vigil, "w", 300, 7200, |_| {}).await;
     let envelope = call(&vigil, &id, None, Some(true)).await;
@@ -827,7 +826,7 @@ async fn a_long_call_checks_credit_state_at_the_start_and_every_240_s() {
     assert_eq!(probe.offsets_from(started), expected);
     assert_eq!(
         envelope["cache"]["credit_check"],
-        json!({"at": serde_json::to_value(spec_instant().plus_secs(2880)).unwrap(), "source": "uw", "on_credits": false})
+        json!({"at": serde_json::to_value(spec_instant().plus_secs(2880)).unwrap(), "source": "usage", "on_credits": false})
     );
 }
 
@@ -862,10 +861,10 @@ async fn the_credit_state_flipping_on_ends_the_call_with_one_event_and_records_t
     let rig = Rig::new();
     let probe = quiet_probe();
     for _ in 0..3 {
-        probe.push(credit_state(false, CreditSource::Uw));
+        probe.push(credit_state(false, CreditSource::Usage));
     }
-    probe.push(credit_state(true, CreditSource::Uw));
-    probe.set_steady(credit_state(true, CreditSource::Uw));
+    probe.push(credit_state(true, CreditSource::Usage));
+    probe.set_steady(credit_state(true, CreditSource::Usage));
     let vigil = rig.vigil(AgentEnv::default(), &probe);
     let (id, _) = quiet_watch(&rig, &vigil, "w", 600, 7200, |_| {}).await;
     let envelope = call(&vigil, &id, Some(3000), Some(true)).await;
@@ -873,12 +872,12 @@ async fn the_credit_state_flipping_on_ends_the_call_with_one_event_and_records_t
     let event = only_event(&envelope);
     assert_eq!(event["kind"], "credit_state_changed");
     assert_eq!(event["on_credits"], true);
-    assert_eq!(event["source"], "uw");
-    assert_eq!(event["windows"], json!([{"window": {"Rolling": {"minutes": 10080}}, "exceeded": true}]));
+    assert_eq!(event["source"], "usage");
+    assert_eq!(event["windows"], json!([{"window": {"rolling": 10080}, "exceeded": true}]));
     assert!(event.get("hook").is_none(), "no hook is configured: {event}");
     assert_eq!(
         envelope["cache"]["credit_check"],
-        json!({"at": serde_json::to_value(spec_instant().plus_secs(720)).unwrap(), "source": "uw", "on_credits": true})
+        json!({"at": serde_json::to_value(spec_instant().plus_secs(720)).unwrap(), "source": "usage", "on_credits": true})
     );
 }
 
@@ -894,8 +893,8 @@ async fn credits_ending_is_reported_too_and_the_same_state_is_reported_only_once
     //      600 s (120, 360, 600), reporting on_credits true. S2 keeps cadence.
     // proves: CLAIM(AI8)
     let rig = Rig::new();
-    let probe = ScriptedCreditProbe::new(credit_state(false, CreditSource::Uw));
-    probe.push(credit_state(true, CreditSource::Uw));
+    let probe = ScriptedCreditProbe::new(credit_state(false, CreditSource::Usage));
+    probe.push(credit_state(true, CreditSource::Usage));
     let vigil = rig.vigil(AgentEnv::default(), &probe);
     let (id, _) = quiet_watch(&rig, &vigil, "w", 600, 20_000, |_| {}).await;
     let first = call(&vigil, &id, Some(3000), Some(true)).await;
@@ -905,9 +904,9 @@ async fn credits_ending_is_reported_too_and_the_same_state_is_reported_only_once
     let second = call(&vigil, &id, Some(3000), Some(true)).await;
     assert_eq!((&second["waited_s"], &second["events"]), (&json!(3000), &json!([])), "{second}");
 
-    probe.push(credit_state(false, CreditSource::Uw));
-    probe.push(credit_state(false, CreditSource::Uw));
-    probe.push(credit_state(true, CreditSource::Uw));
+    probe.push(credit_state(false, CreditSource::Usage));
+    probe.push(credit_state(false, CreditSource::Usage));
+    probe.push(credit_state(true, CreditSource::Usage));
     let third = call(&vigil, &id, Some(3000), Some(true)).await;
     assert_eq!(third["waited_s"], 600, "{third}");
     assert_eq!(only_event(&third)["on_credits"], true);
@@ -921,17 +920,17 @@ async fn a_call_that_starts_just_past_a_second_still_reports_the_whole_wait() {
     //      credits_ending_is_reported_too, which got its offset by chance).
     // catches: waited_s truncating instead of rounding.
     let rig = Rig::new();
-    let probe = ScriptedCreditProbe::new(credit_state(false, CreditSource::Uw));
-    probe.push(credit_state(true, CreditSource::Uw));
+    let probe = ScriptedCreditProbe::new(credit_state(false, CreditSource::Usage));
+    probe.push(credit_state(true, CreditSource::Usage));
     let vigil = rig.vigil(AgentEnv::default(), &probe);
     let (id, _) = quiet_watch(&rig, &vigil, "w", 600, 20_000, |_| {}).await;
     let first = call(&vigil, &id, Some(3000), Some(true)).await;
     assert_eq!(first["waited_s"], 240, "{first}");
     let second = call(&vigil, &id, Some(3000), Some(true)).await;
     assert_eq!(second["waited_s"], 3000, "{second}");
-    probe.push(credit_state(false, CreditSource::Uw));
-    probe.push(credit_state(false, CreditSource::Uw));
-    probe.push(credit_state(true, CreditSource::Uw));
+    probe.push(credit_state(false, CreditSource::Usage));
+    probe.push(credit_state(false, CreditSource::Usage));
+    probe.push(credit_state(true, CreditSource::Usage));
     tokio::time::sleep(Duration::from_millis(3)).await;
     let third = call(&vigil, &id, Some(3000), Some(true)).await;
     assert_eq!(third["waited_s"], 600, "{third}");
@@ -947,7 +946,7 @@ async fn the_first_check_a_process_makes_is_a_baseline_never_a_change() {
     //      window and records on_credits true.
     // proves: CLAIM(AI8)
     let rig = Rig::new();
-    let probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Uw));
+    let probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Usage));
     let vigil = rig.vigil(AgentEnv::default(), &probe);
     let (id, _) = quiet_watch(&rig, &vigil, "w", 600, 7200, |_| {}).await;
     let envelope = call(&vigil, &id, Some(3000), Some(true)).await;
@@ -957,7 +956,7 @@ async fn the_first_check_a_process_makes_is_a_baseline_never_a_change() {
 
 #[tokio::test(start_paused = true)]
 async fn the_event_names_the_source_the_probe_used() {
-    // why: AI8 `source`: when `uw` failed and the transcript fallback decided,
+    // why: AI8 `source`: when stored usage could not say and the transcript fallback decided,
     //      the event says `transcripts` (and carries no windows, A10).
     // proves: CLAIM(AI8)
     let rig = Rig::new();
@@ -997,8 +996,8 @@ async fn real_call(vigil: &Vigil, id: &WatchId) -> Value {
 }
 
 fn off_then_on() -> Arc<ScriptedCreditProbe> {
-    let probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Uw));
-    probe.push(credit_state(false, CreditSource::Uw));
+    let probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Usage));
+    probe.push(credit_state(false, CreditSource::Usage));
     probe
 }
 
@@ -1134,9 +1133,9 @@ async fn the_whole_automatic_sequence_1h_then_credits_then_5m_then_credits_end_t
     let rig = Rig::build(Arc::new(TokioClock::new(spec_instant())), |config| config.on_credit_change = Some(hook_cmd.to_string()));
     let transcript = rig.one_hour_cache();
     let probe = quiet_probe();
-    probe.push(credit_state(false, CreditSource::Uw));
-    probe.push(credit_state(true, CreditSource::Uw));
-    probe.push(credit_state(false, CreditSource::Uw));
+    probe.push(credit_state(false, CreditSource::Usage));
+    probe.push(credit_state(true, CreditSource::Usage));
+    probe.push(credit_state(false, CreditSource::Usage));
     let hook = ScriptedHookRunner::new();
     let appended = transcript.clone();
     hook.set_effect(move |input| {
@@ -1268,10 +1267,10 @@ async fn the_sequence_also_runs_with_a_real_hook_process_on_the_real_clock() {
     });
     rig.one_hour_cache();
     let probe = quiet_probe();
-    probe.push(credit_state(false, CreditSource::Uw));
-    probe.push(credit_state(true, CreditSource::Uw));
-    probe.push(credit_state(false, CreditSource::Uw));
-    probe.set_steady(credit_state(true, CreditSource::Uw));
+    probe.push(credit_state(false, CreditSource::Usage));
+    probe.push(credit_state(true, CreditSource::Usage));
+    probe.push(credit_state(false, CreditSource::Usage));
+    probe.set_steady(credit_state(true, CreditSource::Usage));
     let vigil = rig.vigil(claude(), &probe);
     let (id, _) = quiet_watch(&rig, &vigil, "w", 3600, 7200, |_| {}).await;
 
@@ -1713,8 +1712,8 @@ async fn unknown_checks_never_make_an_event_or_a_hook_and_keep_the_last_state() 
     for known in [false, true] {
         let rig = Rig::build(Arc::new(TokioClock::new(spec_instant())), |c| c.on_credit_change = Some("policy".into()));
         rig.seed_credit_file(Some(known), 1000);
-        let probe = ScriptedCreditProbe::new(credit_state(known, CreditSource::Uw));
-        probe.push(credit_state(known, CreditSource::Uw));
+        let probe = ScriptedCreditProbe::new(credit_state(known, CreditSource::Usage));
+        probe.push(credit_state(known, CreditSource::Usage));
         probe.push(credit_unknown(CreditSource::Transcripts));
         probe.push(credit_unknown(CreditSource::Transcripts));
         let hook = ScriptedHookRunner::new();
@@ -1726,7 +1725,7 @@ async fn unknown_checks_never_make_an_event_or_a_hook_and_keep_the_last_state() 
         assert_eq!(hook.calls().len(), 0);
         assert_eq!(rig.read_credit_file()["on_credits"], known);
         tokio::time::sleep(Duration::from_secs(120)).await;
-        probe.set_steady(credit_state(!known, CreditSource::Uw));
+        probe.set_steady(credit_state(!known, CreditSource::Usage));
         let changed = call(&vigil, &id, Some(30), Some(true)).await;
         assert_eq!(only_event(&changed)["on_credits"], !known);
         assert_eq!(hook.calls().len(), 1);
@@ -1739,12 +1738,12 @@ async fn an_unknown_answer_is_recorded_as_a_check_and_reported_as_null() {
     //      check is the unknown one: cache.credit_check = {at: +240, source:
     //      transcripts, on_credits: null}, and credit-state.json keeps
     //      on_credits false but moves checked_at to +240 (an unknown check is
-    //      still a check; otherwise a failing `uw` would be asked on every
+    //      still a check; otherwise a failing source would be asked on every
     //      call).
     // proves: CLAIM(S5), CLAIM(S9)
     let rig = Rig::new();
     let probe = quiet_probe();
-    probe.push(credit_state(false, CreditSource::Uw));
+    probe.push(credit_state(false, CreditSource::Usage));
     probe.push(credit_unknown(CreditSource::Transcripts));
     let vigil = rig.vigil(AgentEnv::default(), &probe);
     let (id, _) = quiet_watch(&rig, &vigil, "w", 600, 7200, |_| {}).await;
@@ -1770,8 +1769,8 @@ async fn a_change_is_still_reported_once_across_unknown_checks() {
     let rig = Rig::build(Arc::new(TokioClock::new(spec_instant())), |config| config.on_credit_change = Some("policy".into()));
     rig.seed_credit_file(Some(true), 1000);
     let probe = quiet_probe();
-    probe.push(credit_unknown(CreditSource::Uw));
-    probe.push(credit_state(false, CreditSource::Uw));
+    probe.push(credit_unknown(CreditSource::Usage));
+    probe.push(credit_state(false, CreditSource::Usage));
     let hook = ScriptedHookRunner::new();
     let vigil = rig.vigil_with_hook(AgentEnv::default(), &probe, &hook);
     let (id, _) = quiet_watch(&rig, &vigil, "w", 600, 7200, |_| {}).await;
@@ -1790,7 +1789,7 @@ async fn when_no_state_was_ever_known_the_first_known_answer_is_the_baseline() {
     //      call runs its 3000 s, and the file now says on.
     // proves: CLAIM(S5), CLAIM(S9)
     let rig = Rig::build(Arc::new(TokioClock::new(spec_instant())), |config| config.on_credit_change = Some("policy".into()));
-    let probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Uw));
+    let probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Usage));
     probe.push(credit_unknown(CreditSource::Transcripts));
     let hook = ScriptedHookRunner::new();
     let vigil = rig.vigil_with_hook(AgentEnv::default(), &probe, &hook);
@@ -1983,8 +1982,8 @@ async fn a_fast_probe_leaves_the_remaining_budget_available_to_the_hook() {
             c.credit_check_every = Duration::from_secs(cadence);
             c.on_credit_change = Some("policy".into());
         });
-        let probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Uw));
-        probe.push(credit_state(false, CreditSource::Uw));
+        let probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Usage));
+        probe.push(credit_state(false, CreditSource::Usage));
         let hook = ScriptedHookRunner::new();
         let vigil = rig.vigil_with_hook(claude(), &probe, &hook);
         let (id, _) = quiet_watch(&rig, &vigil, "w", 600, 20_000, |_| {}).await;
@@ -2029,30 +2028,32 @@ async fn child_is_gone_within_2_s(pid: u32) -> bool {
 }
 
 #[tokio::test]
-async fn cancelling_a_call_during_the_uw_probe_leaves_no_uw_descendants() {
-    // why: S7 "cancel during probe". The real SystemCreditProbe runs a fake
-    //      `uw` that backgrounds a `sleep 60`, writes its pid and waits. A call
-    //      with a long window (explicit 600 s) checks at its start; the cancel
-    //      future fires as soon as the pid file exists, so the probe is dropped
-    //      mid-flight. The call must report cancelled, and the sleeper must be
-    //      gone. (The cancel future gives up after 5 s so a missing check ends
-    //      the test as a failed assertion, not a hang.)
-    // proves: CLAIM(S7-kill)
+async fn cancelling_a_call_during_a_usage_probe_leaves_no_probe_descendants() {
+    // why: S7 "cancel during probe". A live call refreshes provider usage
+    //      before it senses; the fake `agy` on the configured PATH
+    //      backgrounds a `sleep 60`, writes its pid and waits. A bare hold
+    //      makes the refresh due; the cancel future fires as soon as the pid
+    //      file exists, so the probe is dropped mid-flight. The call must
+    //      report cancelled, and the sleeper must be gone. (The cancel future
+    //      gives up after 5 s so a missing probe ends the test as a failed
+    //      assertion, not a hang.)
+    // proves: CLAIM(usage-probe-process-group), CLAIM(usage-keepalive-entry)
     let scratch = tempfile::tempdir().unwrap();
     let pid_file = scratch.path().join("pid");
-    let uw = scratch.path().join("uw");
-    write_script(&uw, &format!("sleep 60 &\necho $! > '{}'\nwait", pid_file.display()));
-    let rig = Rig::real_time(|config| config.uw_command = uw.clone());
+    write_script(&scratch.path().join("agy"), &format!("sleep 60 &\necho $! > '{}'\nwait", pid_file.display()));
+    let path = scratch.path().display().to_string();
+    let rig = Rig::real_time(|config| config.path = Some(path));
     let vigil = rig.env.another_process().with_agent_env(AgentEnv::default());
+    vigil.hold(crate::HoldRequest { id: Some("live".into()), orchestrator: Some(false), ..Default::default() }).await.unwrap();
     let (id, _) = quiet_watch(&rig, &vigil, "w", 3600, 7200, |_| {}).await;
-    let request = KeepaliveRequest { watch_id: Some(id), max_s: Some(600), orchestrator: Some(true), confirm: None, session: false };
+    let request = KeepaliveRequest { watch_id: Some(id), max_s: Some(600), orchestrator: Some(false), confirm: None, session: false };
     let cancelled = vigil.keepalive_cancellable(request, &crate::keepalive::NoProgress, child_pid_appears(&pid_file)).await.unwrap();
     assert!(cancelled.is_none(), "the call should have been cancelled mid-probe");
     let pid = pid_file_value(&pid_file);
-    assert!(pid.is_some(), "the call must start uw before cancellation");
+    assert!(pid.is_some(), "the call must start agy before cancellation");
     let pid = pid.unwrap();
     let _cleanup = ChildCleanup(pid);
-    assert!(child_is_gone_within_2_s(pid).await, "uw's child {pid} survived the cancel");
+    assert!(child_is_gone_within_2_s(pid).await, "agy's child {pid} survived the cancel");
 }
 
 #[tokio::test]
@@ -2111,7 +2112,7 @@ async fn the_hook_receives_at_most_4_kib_on_stdin_even_with_a_long_window_list()
     let big = stdin_of(300).await;
     assert!(big.len() <= 4096, "{} bytes", big.len());
     let parsed: Value = serde_json::from_str(&big).expect("still one JSON object");
-    assert_eq!((&parsed["on_credits"], &parsed["source"]), (&json!(true), &json!("uw")));
+    assert_eq!((&parsed["on_credits"], &parsed["source"]), (&json!(true), &json!("usage")));
 }
 
 // ------------------------------------------------ S9: shared state ----
@@ -2146,14 +2147,14 @@ async fn after_one_process_reported_a_change_a_later_process_reports_nothing() {
     let rig = Rig::build(Arc::new(TokioClock::new(spec_instant())), |config| config.on_credit_change = Some("policy".into()));
     rig.seed_credit_file(Some(false), 1000);
     let hook = ScriptedHookRunner::new();
-    let first_probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Uw));
+    let first_probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Usage));
     let p1 = rig.vigil_with_hook(AgentEnv::default(), &first_probe, &hook);
     let (id, _) = quiet_watch(&rig, &p1, "w", 3600, 7200, |_| {}).await;
     let one = call(&p1, &id, Some(30), Some(true)).await;
     assert_eq!(only_event(&one)["on_credits"], true, "{one}");
 
     tokio::time::sleep(Duration::from_secs(240)).await;
-    let second_probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Uw));
+    let second_probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Usage));
     let p2 = rig.vigil_with_hook(AgentEnv::default(), &second_probe, &hook);
     let two = call(&p2, &id, Some(30), Some(true)).await;
     assert_eq!(second_probe.asked_count(), 1, "the check was due");
@@ -2172,7 +2173,7 @@ async fn an_unreadable_credit_state_file_is_a_baseline_and_is_rewritten() {
         let rig = Rig::build(Arc::new(TokioClock::new(spec_instant())), |config| config.on_credit_change = Some("policy".into()));
         std::fs::create_dir_all(rig.env.root()).unwrap();
         std::fs::write(rig.credit_file(), content).unwrap();
-        let probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Uw));
+        let probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Usage));
         let hook = ScriptedHookRunner::new();
         let vigil = rig.vigil_with_hook(AgentEnv::default(), &probe, &hook);
         let (id, _) = quiet_watch(&rig, &vigil, "w", 3600, 7200, |_| {}).await;
@@ -2199,7 +2200,7 @@ async fn two_processes_that_detect_the_same_change_run_the_hook_once() {
     let command = format!("cat > /dev/null; sleep 0.4; echo run >> '{}'", counter.display());
     let rig = Rig::real_time(move |config| config.on_credit_change = Some(command));
     rig.seed_credit_file(Some(false), 1000);
-    let (probe_a, probe_b) = (ScriptedCreditProbe::new(credit_state(true, CreditSource::Uw)), ScriptedCreditProbe::new(credit_state(true, CreditSource::Uw)));
+    let (probe_a, probe_b) = (ScriptedCreditProbe::new(credit_state(true, CreditSource::Usage)), ScriptedCreditProbe::new(credit_state(true, CreditSource::Usage)));
     let a = rig.vigil(AgentEnv::default(), &probe_a);
     let b = rig.vigil(AgentEnv::default(), &probe_b);
     let (id_a, _) = quiet_watch(&rig, &a, "a", 3600, 7200, |_| {}).await;
@@ -2350,12 +2351,12 @@ async fn unknown_checks_keep_either_known_state_without_event_or_hook() {
         assert_eq!(rig.read_credit_file()["checked_at"], json!(spec_instant()));
         assert_eq!(hook.calls().len(), 0);
         tokio::time::sleep(Duration::from_secs(210)).await;
-        probe.set_steady(credit_state(known, CreditSource::Uw));
+        probe.set_steady(credit_state(known, CreditSource::Usage));
         let fresh = rig.vigil_with_hook(claude(), &probe, &hook);
         assert_eq!(call(&fresh, &id, Some(30), Some(true)).await["events"], json!([]));
         assert_eq!(hook.calls().len(), 0);
         tokio::time::sleep(Duration::from_secs(210)).await;
-        probe.set_steady(credit_state(!known, CreditSource::Uw));
+        probe.set_steady(credit_state(!known, CreditSource::Usage));
         let changed = call(&fresh, &id, Some(30), Some(true)).await;
         assert_eq!(only_event(&changed)["on_credits"], !known);
         assert_eq!(hook.calls().len(), 1);
@@ -2448,7 +2449,7 @@ impl crate::credit::CreditProbe for SlowCreditProbe {
             let _guard = ProbeDrop(&self.dropped);
             let first = { let mut asked = self.started.lock().unwrap(); asked.push(Instant::now()); asked.len() == 1 };
             tokio::time::sleep(self.delay).await;
-            credit_state(!(self.first_off && first), CreditSource::Uw)
+            credit_state(!(self.first_off && first), CreditSource::Usage)
         })
     }
 }
@@ -2522,7 +2523,7 @@ async fn two_engines_share_a_real_credit_flock_and_run_the_change_hook_once() {
     rig.seed_credit_file(Some(false), 240);
     let holder = std::fs::File::create(rig.env.root().join("credit.lock")).unwrap();
     assert_eq!(unsafe { flock(holder.as_raw_fd(), 2) }, 0);
-    let probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Uw));
+    let probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Usage));
     let hook = ScriptedHookRunner::new();
     hook.set_delay(Duration::from_secs(1));
     let a = rig.vigil_with_hook(claude(), &probe, &hook);
@@ -2567,7 +2568,7 @@ async fn a_hook_whose_state_write_failed_runs_again_at_the_next_check() {
     // proves: CLAIM(N4), CLAIM(S9)
     let rig = Rig::build(Arc::new(TokioClock::new(spec_instant())), |config| config.on_credit_change = Some("apply-policy".into()));
     rig.seed_credit_file(Some(false), 600);
-    let probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Uw));
+    let probe = ScriptedCreditProbe::new(credit_state(true, CreditSource::Usage));
     let hook = ScriptedHookRunner::new();
     let faults = FaultPlan::from_rules(vec![FaultRule::new(WriteKind::CreditState, 5, When::Nth(1))]);
     let vigil = rig.vigil_with_hook(AgentEnv::default(), &probe, &hook).with_write_faults(faults.clone());
@@ -2636,45 +2637,39 @@ async fn attention_due_at_the_end_of_the_budget_does_not_wait_for_a_watch_lock_h
     assert_attention(&next, "overdue", 0);
 }
 
-// ---- review S2: a hung uw must not starve the transcript fallback ----------
+// ---- R1: a failed usage probe hands the check to the transcripts ----------
 
 #[tokio::test]
-async fn a_uw_that_hangs_still_leaves_the_engine_time_to_read_the_transcripts() {
-    // why: review S2. The engine bounds a check by the probe's `timeout()`;
-    //      the probe's own `uw` timeout was the same 5 s, so the outer limit
-    //      always expired first and the transcript fallback never ran: a hung
-    //      `uw` read as "unknown" although a recent main-session transcript
-    //      shows the 1h -> 5m transition. Real clock and a real process (a
-    //      `uw` that sleeps), with the probe's timeout shortened to 1.5 s so
-    //      the test is quick. Expected: the check reports the change within
-    //      the probe's timeout, from the transcripts (`credit_state_changed`,
-    //      on_credits true, source transcripts), and the state file records
-    //      it. Before the fix the call kept going to its 30 s end with no
-    //      event (cut here by the 10 s guard) - but only when the two 1.5 s
-    //      timers fell in different milliseconds, so this is the end-to-end
-    //      guard; the deterministic proof is the probe-level test in
-    //      `credit::tests` (the check must finish before `timeout()`).
-    // proves: CLAIM(S7-budget), CLAIM(AI2')
-    let rig = Rig::real_time(|_| {});
-    rig.transcript(&[assistant_line(900, 0), assistant_line(0, 500)]);
-    let hanging_uw = rig.env.dir.path().join("hanging-uw");
-    write_script(&hanging_uw, "exec sleep 600");
-    let probe = crate::credit::SystemCreditProbe {
-        uw_command: hanging_uw,
-        projects_dir: Some(rig.projects.path().to_path_buf()),
-        uw_timeout: Duration::from_millis(1500),
+async fn a_failed_claude_probe_in_the_store_lets_the_engine_read_the_transcripts() {
+    // why: R1 through the engine and the production credit probe. The
+    //      shared usage state holds a fresh Claude sample that says "not on
+    //      credits", but the account's latest poll failed; a recent
+    //      main-session transcript shows the 1h -> 5m transition. The check
+    //      must ignore the stored number and report the change from the
+    //      transcripts (`credit_state_changed`, on_credits true, source
+    //      transcripts), and the state file records it. The healthy-store
+    //      control is `credit::tests::when_stored_usage_cannot_say_the_transcripts_decide`.
+    // proves: CLAIM(usage-credit-reader), CLAIM(failure-is-unknown)
+    let run = || async move {
+        let rig = Rig::real_time(|_| {});
+        rig.transcript(&[assistant_line(900, 0), assistant_line(0, 500)]);
+        let now = rig.env.clock.now();
+        let mut account = json!({"provider": "claude", "id": "default", "polled_at": now,
+            "windows": [{"window": {"rolling": 300}, "samples": [{"at": now, "used_pct": 20, "resets_at": null}]}]});
+        account["outage"] = json!({"since": now, "failures": 1, "error": "HTTP 401"});
+        std::fs::create_dir_all(rig.env.root()).unwrap();
+        std::fs::write(rig.env.root().join("usage-state.json"), json!({"accounts": [account]}).to_string()).unwrap();
+        rig.seed_credit_file(Some(false), 300);
+        let probe = crate::credit::SystemCreditProbe::new(&rig.env.root(), &rig.env.config);
+        let vigil = rig.env.another_process().with_agent_env(claude()).with_credit_probe(Arc::new(probe));
+        let (id, _) = quiet_watch(&rig, &vigil, "w", 10, 3600, |_| {}).await;
+        let answer = tokio::time::timeout(Duration::from_secs(10), call(&vigil, &id, Some(30), Some(true))).await.expect("the call answers");
+        (answer, rig.read_credit_file()["on_credits"].clone())
     };
-    rig.seed_credit_file(Some(false), 300);
-    let vigil = rig.env.another_process().with_agent_env(claude()).with_credit_probe(Arc::new(probe));
-    let (id, _) = quiet_watch(&rig, &vigil, "w", 10, 3600, |_| {}).await;
-
-    let started = std::time::Instant::now();
-    let outcome = tokio::time::timeout(Duration::from_secs(10), call(&vigil, &id, Some(30), Some(true))).await;
-    assert!(outcome.is_ok(), "S2: no answer after {:?}: the hung uw cost the call the whole check", started.elapsed());
-    let answer = outcome.unwrap();
+    let (answer, recorded) = run().await;
     let event = only_event(&answer);
     assert_eq!((&event["kind"], &event["on_credits"], &event["source"]), (&json!("credit_state_changed"), &json!(true), &json!("transcripts")), "{answer}");
-    assert_eq!(rig.read_credit_file()["on_credits"], true, "the verdict was recorded");
+    assert_eq!(recorded, true, "the verdict was recorded");
 }
 
 // ---- review S3: every return path of an orchestrator call owes its due check ----
@@ -2770,7 +2765,7 @@ async fn a_call_in_which_a_watch_finishes_still_makes_its_due_credit_check_and_r
     assert_eq!((&within_cadence["status"], probe.asked_count()), (&json!("fired"), 1), "a check 100 s ago is not repeated: {within_cadence}");
 
     rig.seed_credit_file(Some(false), 300);
-    probe.push(credit_state(true, CreditSource::Uw));
+    probe.push(credit_state(true, CreditSource::Usage));
     let (changing, changing_path) = quiet_watch(&rig, &vigil, "changing", 20, 3600, |_| {}).await;
     append_file(&changing_path, "boom\n");
     let changed = call(&vigil, &changing, None, Some(true)).await;

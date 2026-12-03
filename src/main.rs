@@ -17,7 +17,7 @@ use vigil::{Config, CreateRequest, Envelope, KeepaliveRequest, PersistNote, Syst
     long_about = "Keep an agent's turn open while a cheap judge watches builds, logs, commands, ports, processes and URLs.\n\n\
                   Only watches with fire = judge use the judge, a Jev-style typed-decision endpoint (POST /v1/predict; \
                   Laya is one implementation) at VIGIL_JUDGE_URL (default http://127.0.0.1:4010). Optional tools: qex for \
-                  qex: and idle: hold items, boat for the first-use boat-budget advisory, uw for the credit check. \
+                  qex: and idle: hold items, boat for the first-use boat-budget advisory, and curl, codex or agy for the usage probes. \
                   VIGIL_COLD_SUMMARY sets what `cold` tells the agent to post."
 )]
 struct Cli {
@@ -117,6 +117,14 @@ enum Command {
         item: Option<HoldItemCommand>,
         #[command(flatten)]
         create: Box<HoldArgs>,
+    },
+    /// Show the stored provider usage windows: per provider, account and
+    /// window the quota left and its reset (UTC), or `unknown` with the
+    /// latest probe error. JSON with --json. Read-only: never polls; a live
+    /// keepalive polls at most every 240 s.
+    Usage {
+        #[arg(long)]
+        json: bool,
     },
     /// Print the current advice (operator rules for agents), for hooks and
     /// scripts: one `id: message` line per advisory, or JSON with --json.
@@ -433,7 +441,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
     // D4: finished watches are deleted 7 days after they finish, by any run.
     // Housekeeping must not turn a working command into a failing one.
     // `board` is read-only (CLAIM(board-readonly)), so it skips the prune.
-    if !matches!(cli.command, Command::Board { .. }) {
+    if !matches!(cli.command, Command::Board { .. } | Command::Usage { .. }) {
         let _ = vigil.prune_async().await;
     }
     match cli.command {
@@ -596,6 +604,16 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                     Err(error)
                 }
             }
+        }
+        Command::Usage { json } => {
+            if json {
+                print_json(&vigil.usage_report())?;
+            } else {
+                for line in vigil.usage_lines() {
+                    println!("{line}");
+                }
+            }
+            Ok(0)
         }
         Command::Advice { json } => {
             let report = vigil.advice_report().await?;

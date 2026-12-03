@@ -8,8 +8,8 @@
 //! - `VIGIL_JUDGE_STATE_BYTES`, `VIGIL_DIGEST_MAX_BYTES`: size limits (W2, W3).
 //! - `VIGIL_CLAUDE_PROJECTS_DIR`, `CLAUDE_CONFIG_DIR`: where Claude Code keeps
 //!   session transcripts (AI1').
-//! - `VIGIL_UW_COMMAND`: the usagewindow `uw` binary (default `uw`); a missing
-//!   `uw` is the same as "not available" (AI2').
+//! - `HOME`: where Claude Code keeps its credentials for the usage probe.
+//! - `VIGIL_CLAUDE_USAGE_URL`: replaces the Claude usage endpoint (tests only).
 //! - `VIGIL_ON_CREDIT_CHANGE`: a hook run when the credit state changes (AI8).
 //! - `VIGIL_ADVISORIES_FILE`, `VIGIL_REMINDERS_FILE`: config files (`off`
 //!   turns each off).
@@ -32,8 +32,6 @@ pub const MIN_JUDGE_STATE_BYTES: usize = 2560;
 /// W3: `VIGIL_DIGEST_MAX_BYTES` is clamped to at least this, so the
 /// `[digest cut]` marker (12 bytes) always fits with content beside it.
 pub const MIN_DIGEST_MAX_BYTES: usize = 64;
-/// AI2' (A10): the `uw` binary run for the credit check (`VIGIL_UW_COMMAND`).
-pub const DEFAULT_UW_COMMAND: &str = "uw";
 /// AI2': the credit check repeats this often during a long call (240 s).
 pub const DEFAULT_CREDIT_CHECK_EVERY: Duration = Duration::from_secs(240);
 /// AI8: the credit-change hook is killed after this long (10 s).
@@ -60,8 +58,12 @@ pub struct Config {
     /// `VIGIL_CLAUDE_PROJECTS_DIR`, `$CLAUDE_CONFIG_DIR/projects`,
     /// `$HOME/.claude/projects`; `None` when none of them can be formed.
     pub claude_projects_dir: Option<PathBuf>,
-    /// AI2' (A10): `VIGIL_UW_COMMAND`, default `uw`.
-    pub uw_command: PathBuf,
+    /// `HOME`: the usage probe reads `.claude/.credentials.json` under it;
+    /// `None` polls no Claude usage.
+    pub home: Option<PathBuf>,
+    /// `VIGIL_CLAUDE_USAGE_URL`, default the Claude OAuth usage endpoint. A
+    /// test seam: the token goes wherever this points.
+    pub claude_usage_url: String,
     /// AI8 (A11): `VIGIL_ON_CREDIT_CHANGE`; empty or unset is `None`.
     pub on_credit_change: Option<String>,
     /// AI2': pause between credit checks inside a long call (default 240 s).
@@ -110,7 +112,8 @@ impl Config {
             judge_timeout: Duration::from_secs(10),
             health_timeout: Duration::from_secs(2),
             claude_projects_dir,
-            uw_command: PathBuf::from(non_empty("VIGIL_UW_COMMAND").unwrap_or_else(|| DEFAULT_UW_COMMAND.to_string())),
+            home: non_empty("HOME").map(PathBuf::from),
+            claude_usage_url: non_empty("VIGIL_CLAUDE_USAGE_URL").unwrap_or_else(|| crate::usage::live::DEFAULT_CLAUDE_USAGE_URL.to_string()),
             on_credit_change: non_empty("VIGIL_ON_CREDIT_CHANGE"),
             credit_check_every: DEFAULT_CREDIT_CHECK_EVERY,
             credit_hook_timeout: DEFAULT_CREDIT_HOOK_TIMEOUT,
@@ -230,15 +233,17 @@ mod tests {
     #[test]
     fn the_auto_interval_settings_have_their_documented_defaults() {
         // why: AI2' (240 s credit check), AI8 (10 s hook timeout, no hook by
-        //      default), A10 (`uw` on PATH), A7 (no HOME: nowhere to look).
+        //      default), the live Claude usage endpoint, A7 (no HOME: nowhere
+        //      to look, and no Claude usage probe).
         //      The shipped values, not the overrides tests use elsewhere.
         // proves: CLAIM(AI2'), CLAIM(AI8)
         let config = Config::from_lookup(lookup(&[]));
         assert_eq!(config.credit_check_every, Duration::from_secs(240));
         assert_eq!(config.credit_hook_timeout, Duration::from_secs(10));
-        assert_eq!(config.uw_command, PathBuf::from("uw"));
+        assert_eq!(config.claude_usage_url, "https://api.anthropic.com/api/oauth/usage");
         assert_eq!(config.on_credit_change, None);
         assert_eq!(config.claude_projects_dir, None);
+        assert_eq!(config.home, None);
     }
 
     #[test]
@@ -262,17 +267,18 @@ mod tests {
     }
 
     #[test]
-    fn the_uw_command_and_the_credit_hook_come_from_the_environment() {
-        // why: A10 `VIGIL_UW_COMMAND` (tests must be able to replace `uw`),
-        //      A11 `VIGIL_ON_CREDIT_CHANGE` (the AI8 hook). Empty is unset,
-        //      like VIGIL_TEST_FAULT="" (b2a0709).
+    fn the_usage_endpoint_and_the_credit_hook_come_from_the_environment() {
+        // why: `VIGIL_CLAUDE_USAGE_URL` (tests must be able to replace the
+        //      Claude endpoint), A11 `VIGIL_ON_CREDIT_CHANGE` (the AI8 hook).
+        //      Empty is unset, like VIGIL_TEST_FAULT="" (b2a0709).
         // proves: CLAIM(AI8)
-        let config = Config::from_lookup(lookup(&[("VIGIL_UW_COMMAND", "/opt/bin/uw"), ("VIGIL_ON_CREDIT_CHANGE", "claude-cache-ttl-policy --flag")]));
-        assert_eq!(config.uw_command, PathBuf::from("/opt/bin/uw"));
+        let config = Config::from_lookup(lookup(&[("VIGIL_CLAUDE_USAGE_URL", "http://127.0.0.1:9/usage"), ("VIGIL_ON_CREDIT_CHANGE", "claude-cache-ttl-policy --flag"), ("HOME", "/home/u")]));
+        assert_eq!(config.claude_usage_url, "http://127.0.0.1:9/usage");
+        assert_eq!(config.home, Some(PathBuf::from("/home/u")));
         assert_eq!(config.on_credit_change.as_deref(), Some("claude-cache-ttl-policy --flag"));
-        let blank = Config::from_lookup(lookup(&[("VIGIL_UW_COMMAND", ""), ("VIGIL_ON_CREDIT_CHANGE", "")]));
-        assert_eq!(blank.uw_command, PathBuf::from("uw"));
-        assert_eq!(blank.on_credit_change, None);
+        let blank = Config::from_lookup(lookup(&[("VIGIL_CLAUDE_USAGE_URL", ""), ("VIGIL_ON_CREDIT_CHANGE", ""), ("HOME", "")]));
+        assert_eq!(blank.claude_usage_url, "https://api.anthropic.com/api/oauth/usage");
+        assert_eq!((blank.on_credit_change, blank.home), (None, None));
     }
 
     #[test]

@@ -44,7 +44,6 @@ impl Pipeline {
             clock,
             crate::Config {
                 claude_projects_dir: Some(projects.path().to_owned()),
-                uw_command: PathBuf::from("/nonexistent/vigil-test-must-not-run-uw"),
                 ..default_config()
             },
         );
@@ -56,7 +55,7 @@ impl Pipeline {
             .with_session_key(Some("orchestrator".into()))
             .with_credit_probe(ScriptedCreditProbe::new(credit_state(
                 false,
-                CreditSource::Uw,
+                CreditSource::Usage,
             )));
         Self {
             env,

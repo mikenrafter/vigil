@@ -3,7 +3,7 @@
 //! transcript" about the code that ships, not about a copy of it.
 //!
 //! Why a registry and not a parameter: the three paths (the session transcript
-//! tail, the fallback scan of recent transcripts, the output of `uw`) sit
+//! tail, the fallback scan of recent transcripts, the usage state file) sit
 //! several calls below `Vigil`, and their public signatures are the contract
 //! of other tests. A test registers a [`ReadTap`] on a directory (every file
 //! below it is metered) and the production code reports each read it makes
@@ -13,7 +13,7 @@
 //! Invariants: the meter only observes; it never changes what is read. Taps
 //! are scoped by path prefix, and each test uses its own tempdir, so tests
 //! running in parallel do not see each other's reads. Mating parts: the
-//! callers in `cache.rs` (`read_tail`) and `credit.rs` (`uw` output).
+//! callers in `cache.rs` (`read_tail`) and `usage/polling.rs` (the state file).
 
 use std::collections::BTreeMap;
 use std::fs::File;

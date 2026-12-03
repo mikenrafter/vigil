@@ -1,0 +1,124 @@
+use super::*;
+use crate::testing::{Behavior, FakeHttpServer, spec_instant, write_file, write_script};
+use crate::usage::polling::Window;
+
+const TOKEN: &str = "sk-ant-oat01-fixture-token";
+
+/// A home with Claude credentials holding [`TOKEN`].
+fn home_with_credentials() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    write_file(
+        &home.path().join(".claude/.credentials.json"),
+        &json!({"claudeAiOauth": {"accessToken": TOKEN, "subscriptionType": "max"}}).to_string(),
+    );
+    home
+}
+
+fn probes(home: Option<&std::path::Path>, path: Option<&std::path::Path>, url: &str) -> LiveProbes {
+    LiveProbes {
+        home: home.map(std::path::Path::to_path_buf),
+        path: path.map(|dir| dir.display().to_string()),
+        claude_url: url.to_owned(),
+    }
+}
+
+/// The directory holding the real `curl`.
+fn real_curl_dir() -> Option<PathBuf> {
+    find_on_path("curl", std::env::var("PATH").ok().as_deref()).and_then(|curl| curl.parent().map(std::path::Path::to_path_buf))
+}
+
+#[test]
+fn only_providers_set_up_on_this_host_are_polled() {
+    // why: a host or test without credentials or tools must start nothing;
+    //      the unit-test engine relies on it (no HOME, no PATH: no probe).
+    // proves: CLAIM(usage-keepalive-entry)
+    // catches: M-179 polling every provider whatever the host has.
+    let empty = tempfile::tempdir().unwrap();
+    assert_eq!(probes(None, None, "http://127.0.0.1:9").providers(), Vec::<Provider>::new());
+    assert_eq!(probes(Some(empty.path()), Some(empty.path()), "http://127.0.0.1:9").providers(), Vec::<Provider>::new());
+    let home = home_with_credentials();
+    let tools = tempfile::tempdir().unwrap();
+    write_script(&tools.path().join("codex"), "exit 0");
+    write_script(&tools.path().join("agy"), "exit 0");
+    assert_eq!(
+        probes(Some(home.path()), Some(tools.path()), "http://127.0.0.1:9").providers(),
+        vec![Provider::Claude, Provider::Codex, Provider::Gemini]
+    );
+}
+
+#[tokio::test]
+async fn the_claude_token_reaches_curl_on_stdin_and_nowhere_else() {
+    // why: the OAuth token must never be on a command line (visible in ps)
+    //      or in a stored error. A fake curl records its arguments and its
+    //      stdin and answers like the real one (body, newline, status).
+    //      Success: the token is in the stdin config as a bearer header and
+    //      absent from the arguments, and the body decodes. Failure (HTTP
+    //      401): the error is exactly the status line, with no body.
+    // proves: CLAIM(claude-token-on-stdin)
+    // catches: M-180 pass the token as a curl argument; M-181 keep the response body in a rejected-auth error.
+    let home = home_with_credentials();
+    let tools = tempfile::tempdir().unwrap();
+    let (args, stdin) = (tools.path().join("args"), tools.path().join("stdin"));
+    let curl = tools.path().join("curl");
+    let answer = |status: u16| {
+        format!(
+            "printf '%s\\n' \"$@\" > '{}'\ncat > '{}'\nprintf '%s\\n%s' '{{\"five_hour\":{{\"utilization\":20,\"resets_at\":null}}}}' {status}",
+            args.display(),
+            stdin.display()
+        )
+    };
+    write_script(&curl, &answer(200));
+    let live = probes(Some(home.path()), Some(tools.path()), "https://usage.invalid/api/oauth/usage");
+    let rows = live.probe(Provider::Claude, spec_instant(), Duration::from_secs(5)).await.unwrap();
+    let (args_text, stdin_text) = (std::fs::read_to_string(&args).unwrap(), std::fs::read_to_string(&stdin).unwrap());
+    assert!(!args_text.contains(TOKEN), "token on the command line: {args_text}");
+    assert!(stdin_text.contains(&format!("header = \"Authorization: Bearer {TOKEN}\"")), "{stdin_text}");
+    assert!(stdin_text.contains("url = \"https://usage.invalid/api/oauth/usage\""), "{stdin_text}");
+    assert_eq!(rows.iter().map(|(window, sample)| (window.clone(), sample.used_pct)).collect::<Vec<_>>(), vec![(Window::Rolling(300), 20.0)]);
+
+    write_script(&curl, &answer(401));
+    let rejected = live.probe(Provider::Claude, spec_instant(), Duration::from_secs(5)).await.unwrap_err();
+    assert_eq!(rejected, "Claude usage request rejected: HTTP 401 (sign in again)");
+    assert!(!rejected.contains(TOKEN));
+}
+
+#[tokio::test]
+async fn claude_usage_is_read_over_http_through_the_endpoint_override() {
+    // why: the authenticated success path, end to end through the real
+    //      curl: the override points the probe at a local server that
+    //      answers like the usage endpoint, and both windows come back as
+    //      samples. A 500 from the same server is a failed probe naming
+    //      the status. Needs curl on the test PATH.
+    // proves: CLAIM(claude-token-on-stdin), CLAIM(claude-window-mapping)
+    let curl_dir = real_curl_dir().expect("this test needs curl on PATH");
+    let home = home_with_credentials();
+    let body = json!({
+        "five_hour": {"utilization": 31.0, "resets_at": "2037-02-03T01:02:03Z"},
+        "seven_day": {"utilization": 62.5, "resets_at": "2037-02-07T00:00:00Z"},
+    })
+    .to_string();
+    let server = FakeHttpServer::start(Behavior::Respond { status: 200, body });
+    let live = probes(Some(home.path()), Some(&curl_dir), &format!("{}/api/oauth/usage", server.url()));
+    let rows = live.probe(Provider::Claude, spec_instant(), Duration::from_secs(5)).await.unwrap();
+    let used: Vec<(Window, f32)> = rows.into_iter().map(|(window, sample)| (window, sample.used_pct)).collect();
+    assert_eq!(used, vec![(Window::Rolling(300), 31.0), (Window::Rolling(10_080), 62.5)]);
+    assert_eq!(server.requests().iter().map(|request| (request.method.as_str(), request.path.as_str())).collect::<Vec<_>>(), [("GET", "/api/oauth/usage")]);
+
+    let failing = FakeHttpServer::start(Behavior::Respond { status: 500, body: "{}".into() });
+    let live = probes(Some(home.path()), Some(&curl_dir), &format!("{}/api/oauth/usage", failing.url()));
+    let error = live.probe(Provider::Claude, spec_instant(), Duration::from_secs(5)).await.unwrap_err();
+    assert_eq!(error, "Claude usage request failed: HTTP 500");
+}
+
+#[test]
+fn a_url_or_token_that_would_need_quoting_is_refused() {
+    // why: the curl config is built by formatting; a quote or newline in the
+    //      override or the token could add curl options (a second URL, an
+    //      output file). Both are refused and the error never echoes them.
+    // proves: CLAIM(claude-token-on-stdin)
+    assert!(curl_config("https://usage.invalid/u", TOKEN).is_ok());
+    for (url, token) in [("https://x\"\noutput = \"/tmp/x", TOKEN), ("https://usage.invalid/u", "abc\"\nurl = \"http://evil"), ("", TOKEN)] {
+        let error = curl_config(url, token).unwrap_err();
+        assert!(!error.contains("evil") && !error.contains("/tmp/x"), "{error}");
+    }
+}

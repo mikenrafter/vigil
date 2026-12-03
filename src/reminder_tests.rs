@@ -108,7 +108,7 @@ impl Rig {
         let cwd = env.dir.path().join("project");
         std::fs::create_dir_all(&cwd).unwrap();
         // Reminder latency is measured in virtual time, including the credit
-        // check. A real `uw` child can run past a paused-time timeout.
+        // check. Real credit-probe I/O can run past a paused-time timeout.
         env.vigil = env.another_process_in(&cwd)
             .with_credit_probe(ScriptedCreditProbe::new(credit_unknown(crate::credit::CreditSource::Transcripts)));
         Self { env, cwd }

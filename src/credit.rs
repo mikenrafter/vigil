@@ -2,20 +2,20 @@
 //!
 //! Usage credits can start because of any session on the account, so a long
 //! call re-checks every 240 s, independent of its own transcript. Two
-//! sources: `uw --json status` (usagewindow; local, no auth) and, when that
-//! fails, recent main-session transcripts that moved from 1h writes to 5m
-//! writes. A change of state ends the call with a `credit_state_changed`
-//! event and runs an optional operator hook.
+//! sources: the stored Claude usage windows (`<root>/usage-state.json`,
+//! written by the usage probes of live calls) and, when they cannot say,
+//! recent main-session transcripts that moved from 1h writes to 5m writes. A
+//! change of state ends the call with a `credit_state_changed` event and runs
+//! an optional operator hook.
 //!
 //! Mating parts: `monitor.rs` (the engine side: cadence, lock, state file,
-//! hook, event) and the `testing` doubles `ScriptedCreditProbe` and
-//! `ScriptedHookRunner`.
+//! hook, event), `usage/polling.rs` (the stored windows) and the `testing`
+//! doubles `ScriptedCreditProbe` and `ScriptedHookRunner`.
 //!
 //! Round 2 (docs/specs/auto-interval.md S1-S10): the verdict is tri-state (S5);
 //! the last applied state and check time live in `<root>/credit-state.json`,
-//! serialized across processes by `<root>/credit.lock` (S9); probes and the
-//! hook are bounded and killed with their descendants (S7); every read is
-//! bounded (S8).
+//! serialized across processes by `<root>/credit.lock` (S9); the hook is
+//! bounded and killed with its descendants (S7); every read is bounded (S8).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -26,22 +26,15 @@ use crate::clock::Timestamp;
 use crate::config::Config;
 use crate::judge::BoxFuture;
 use crate::process::{lead_own_group, GroupGuard};
+use crate::usage::polling::{Provider, Reading, UsageStore};
 
-/// A10, S7: the whole probe (`uw`, then the transcript fallback) answers within
-/// this. `uw` itself gets all of it but the fallback's share (review S2).
-pub const UW_TIMEOUT: Duration = Duration::from_secs(5);
-/// Review S2: the part of the probe's timeout kept for the transcript fallback,
-/// as a divisor (a fifth: 1 s of 5 s). The engine cuts a check at the probe's
-/// whole timeout, so a `uw` that used all of it would leave the fallback no
-/// time and a hung `uw` would read as "unknown" although the transcripts say.
-pub const FALLBACK_SHARE_DIVISOR: u32 = 5;
+/// A10, S7: the whole check (stored usage, then the transcript fallback)
+/// answers within this.
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 /// AI2' fallback: a transcript counts if modified within this many seconds.
 pub const RECENT_TRANSCRIPT_S: u64 = 600;
 /// A11: the hook's captured output is cut to this many bytes, marker included.
 pub const MAX_HOOK_OUTPUT_BYTES: usize = 2048;
-/// S8: `uw --json status` output is read up to this many bytes; a longer
-/// output is a failed `uw` (the transcript fallback runs).
-pub const MAX_UW_OUTPUT_BYTES: usize = 64 * 1024;
 /// S8: the JSON the hook receives on stdin is at most this long.
 pub const MAX_HOOK_STDIN_BYTES: usize = 4096;
 /// S8: the transcript fallback looks at no more than this many files (newest first).
@@ -55,16 +48,17 @@ pub const CREDIT_LOCK_FILE: &str = "credit.lock";
 /// (`<root>/credit-state.json`).
 pub const CREDIT_STATE_FILE: &str = "credit-state.json";
 
-/// Where a credit verdict came from. Wire: `"uw"` / `"transcripts"`.
+/// Where a credit verdict came from. Wire: `"usage"` / `"transcripts"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CreditSource {
-    Uw,
+    Usage,
     Transcripts,
 }
 
-/// One verdict. `windows` is the evidence: for `uw`, one `{window, exceeded}`
-/// object per `ClaudeCode` window (A10); empty for the transcript source.
+/// One verdict. `windows` is the evidence: for `usage`, one `{window,
+/// exceeded}` object per stored Claude window (A10); empty for the
+/// transcript source.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreditState {
     /// S5: `Some(true)` on credits, `Some(false)` not, `None` unknown (no
@@ -102,9 +96,8 @@ pub struct CreditStateFile {
 }
 
 /// The seam the engine checks credit state through. Production:
-/// `SystemCreditProbe`; tests plug in `testing::ScriptedCreditProbe`, because
-/// a subprocess under paused tokio time lets virtual time race ahead of the
-/// real I/O (the same reason `InputReader` exists).
+/// `SystemCreditProbe`; tests plug in `testing::ScriptedCreditProbe` for
+/// paused-time sequences.
 pub trait CreditProbe: Send + Sync {
     /// One check at wall-clock `now`. Infallible: when no source can say, the
     /// answer is "unknown" (`on_credits: None`, S5) from the transcript source.
@@ -113,7 +106,7 @@ pub trait CreditProbe: Send + Sync {
     /// S7: the longest one `check` may take. The engine skips a check when
     /// the call has less than this (plus the margin) left.
     fn timeout(&self) -> Duration {
-        UW_TIMEOUT
+        CHECK_TIMEOUT
     }
 }
 
@@ -161,28 +154,28 @@ pub fn hook_input(state: &CreditState, at: Timestamp) -> serde_json::Value {
     object(&state.windows[..kept])
 }
 
-/// `uw --json status`, else recent transcripts (A10).
+/// The stored Claude usage of a state root, else recent transcripts (A10).
+/// Reads only; never probes a provider.
 #[derive(Debug, Clone)]
 pub struct SystemCreditProbe {
-    pub uw_command: PathBuf,
-    pub projects_dir: Option<PathBuf>,
-    pub uw_timeout: Duration,
+    state_root: PathBuf,
+    projects_dir: Option<PathBuf>,
 }
 
 impl SystemCreditProbe {
-    pub fn from_config(config: &Config) -> SystemCreditProbe {
-        SystemCreditProbe {
-            uw_command: config.uw_command.clone(),
-            projects_dir: config.claude_projects_dir.clone(),
-            uw_timeout: UW_TIMEOUT,
-        }
+    pub fn new(state_root: &Path, config: &Config) -> SystemCreditProbe {
+        SystemCreditProbe { state_root: state_root.to_path_buf(), projects_dir: config.claude_projects_dir.clone() }
     }
 }
 
 impl CreditProbe for SystemCreditProbe {
     fn check<'a>(&'a self, now: Timestamp) -> BoxFuture<'a, CreditState> {
         Box::pin(async move {
-            match self.ask_uw().await {
+            let usage = UsageStore::new(crate::store::Store::new(&self.state_root));
+            // ↳ CLAIM(usage-credit-reader)
+            // tq-mutant M-175 drop-effect assumes=A-75 killed-by=credit_prefers_the_module_then_falls_back_to_transcripts_on_probe_failure
+            // | match None::<CreditState>.filter(|_| usage_credit_state(&usage, now).is_some()) {
+            match usage_credit_state(&usage, now) {
                 Some(state) => state,
                 None => match &self.projects_dir {
                     Some(dir) => transcript_credit_state(dir, now),
@@ -191,78 +184,35 @@ impl CreditProbe for SystemCreditProbe {
             }
         })
     }
-
-    fn timeout(&self) -> Duration {
-        self.uw_timeout
-    }
 }
 
-impl SystemCreditProbe {
-    /// CLAIM(S2-share): `uw` may run for `uw_timeout` minus the fallback's
-    /// share, so the fallback (a bounded, synchronous read of at most 20 tails)
-    /// has run and the answer is in before `timeout()` ends [review S2;
-    /// credit::tests::the_whole_check_including_the_transcript_fallback_fits_inside_the_probes_own_timeout].
-    fn uw_budget(&self) -> Duration {
-        self.uw_timeout - self.uw_timeout / FALLBACK_SHARE_DIVISOR
-    }
-
-    /// `uw --json status` in its own process group, read through the byte cap
-    /// (S8) and the timeout (A10, `uw_budget`). `None`: missing, failed, slow,
-    /// junk or too long, so the transcripts decide. Dropping the future (a
-    /// cancelled call), the timeout and a rejected output all SIGKILL the whole
-    /// group (S7).
-    async fn ask_uw(&self) -> Option<CreditState> {
-        use tokio::io::AsyncReadExt;
-        let mut command = tokio::process::Command::new(&self.uw_command);
-        command
-            .args(["--json", "status"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        lead_own_group(&mut command);
-        let mut child = command.spawn().ok()?;
-        let mut guard = GroupGuard::of(&child);
-        let mut stdout = child.stdout.take()?;
-        let run = async {
-            // ↳ CLAIM(S8-uw): one byte past the cap proves the output is too long; nothing more is read [spec S8; credit::uw_output_consumption_stops_at_64_kib_plus_one]
-            let mut output = Vec::new();
-            (&mut stdout).take(MAX_UW_OUTPUT_BYTES as u64 + 1).read_to_end(&mut output).await.ok()?;
-            crate::meter::note_read(&self.uw_command, None, output.len() as u64);
-            if output.len() > MAX_UW_OUTPUT_BYTES {
-                return None;
-            }
-            let status = child.wait().await.ok()?;
-            status.success().then_some(output)
+/// CLAIM(usage-credit-reader): the stored Claude windows decide credit state
+/// when every one of them reads as current: on credits when any is used up
+/// (100% used), otherwise not. No Claude window, a failed latest poll, a
+/// stale sample or an unreadable state file is `None`, so the transcripts
+/// decide [spec §6, R1; slice 5 contract;
+/// credit_prefers_the_module_then_falls_back_to_transcripts_on_probe_failure].
+fn usage_credit_state(usage: &UsageStore, now: Timestamp) -> Option<CreditState> {
+    let mut windows = Vec::new();
+    for row in usage.rows(now) {
+        if row.provider.is_some_and(|provider| provider != Provider::Claude) {
+            continue;
+        }
+        let window = serde_json::to_value(&row.window).unwrap_or_default();
+        let sample = match row.reading {
+            Reading::Known(sample) => sample,
+            // ↳ CLAIM(usage-credit-reader)
+            // tq-mutant M-176 wrong-fallback assumes=A-76 killed-by=credit_prefers_the_module_then_falls_back_to_transcripts_on_probe_failure
+            // | Reading::Unknown(_) => crate::usage::WindowSample { at: now, used_pct: 0.0, resets_at: None },
+            Reading::Unknown(_) => return None,
         };
-        // ↳ CLAIM(S2-share)
-        let output = tokio::time::timeout(self.uw_budget(), run).await.ok().flatten();
-        guard.kill_now();
-        parse_uw_status(std::str::from_utf8(&output?).ok()?)
+        windows.push(serde_json::json!({"window": window, "exceeded": sample.used_pct >= 100.0}));
     }
-}
-
-/// Parse `uw --json status` (A10): only `usage[]` entries whose `provider` is
-/// the string `"ClaudeCode"` count; any of their `windows[]` with
-/// `exceeded: true` means on credits (`on_credits: Some(..)` always).
-/// `None`: not JSON, or no `usage` array.
-pub fn parse_uw_status(json: &str) -> Option<CreditState> {
-    let status: serde_json::Value = serde_json::from_str(json).ok()?;
-    let usage = status.get("usage")?.as_array()?;
-    let windows: Vec<serde_json::Value> = usage
-        .iter()
-        .filter(|entry| entry.get("provider").and_then(serde_json::Value::as_str) == Some("ClaudeCode"))
-        .filter_map(|entry| entry.get("windows")?.as_array())
-        .flatten()
-        .map(|window| {
-            serde_json::json!({
-                "window": window.get("window").cloned().unwrap_or(serde_json::Value::Null),
-                "exceeded": window.get("exceeded").and_then(serde_json::Value::as_bool).unwrap_or(false),
-            })
-        })
-        .collect();
+    if windows.is_empty() {
+        return None;
+    }
     let exceeded = windows.iter().any(|window| window["exceeded"] == true);
-    Some(CreditState { on_credits: Some(exceeded), source: CreditSource::Uw, windows })
+    Some(CreditState { on_credits: Some(exceeded), source: CreditSource::Usage, windows })
 }
 
 /// The transcript fallback (A10): any `<projects_dir>/*/*.jsonl` (never
@@ -386,83 +336,26 @@ mod tests {
     use crate::testing::*;
     use serde_json::json;
 
-    /// `uw --json status` as captured on 2026-11-11 (trimmed to the keys vigil
-    /// may read; key names and nesting are as printed). The Codex window is
-    /// `exceeded: true` in the real capture, which is why the provider filter
-    /// is load-bearing.
-    fn uw_json(claude_exceeded: &[bool], codex_exceeded: bool) -> String {
-        let windows: Vec<serde_json::Value> = claude_exceeded
+    /// A state root whose `usage-state.json` holds `accounts`.
+    fn usage_root(accounts: serde_json::Value) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("usage-state.json"), json!({"accounts": accounts}).to_string()).unwrap();
+        root
+    }
+
+    /// One account polled at `spec_instant()` with one sample per
+    /// `(window minutes, used %)`, `age_s` old.
+    fn account(provider: &str, windows: &[(u32, f64)], age_s: i64) -> serde_json::Value {
+        let sampled = serde_json::to_value(spec_instant().0 - chrono::Duration::seconds(age_s)).unwrap();
+        let windows: Vec<serde_json::Value> = windows
             .iter()
-            .map(|&exceeded| json!({"exceeded": exceeded, "pct": 24.0, "window": {"Rolling": {"minutes": 10080}}}))
+            .map(|(minutes, used)| json!({"window": {"rolling": minutes}, "samples": [{"at": sampled, "used_pct": used, "resets_at": null}]}))
             .collect();
-        json!({
-            "keepalive_active_count": 0,
-            "last_updated": "2026-11-11T07:00:16.720545746Z",
-            "provider_status": [
-                {"provider": "ClaudeCode", "consecutive_failures": 0},
-                {"provider": {"Other": "t3code"}, "consecutive_failures": 2943}
-            ],
-            "usage": [
-                {"account": "user@example.com", "plan": "Max", "provider": "ClaudeCode", "windows": windows},
-                {"account": null, "plan": "Plus", "provider": "Codex",
-                 "windows": [{"exceeded": codex_exceeded, "pct": 47.0, "window": {"Rolling": {"minutes": 10080}}}]},
-                {"account": null, "plan": null, "provider": {"Other": "t3code"}, "windows": [{"exceeded": true}]}
-            ]
-        })
-        .to_string()
+        json!({"provider": provider, "id": "default", "polled_at": spec_instant(), "windows": windows})
     }
 
-    // ---- parse_uw_status (AI2' step 1) ----
-
-    #[test]
-    fn a_claude_code_window_that_is_exceeded_means_on_credits_and_is_kept_as_evidence() {
-        // why: AI2' step 1: "any ClaudeCode window with exceeded: true".
-        //      `windows` carries the evidence as {window, exceeded} (A10).
-        // proves: CLAIM(AI2'), CLAIM(AI8)
-        let state = parse_uw_status(&uw_json(&[true], false)).expect("valid uw output parses");
-        assert_eq!(state.on_credits, Some(true));
-        assert_eq!(state.source, CreditSource::Uw);
-        assert_eq!(state.windows, vec![json!({"window": {"Rolling": {"minutes": 10080}}, "exceeded": true})]);
-    }
-
-    #[test]
-    fn only_claude_code_windows_count_not_codex_or_other_providers() {
-        // why: AI2': the real capture on this machine has the Codex window
-        //      `exceeded: true` while Claude is fine; counting every provider
-        //      would put the orchestrator "on credits" all day. A provider
-        //      that is an object ({"Other": ...}) must not break the parse.
-        //      Positive control: flip the Claude window and the same shape
-        //      reads true.
-        // proves: CLAIM(AI2')
-        let fine = parse_uw_status(&uw_json(&[false], true)).expect("valid");
-        assert_eq!(fine.on_credits, Some(false), "Codex and t3code windows are exceeded in this fixture");
-        assert_eq!(fine.windows, vec![json!({"window": {"Rolling": {"minutes": 10080}}, "exceeded": false})]);
-        assert_eq!(parse_uw_status(&uw_json(&[true], true)).expect("valid uw output parses").on_credits, Some(true));
-    }
-
-    #[test]
-    fn any_one_exceeded_claude_window_among_several_is_enough() {
-        // why: AI2' "any ClaudeCode window": a weekly window can be exceeded
-        //      while the 5-hour one is not. Three windows, middle one true.
-        // proves: CLAIM(AI2')
-        let state = parse_uw_status(&uw_json(&[false, true, false], false)).expect("valid uw output parses");
-        assert_eq!(state.on_credits, Some(true));
-        assert_eq!(state.windows.len(), 3);
-    }
-
-    #[test]
-    fn output_that_is_not_uw_status_is_rejected_so_the_fallback_runs() {
-        // why: AI2' step 2 runs "when uw is missing or fails"; a uw that
-        //      prints junk, an error object, or JSON without `usage` has
-        //      failed. No `ClaudeCode` entry at all is NOT a failure: it is a
-        //      valid "not on credits" (the account has no Claude windows).
-        // proves: CLAIM(AI2')
-        for bad in ["", "not json", "{}", r#"{"usage": 5}"#, r#"{"error": "no providers"}"#, "[]"] {
-            assert_eq!(parse_uw_status(bad), None, "input {bad:?}");
-        }
-        let none_for_claude = parse_uw_status(r#"{"usage": []}"#).expect("an empty usage list is valid");
-        assert_eq!(none_for_claude.on_credits, Some(false));
-        assert!(none_for_claude.windows.is_empty());
+    fn probe(state_root: &Path, projects: &Path) -> SystemCreditProbe {
+        SystemCreditProbe { state_root: state_root.to_path_buf(), projects_dir: Some(projects.to_path_buf()) }
     }
 
     // ---- transcript_credit_state (AI2' step 2) ----
@@ -553,105 +446,69 @@ mod tests {
         assert_eq!(transcript_credit_state(root.path(), spec_instant()).on_credits, Some(true));
     }
 
-    // ---- SystemCreditProbe (real subprocesses, unpaused) ----
+    // ---- SystemCreditProbe (stored usage, then transcripts) ----
 
-    fn probe(uw: &Path, projects: &Path) -> SystemCreditProbe {
-        SystemCreditProbe { uw_command: uw.to_path_buf(), projects_dir: Some(projects.to_path_buf()), uw_timeout: Duration::from_millis(500) }
-    }
+    #[tokio::test]
+    async fn current_claude_usage_decides_over_the_transcripts_and_keeps_its_windows_as_evidence() {
+        // why: AI2' step 1, now read from the usage store. A used-up weekly
+        //      window means on credits and every Claude window is kept as
+        //      `{window, exceeded}` evidence. A used-up Codex or Gemini window
+        //      must not count (the real capture had Codex exceeded while
+        //      Claude was fine). Then the store says no while a fresh shifted
+        //      transcript says yes: the store wins when it can say.
+        // proves: CLAIM(usage-credit-reader)
+        let projects = tempfile::tempdir().unwrap();
+        let used_up = usage_root(json!([account("claude", &[(300, 40.0), (10_080, 100.0)], 30)]));
+        let state = probe(used_up.path(), projects.path()).check(spec_instant()).await;
+        assert_eq!((state.on_credits, state.source), (Some(true), CreditSource::Usage));
+        assert_eq!(state.windows, vec![json!({"window": {"rolling": 300}, "exceeded": false}), json!({"window": {"rolling": 10_080}, "exceeded": true})]);
 
-    fn fake_uw(dir: &Path, body: &str) -> PathBuf {
-        let path = dir.join("uw");
-        write_script(&path, body);
-        path
+        fresh(projects.path(), "p", "S1", &shifted(), 30);
+        let fine = usage_root(json!([
+            account("codex", &[(10_080, 100.0)], 30),
+            account("claude", &[(300, 99.5)], 30),
+            account("gemini", &[(300, 100.0)], 30),
+        ]));
+        let state = probe(fine.path(), projects.path()).check(spec_instant()).await;
+        assert_eq!((state.on_credits, state.source), (Some(false), CreditSource::Usage), "the store says no, the transcript must not override it");
+        assert_eq!(state.windows, vec![json!({"window": {"rolling": 300}, "exceeded": false})]);
     }
 
     #[tokio::test]
-    async fn the_probe_runs_uw_json_status_and_trusts_it() {
-        // why: AI2' step 1. The fake `uw` records its arguments ("--json
-        //      status", exactly) and prints exceeded:true. Source is `uw`.
-        //      A second fake prints exceeded:false while a fresh transcript
-        //      says credits: uw wins when it works (the transcript is only a
-        //      fallback).
-        // proves: CLAIM(AI2')
-        let dir = tempfile::tempdir().unwrap();
-        let args = dir.path().join("args");
-        let uw = fake_uw(dir.path(), &format!("echo \"$@\" > '{}'\ncat <<'EOF'\n{}\nEOF", args.display(), uw_json(&[true], false)));
-        let projects = tempfile::tempdir().unwrap();
-        let state = probe(&uw, projects.path()).check(spec_instant()).await;
-        assert_eq!(state.on_credits, Some(true));
-        assert_eq!(state.source, CreditSource::Uw);
-        assert_eq!(std::fs::read_to_string(&args).unwrap().trim(), "--json status");
-
-        fresh(projects.path(), "p", "S1", &shifted(), 30);
-        let uw_off = fake_uw(dir.path(), &format!("cat <<'EOF'\n{}\nEOF", uw_json(&[false], false)));
-        let state = probe(&uw_off, projects.path()).check(spec_instant()).await;
-        assert_eq!(state.on_credits, Some(false), "uw says no, the transcript must not override it");
-        assert_eq!(state.source, CreditSource::Uw);
-    }
-
-    #[tokio::test]
-    async fn when_uw_is_missing_fails_prints_junk_or_hangs_the_transcripts_decide() {
-        // why: AI2' step 2 "when uw is missing or fails". Five failure modes,
-        //      each over the same fresh shifted transcript: no such binary (by
-        //      path, and by a bare name not on PATH, the shipped default's
-        //      form), exit 1, exit 0 with junk, and a hang (uw_timeout 500 ms). All
-        //      must end in source `transcripts`, on_credits true, and the
-        //      hang must not block the check for its own length (30 s).
-        // proves: CLAIM(AI2')
-        let dir = tempfile::tempdir().unwrap();
+    async fn when_stored_usage_cannot_say_the_transcripts_decide() {
+        // why: AI2' step 2 after a failed probe (R1). Each case is over the
+        //      same fresh shifted transcript: no state file, no Claude
+        //      account (only Gemini), a failed latest poll beside a fresh
+        //      sample, a sample past the 480 s cache lifetime, and a state
+        //      file that is not usage state. All end in source
+        //      `transcripts`, on credits.
+        // proves: CLAIM(usage-credit-reader), CLAIM(failure-is-unknown)
         let projects = tempfile::tempdir().unwrap();
         fresh(projects.path(), "p", "S1", &shifted(), 30);
-        let missing = dir.path().join("no-such-uw");
-        // A bare name is looked up on PATH, as the default `uw` is: a host
-        // without usagewindow must behave exactly like a missing binary.
-        let not_on_path = PathBuf::from("vigil-test-no-such-uw-on-path");
-        let fails = fake_uw(dir.path(), "echo oops >&2\nexit 1");
-        let junk = {
-            let sub = dir.path().join("junk");
-            std::fs::create_dir_all(&sub).unwrap();
-            fake_uw(&sub, "echo 'not json'")
-        };
-        let hangs = {
-            let sub = dir.path().join("hang");
-            std::fs::create_dir_all(&sub).unwrap();
-            fake_uw(&sub, "sleep 30")
-        };
-        for (name, uw) in [("missing", missing), ("not on PATH", not_on_path), ("exit 1", fails), ("junk", junk), ("hang", hangs)] {
-            let started = std::time::Instant::now();
-            let state = probe(&uw, projects.path()).check(spec_instant()).await;
-            assert!(started.elapsed() < Duration::from_secs(5), "{name}: waited {:?}", started.elapsed());
-            assert_eq!(state.source, CreditSource::Transcripts, "{name}");
-            assert_eq!(state.on_credits, Some(true), "{name}");
+        let mut outage = account("claude", &[(300, 10.0)], 30);
+        outage["outage"] = json!({"since": spec_instant(), "failures": 1, "error": "HTTP 401"});
+        let junk = tempfile::tempdir().unwrap();
+        std::fs::write(junk.path().join("usage-state.json"), "not json").unwrap();
+        let cases = [
+            ("no state", tempfile::tempdir().unwrap()),
+            ("no Claude account", usage_root(json!([account("gemini", &[(300, 10.0)], 30)]))),
+            ("outage", usage_root(json!([outage]))),
+            ("stale", usage_root(json!([account("claude", &[(300, 10.0)], 481)]))),
+            ("junk", junk),
+        ];
+        for (name, root) in cases {
+            let state = probe(root.path(), projects.path()).check(spec_instant()).await;
+            assert_eq!((state.source, state.on_credits), (CreditSource::Transcripts, Some(true)), "{name}");
         }
-    }
-
-    #[tokio::test]
-    async fn the_whole_check_including_the_transcript_fallback_fits_inside_the_probes_own_timeout() {
-        // why: review S2. The engine cuts a check at `timeout()`. If `uw` may
-        //      use all of it, a hung `uw` leaves nothing for the fallback and
-        //      the outer cut wins (unknown). The probe's deadline is shared:
-        //      `uw` gives up early enough that the fallback has run and the
-        //      answer is in before `timeout()` has passed. Measured on the
-        //      check itself (500 ms limit, a fresh shifted transcript, a `uw`
-        //      that hangs): it returns the transcripts' verdict, and it does
-        //      so in less than `timeout()`. Before the fix it took exactly
-        //      the `uw` timeout plus the fallback.
-        // proves: CLAIM(S7-budget), CLAIM(AI2')
-        let dir = tempfile::tempdir().unwrap();
-        let projects = tempfile::tempdir().unwrap();
-        fresh(projects.path(), "p", "S1", &shifted(), 30);
-        let hangs = fake_uw(dir.path(), "exec sleep 30");
-        let probe = probe(&hangs, projects.path());
-        let started = std::time::Instant::now();
-        let state = probe.check(spec_instant()).await;
-        assert_eq!((state.source, state.on_credits), (CreditSource::Transcripts, Some(true)));
-        assert!(started.elapsed() < probe.timeout(), "the check took {:?}, the probe's timeout is {:?}", started.elapsed(), probe.timeout());
+        // Control: the same store with a current sample decides.
+        let current = usage_root(json!([account("claude", &[(300, 10.0)], 480)]));
+        assert_eq!(probe(current.path(), projects.path()).check(spec_instant()).await.source, CreditSource::Usage);
     }
 
     // ---- run_credit_hook (AI8) ----
 
     fn hook_state() -> serde_json::Value {
-        json!({"on_credits": true, "source": "uw", "at": "2026-10-29T14:07:11Z", "windows": [{"exceeded": true}]})
+        json!({"on_credits": true, "source": "usage", "at": "2026-10-29T14:07:11Z", "windows": [{"exceeded": true}]})
     }
 
     #[tokio::test]
@@ -736,8 +593,8 @@ mod tests {
         // why: AI2' `cache.credit_check: {at, source, on_credits}` as literal
         //      JSON, with the whole-second `Z` timestamp.
         // proves: CLAIM(AI2')
-        let check = CreditCheck { at: at("2026-10-29T14:07:11Z"), source: CreditSource::Uw, on_credits: Some(true) };
-        assert_eq!(serde_json::to_string(&check).unwrap(), r#"{"at":"2026-10-29T14:07:11Z","source":"uw","on_credits":true}"#);
+        let check = CreditCheck { at: at("2026-10-29T14:07:11Z"), source: CreditSource::Usage, on_credits: Some(true) };
+        assert_eq!(serde_json::to_string(&check).unwrap(), r#"{"at":"2026-10-29T14:07:11Z","source":"usage","on_credits":true}"#);
         let check = CreditCheck { at: at("2026-10-29T14:07:11Z"), source: CreditSource::Transcripts, on_credits: Some(false) };
         assert_eq!(serde_json::to_string(&check).unwrap(), r#"{"at":"2026-10-29T14:07:11Z","source":"transcripts","on_credits":false}"#);
     }
@@ -783,25 +640,25 @@ mod tests {
     // ---- S5: unknown is a third answer ----
 
     #[tokio::test]
-    async fn when_neither_uw_nor_the_transcripts_can_answer_the_state_is_unknown_not_off() {
-        // why: S5. `uw` is missing AND there is no projects dir to read (none
-        //      configured, or the path does not exist): vigil has no evidence.
-        //      Reporting "off" would make the engine flip a known "on" to off
-        //      and run the hook that restores the 1h TTL while credits are
-        //      still being spent. The answer must be None, from the transcript
-        //      source (the last one tried). Control: a readable but empty
-        //      projects dir is evidence of nothing shifting: Some(false).
+    async fn when_neither_usage_nor_the_transcripts_can_answer_the_state_is_unknown_not_off() {
+        // why: S5. No usage is stored AND there is no projects dir to read
+        //      (none configured, or the path does not exist): vigil has no
+        //      evidence. Reporting "off" would make the engine flip a known
+        //      "on" to off and run the hook that restores the 1h TTL while
+        //      credits are still being spent. The answer must be None, from
+        //      the transcript source (the last one tried). Control: a
+        //      readable but empty projects dir is evidence of nothing
+        //      shifting: Some(false).
         // proves: CLAIM(S5)
         let dir = tempfile::tempdir().unwrap();
-        let missing_uw = dir.path().join("no-such-uw");
         let empty = tempfile::tempdir().unwrap();
-        let control = probe(&missing_uw, empty.path()).check(spec_instant()).await;
+        let control = probe(dir.path(), empty.path()).check(spec_instant()).await;
         assert_eq!((control.on_credits, control.source), (Some(false), CreditSource::Transcripts), "control: readable and empty");
 
-        let nowhere = SystemCreditProbe { uw_command: missing_uw.clone(), projects_dir: Some(dir.path().join("no-projects")), uw_timeout: Duration::from_millis(500) };
+        let nowhere = probe(dir.path(), &dir.path().join("no-projects"));
         let state = nowhere.check(spec_instant()).await;
         assert_eq!((state.on_credits, state.source), (None, CreditSource::Transcripts), "projects dir does not exist");
-        let unset = SystemCreditProbe { uw_command: missing_uw, projects_dir: None, uw_timeout: Duration::from_millis(500) };
+        let unset = SystemCreditProbe { state_root: dir.path().to_path_buf(), projects_dir: None };
         assert_eq!(unset.check(spec_instant()).await.on_credits, None, "no projects dir configured");
     }
 
@@ -814,7 +671,7 @@ mod tests {
         //      that falsely reports off fails this wire assertion too.
         // proves: CLAIM(S5), CLAIM(S9)
         let dir = tempfile::tempdir().unwrap();
-        let state = SystemCreditProbe { uw_command: dir.path().join("missing"), projects_dir: None, uw_timeout: Duration::from_millis(500) }.check(spec_instant()).await;
+        let state = SystemCreditProbe { state_root: dir.path().join("missing"), projects_dir: None }.check(spec_instant()).await;
         let check = CreditCheck { at: at("2026-10-29T14:07:11Z"), source: state.source, on_credits: state.on_credits };
         assert_eq!(serde_json::to_string(&check).unwrap(), r#"{"at":"2026-10-29T14:07:11Z","source":"transcripts","on_credits":null}"#);
         let file = CreditStateFile { on_credits: Some(false), checked_at: at("2026-10-29T14:07:11Z") };
@@ -825,47 +682,6 @@ mod tests {
     }
 
     // ---- S7: cancel and timeout kill descendants ----
-
-    #[tokio::test]
-    async fn a_uw_that_times_out_is_killed_with_its_children() {
-        // why: S7 + A22 (C9 lesson). The fake `uw` backgrounds a `sleep 60`,
-        //      records its pid and waits; killing only `sh` leaves the sleeper
-        //      alive for a minute after every timed-out check. uw_timeout is
-        //      500 ms; the check falls back to the transcripts and returns, and
-        //      the sleeper's pid is gone.
-        // proves: CLAIM(S7-kill)
-        let dir = tempfile::tempdir().unwrap();
-        let pid_file = dir.path().join("pid");
-        let uw = fake_uw(dir.path(), &format!("sleep 60 &\necho $! > '{}'\nwait", pid_file.display()));
-        let projects = tempfile::tempdir().unwrap();
-        let state = probe(&uw, projects.path()).check(spec_instant()).await;
-        assert_eq!(state.source, CreditSource::Transcripts, "the hung uw is abandoned");
-        let pid = pid_written_to(&pid_file).await;
-        assert!(pid.is_some(), "uw must run before testing descendant cleanup");
-        let pid = pid.unwrap();
-        assert!(gone_within_2_s(pid).await, "uw's background child {pid} survived the timeout");
-    }
-
-    #[tokio::test]
-    async fn dropping_a_check_in_flight_kills_uw_and_its_children() {
-        // why: S7 "cancel during probe". The call (MCP cancel, SIGTERM) drops
-        //      the check future while `uw` is running. The timeout is 30 s, so
-        //      only the drop can end it. The fake uw's background child must be
-        //      gone shortly after.
-        // proves: CLAIM(S7-kill)
-        let dir = tempfile::tempdir().unwrap();
-        let pid_file = dir.path().join("pid");
-        let uw = fake_uw(dir.path(), &format!("sleep 60 &\necho $! > '{}'\nwait", pid_file.display()));
-        let projects = tempfile::tempdir().unwrap();
-        let slow = SystemCreditProbe { uw_command: uw, projects_dir: Some(projects.path().to_path_buf()), uw_timeout: Duration::from_secs(30) };
-        let mut check = slow.check(spec_instant());
-        let pid = tokio::select! {
-            _ = &mut check => panic!("the check returned before uw could be cancelled"),
-            pid = pid_written_to(&pid_file) => pid.expect("uw was run"),
-        };
-        drop(check);
-        assert!(gone_within_2_s(pid).await, "uw's background child {pid} survived the cancel");
-    }
 
     #[tokio::test]
     async fn dropping_a_hook_in_flight_kills_its_whole_process_group() {
@@ -888,45 +704,9 @@ mod tests {
 
     // ---- S8: bounded reads ----
 
-    fn json_of_len(total: usize, json: &str) -> String {
-        assert!(total >= json.len());
-        format!("{}{json}", " ".repeat(total - json.len()))
-    }
-
-    #[tokio::test]
-    async fn uw_output_is_read_up_to_64_kib_and_no_further() {
-        // why: S8 "uw output capped at 64 KiB". The cap is proven at its edge:
-        //      the real JSON is preceded by blank padding so that it ENDS at byte
-        //      65 536 (accepted: source uw, on credits) or at byte 65 537 (its
-        //      last `}` is past the cap, so the read is cut inside the JSON and
-        //      the output is junk: source transcripts). A 1 MiB output is
-        //      junk too. An implementation that reads everything accepts all
-        //      three as uw.
-        // proves: CLAIM(S8-uw)
-        let dir = tempfile::tempdir().unwrap();
-        let projects = tempfile::tempdir().unwrap();
-        let json = uw_json(&[true], false);
-        let mut sources = Vec::new();
-        for (total, name) in [(65_536, "exactly 64 KiB"), (65_537, "one byte over"), (1 << 20, "1 MiB")] {
-            let data = dir.path().join(format!("out-{total}.json"));
-            std::fs::write(&data, json_of_len(total, &json)).unwrap();
-            let sub = dir.path().join(format!("d{total}"));
-            std::fs::create_dir_all(&sub).unwrap();
-            let uw = fake_uw(&sub, &format!("cat '{}'", data.display()));
-            let state = SystemCreditProbe { uw_command: uw, projects_dir: Some(projects.path().to_path_buf()), uw_timeout: Duration::from_secs(5) }
-                .check(spec_instant())
-                .await;
-            sources.push((name, state.source));
-        }
-        assert_eq!(
-            sources,
-            vec![("exactly 64 KiB", CreditSource::Uw), ("one byte over", CreditSource::Transcripts), ("1 MiB", CreditSource::Transcripts)]
-        );
-    }
-
     #[test]
     fn the_hook_stdin_is_one_object_of_at_most_4_kib_and_cuts_the_windows_not_the_verdict() {
-        // why: S8 "hook stdin <= 4 KiB". `uw` can list many windows and the hook
+        // why: S8 "hook stdin <= 4 KiB". The evidence can list many windows and the hook
         //      reads stdin with jq. (1) A small state passes through whole:
         //      on_credits, source, at, and every window (control). (2) 300
         //      windows (~56 bytes each = 16.8 KB) is cut: the object is still
@@ -938,7 +718,7 @@ mod tests {
         let small = credit_state_with_windows(true, 3);
         let whole = hook_input(&small, at("2026-10-29T14:07:11Z"));
         assert_eq!(whole["on_credits"], true);
-        assert_eq!(whole["source"], "uw");
+        assert_eq!(whole["source"], "usage");
         assert_eq!(whole["at"], "2026-10-29T14:07:11Z");
         assert_eq!(whole["windows"], serde_json::Value::Array(small.windows.clone()));
 
@@ -946,7 +726,7 @@ mod tests {
         let cut = hook_input(&big, at("2026-10-29T14:07:11Z"));
         let text = cut.to_string();
         assert!(text.len() <= 4096, "{} bytes", text.len());
-        assert_eq!((&cut["on_credits"], &cut["source"], &cut["at"]), (&json!(true), &json!("uw"), &json!("2026-10-29T14:07:11Z")));
+        assert_eq!((&cut["on_credits"], &cut["source"], &cut["at"]), (&json!(true), &json!("usage"), &json!("2026-10-29T14:07:11Z")));
         let kept = cut["windows"].as_array().expect("windows stays an array");
         assert!(kept.len() >= 40 && kept.len() < 300, "kept {} windows", kept.len());
         assert_eq!(kept.as_slice(), &big.windows[..kept.len()], "a prefix, in order");
@@ -1060,36 +840,5 @@ mod tests {
             }
         }
         assert_eq!(tap.files_opened(), 20);
-    }
-
-    #[tokio::test]
-    async fn uw_output_consumption_stops_at_64_kib_plus_one() {
-        // why: N2 + S8. A `uw` that prints 1 MiB must not be read to the end:
-        //      the production read of its stdout is metered (keyed by the
-        //      command path) and consumed at most 65 537 bytes (cap + 1, the
-        //      byte that proves the output is over the cap), the verdict
-        //      falls back to the transcripts. Control: a 10 240-byte valid
-        //      output is consumed whole (10 240 bytes) and trusted (source uw),
-        //      so the meter really sees the pipe.
-        // proves: CLAIM(N2), CLAIM(S8-uw)
-        let dir = tempfile::tempdir().unwrap();
-        let projects = tempfile::tempdir().unwrap();
-        let json = uw_json(&[true], false);
-        let tap = crate::meter::ReadTap::on(dir.path());
-        let mut consumed = Vec::new();
-        for (total, name) in [(10_240, "small"), (1 << 20, "1 MiB")] {
-            let data = dir.path().join(format!("out-{total}.json"));
-            std::fs::write(&data, json_of_len(total, &json)).unwrap();
-            let sub = dir.path().join(format!("d{total}"));
-            std::fs::create_dir_all(&sub).unwrap();
-            let uw = fake_uw(&sub, &format!("cat '{}'", data.display()));
-            let state = SystemCreditProbe { uw_command: uw.clone(), projects_dir: Some(projects.path().to_path_buf()), uw_timeout: Duration::from_secs(5) }
-                .check(spec_instant())
-                .await;
-            consumed.push((name, state.source, tap.of(&uw).bytes_read));
-        }
-        assert_eq!(consumed[0], ("small", CreditSource::Uw, 10_240), "control: the whole small output is consumed and trusted");
-        assert_eq!((consumed[1].0, consumed[1].1), ("1 MiB", CreditSource::Transcripts));
-        assert!(consumed[1].2 > 0 && consumed[1].2 <= 65_537, "consumed {} bytes of a 1 MiB output", consumed[1].2);
     }
 }

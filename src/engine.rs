@@ -178,12 +178,16 @@ pub struct Vigil {
     pub(crate) credit_probe: Arc<dyn crate::credit::CreditProbe>,
     /// S7: the operator hook runs through this (tests: `ScriptedHookRunner`).
     pub(crate) hook_runner: Arc<dyn crate::credit::CreditHookRunner>,
+    /// The provider usage probes a live call refreshes (`usage/live.rs`).
+    pub(crate) usage_probes: crate::usage::live::LiveProbes,
 }
 
 impl Vigil {
     /// The creating cwd is the process's current directory.
     pub fn new(root: impl Into<PathBuf>, clock: Arc<dyn Clock>, judge: Arc<dyn Judge>, config: Config) -> Vigil {
-        let credit_probe = Arc::new(crate::credit::SystemCreditProbe::from_config(&config));
+        let root = root.into();
+        let credit_probe = Arc::new(crate::credit::SystemCreditProbe::new(&root, &config));
+        let usage_probes = crate::usage::live::LiveProbes::from_config(&config);
         Vigil {
             reminder_refresh: Mutex::new(None),
             store: Store::new(root),
@@ -200,6 +204,7 @@ impl Vigil {
             agent: crate::cache::AgentEnv::default(),
             credit_probe,
             hook_runner: Arc::new(crate::credit::ProcessHookRunner),
+            usage_probes,
         }
     }
 
@@ -299,19 +304,27 @@ impl Vigil {
         Ok(crate::advisory_eval::advise(&set, self.reader.clone(), self.clock.clone(), &self.advisory_cache_dir(), deadline).await)
     }
 
-    /// The `advice` of an envelope bounded by a shared `deadline`: `None` when
-    /// advisories are off. A file that cannot be read is one explicit
-    /// `unavailable` entry, never silence and never a failure of the call it
-    /// rides on (CLAIM(advisory-unavailable)).
+    /// The `advice` of an envelope bounded by a shared `deadline`, followed
+    /// by one entry per stored usage window (CLAIM(usage-advice-store)):
+    /// `None` when advisories are off and no usage is stored. A file that
+    /// cannot be read is one explicit `unavailable` entry, never silence and
+    /// never a failure of the call it rides on (CLAIM(advisory-unavailable)).
     pub async fn envelope_advice_until(
         &self,
         deadline: Option<tokio::time::Instant>,
     ) -> Option<Vec<crate::advisory_eval::Advice>> {
-        match self.advice_until(deadline).await {
-            Ok(advice) => Some(advice),
-            Err(crate::advisory::AdvisoryError::Disabled) => None,
-            Err(error) => Some(vec![crate::advisory_eval::Advice::unavailable("advisories", &error.to_string(), self.clock.now())]),
-        }
+        // ↳ CLAIM(usage-advice-store)
+        // tq-mutant M-174 drop-effect assumes=A-74 killed-by=advice_replaces_the_reading_with_the_probe_error
+        // | let usage: Vec<crate::advisory_eval::Advice> = Vec::new();
+        let usage = self.usage_advice();
+        let mut advice = match self.advice_until(deadline).await {
+            Ok(advice) => advice,
+            Err(crate::advisory::AdvisoryError::Disabled) if usage.is_empty() => return None,
+            Err(crate::advisory::AdvisoryError::Disabled) => Vec::new(),
+            Err(error) => vec![crate::advisory_eval::Advice::unavailable("advisories", &error.to_string(), self.clock.now())],
+        };
+        advice.extend(usage);
+        Some(advice)
     }
 
     /// `watch_create`. Validates (V12, V19), resolves relative inputs against

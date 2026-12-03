@@ -239,8 +239,7 @@ async fn a_hold_is_an_orchestrator_watch_by_default_and_other_watches_are_not() 
 fn claude_vigil(env: &Env, projects: &std::path::Path) -> Vigil {
     let mut config = env.config.clone();
     config.claude_projects_dir = Some(projects.to_path_buf());
-    config.uw_command = std::path::PathBuf::from("/nonexistent/vigil-tests-must-not-run-uw");
-    let probe = ScriptedCreditProbe::new(credit_state(false, CreditSource::Uw));
+    let probe = ScriptedCreditProbe::new(credit_state(false, CreditSource::Usage));
     Vigil::new(env.root(), env.clock.clone(), env.judge.clone(), config)
         .with_reader(env.reader.clone())
         .with_agent_env(AgentEnv { claude_session_id: Some("sess-1".into()), codex: false, antigravity: false })

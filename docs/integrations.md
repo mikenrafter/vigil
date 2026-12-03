@@ -8,7 +8,7 @@ ask for it.
 | Tool | What it adds | Without it |
 |---|---|---|
 | A judge endpoint | `fire = "judge"` watches | `watch_create` with `fire = "judge"` fails and names `VIGIL_JUDGE_URL` |
-| `uw` (usagewindow) | The credit check reads usage windows directly | vigil reads Claude Code transcripts instead, silently |
+| Provider tools (`curl` with Claude credentials, `codex`, `agy`) | Live usage windows in `vigil usage`, advice and the credit check | That provider has no usage rows; the credit check reads Claude Code transcripts instead |
 | `boat` | A `boat-budget` advisory seeded on first use | The advisories file starts empty, with a commented example |
 | `qex` | `qex:JOB` and `idle:DIR` hold items | Creating such a hold fails and says where to get qex |
 | T3 Code | Nothing in vigil itself; hold on its delegate tasks with `none` items | Nothing changes |
@@ -52,37 +52,35 @@ export VIGIL_JUDGE_URL=http://127.0.0.1:4010
 Set the variable where the agent harness starts `vigil mcp`, for example in
 the `env` of the MCP server entry.
 
-## uw (usagewindow)
+## Provider usage
 
-usagewindow is a local daemon that tracks usage limits. Its CLI is `uw`.
+**What vigil does with it.** While a hold is live, each blocking call polls
+provider usage at most once every 240 s across all vigil processes, and
+stores the latest samples in `<root>/usage-state.json`:
 
-**What vigil does with it.** A main-session ("orchestrator") call checks every
-4 minutes whether the Claude account has run past a usage window and is
-spending usage credits. It runs `uw --json status` and counts only the
-`ClaudeCode` windows: any window with `exceeded: true` means on credits. When
-the state changes, the call returns a `credit_state_changed` event and runs the
-hook in `VIGIL_ON_CREDIT_CHANGE`, if set, with the new state as JSON on stdin.
+- Claude, when `$HOME/.claude/.credentials.json` exists: the OAuth usage
+  endpoint through `curl`. The token goes to curl on stdin, never on its
+  command line.
+- Codex, when `codex` is on `PATH`: one `codex app-server` exchange.
+- Gemini, when `agy` is on `PATH`: `agy --print /usage`.
 
-**Without it.** A missing `uw` is handled exactly like a `uw` that fails or
-answers too slowly. vigil prints nothing about it and reads the newest Claude
-Code transcripts instead. If neither source can answer, the state is "unknown"
-and vigil keeps the last known state.
+Each probe gets 10 s. `vigil usage` (or `--json`) prints each window's quota
+left and reset time in UTC. Advice shows the same lines. Neither one polls.
+After a failed poll a window reads `unknown` with the error, never the older
+number.
 
-**How to enable it.** Install usagewindow so `uw` is on the `PATH` that
-`vigil` runs with, or set `VIGIL_UW_COMMAND` to its full path.
+A main-session ("orchestrator") call checks every 4 minutes whether the
+Claude account is spending usage credits. It reads the stored Claude windows:
+a window at 100% used means on credits. When they cannot say (no Claude
+reading, a failed poll, or a reading older than 480 s), vigil reads the
+newest Claude Code transcripts instead. If neither source can answer, the
+state is "unknown" and vigil keeps the last known state. When the state
+changes, the call returns a `credit_state_changed` event and runs the hook in
+`VIGIL_ON_CREDIT_CHANGE`, if set, with the new state as JSON on stdin.
 
-**Suggested advisory.** This advisory tells every agent when the Claude
-account is on usage credits. It needs `jq`.
+**Without it.** A provider that is not set up has no rows and is never
+polled.
 
-```toml
-[advisories.claude-credits]
-probe = { kind = "cmd", argv = ["sh", "-c", "uw --json status | jq '[.usage[] | select(.provider == \"ClaudeCode\") | .windows[] | select(.exceeded)] | length'"], timeout_s = 10 }
-extract = { name = "exceeded", regex = "(\\d+)" }
-condition = "exceeded >= 1"
-message_when_true = "Claude is past a usage window ({exceeded} exceeded) and spends usage credits: keep reviews and subagents small."
-message_when_false = "Claude usage windows have headroom."
-cache_s = 300
-```
 
 ## boat
 

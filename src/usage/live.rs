@@ -1,0 +1,280 @@
+//! The live provider transports behind [`super::polling::UsageStore::refresh`],
+//! each run through the bounded probe runner (time, output, process group).
+//!
+//! * Claude: `GET` the OAuth usage endpoint through `curl`, the token and
+//!   headers given on stdin as a curl config (`--config -`), never on a
+//!   command line, in the environment or in an error.
+//! * Codex: one `codex app-server` dialogue: `initialize`, `initialized`,
+//!   `account/read`, `account/rateLimits/read`, each reply matched by id so
+//!   interleaved notifications are skipped.
+//! * Gemini: `agy --print /usage`.
+//!
+//! A provider is polled only when it is set up on this host: Claude when
+//! `$HOME/.claude/.credentials.json` exists, Codex and Gemini when `codex` or
+//! `agy` is on `PATH`. Executables are looked up on the configured `PATH`,
+//! so a host or test without them starts nothing.
+//!
+//! Mating parts: `keepalive.rs` calls [`Vigil::refresh_usage`] before a live
+//! call senses; `decode` in `polling.rs` turns each body into samples.
+
+use super::polling::{
+    Account, MAX_PROBE_OUTPUT_BYTES, ProbeResult, Provider, UsageStore, decode, probe_command,
+    probe_command_fed,
+};
+use crate::{
+    clock::Timestamp,
+    config::{Config, find_on_path},
+    engine::Vigil,
+    process::{GroupGuard, lead_own_group},
+};
+use serde_json::{Value, json};
+use std::{path::PathBuf, process::Stdio, time::Duration};
+use tokio::time::Instant;
+
+/// Each provider probe's own bound. Probes run one after another, so a call
+/// spends at most three of these refreshing, once per poll interval.
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The account every provider is stored under until accounts are told apart.
+pub(crate) const DEFAULT_ACCOUNT: &str = "default";
+
+/// The Claude OAuth usage endpoint (`VIGIL_CLAUDE_USAGE_URL` replaces it in
+/// tests).
+pub const DEFAULT_CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+
+/// The largest credentials file read for the token.
+const MAX_CREDENTIALS_BYTES: u64 = 64 * 1024;
+
+/// After the last Codex reply, how long the app-server gets to exit on its
+/// closed stdin before its group is killed.
+const CODEX_EXIT_GRACE: Duration = Duration::from_secs(1);
+
+/// The host's provider set-up, from the configuration.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveProbes {
+    home: Option<PathBuf>,
+    path: Option<String>,
+    claude_url: String,
+}
+
+impl LiveProbes {
+    pub(crate) fn from_config(config: &Config) -> Self {
+        Self { home: config.home.clone(), path: config.path.clone(), claude_url: config.claude_usage_url.clone() }
+    }
+
+    fn credentials(&self) -> Option<PathBuf> {
+        self.home.as_ref().map(|home| home.join(".claude/.credentials.json")).filter(|path| path.is_file())
+    }
+
+    fn tool(&self, name: &str) -> Option<PathBuf> {
+        find_on_path(name, self.path.as_deref())
+    }
+
+    /// The providers set up on this host, in polling order.
+    pub(crate) fn providers(&self) -> Vec<Provider> {
+        let mut providers = Vec::new();
+        // ↳ CLAIM(usage-keepalive-entry)
+        // tq-mutant M-179 condition assumes=A-79 killed-by=only_providers_set_up_on_this_host_are_polled
+        // | if self.home.is_some() || true {
+        if self.credentials().is_some() {
+            providers.push(Provider::Claude);
+        }
+        if self.tool("codex").is_some() {
+            providers.push(Provider::Codex);
+        }
+        if self.tool("agy").is_some() {
+            providers.push(Provider::Gemini);
+        }
+        providers
+    }
+
+    /// One bounded probe of `provider`, decoded as observed at `now`.
+    pub(crate) async fn probe(&self, provider: Provider, now: Timestamp, timeout: Duration) -> ProbeResult {
+        let body = match provider {
+            Provider::Claude => self.claude(timeout).await?,
+            Provider::Codex => {
+                let codex = self.tool("codex").ok_or("codex is not on PATH")?;
+                codex_dialogue(tokio::process::Command::new(codex).arg("app-server"), timeout).await?
+            }
+            Provider::Gemini => {
+                let agy = self.tool("agy").ok_or("agy is not on PATH")?;
+                probe_command(tokio::process::Command::new(agy).args(["--print", "/usage"]), timeout).await?
+            }
+        };
+        decode(provider, &body, now)
+    }
+
+    /// CLAIM(claude-token-on-stdin): the usage request runs through curl
+    /// with the URL, the bearer token and the headers in a curl config on
+    /// stdin; the token is never an argument, and no error carries it or the
+    /// response body (an HTTP error is its status alone)
+    /// [orchestrator brief, slice 5; the_claude_token_reaches_curl_on_stdin_and_nowhere_else,
+    /// claude_usage_is_read_over_http_through_the_endpoint_override].
+    async fn claude(&self, timeout: Duration) -> Result<String, String> {
+        let path = self.credentials().ok_or("no Claude credentials")?;
+        let token = claude_token(&path)?;
+        let curl = self.tool("curl").ok_or("curl is not on PATH")?;
+        let config = curl_config(&self.claude_url, &token)?;
+        let mut command = tokio::process::Command::new(curl);
+        // ↳ CLAIM(claude-token-on-stdin)
+        // tq-mutant M-180 wrong-argument assumes=A-80 killed-by=the_claude_token_reaches_curl_on_stdin_and_nowhere_else
+        // | command.args(["--silent", "--show-error", "--config", "-", "--oauth2-bearer", &token]);
+        command.args(["--silent", "--show-error", "--config", "-"]);
+        let output = probe_command_fed(&mut command, Some(config.as_bytes()), timeout).await?;
+        let (body, status) = output.rsplit_once('\n').ok_or("Claude usage response has no HTTP status")?;
+        match status.trim().parse::<u16>() {
+            Ok(200..=299) => Ok(body.to_owned()),
+            // ↳ CLAIM(claude-token-on-stdin)
+            // tq-mutant M-181 wrong-argument assumes=A-81 killed-by=the_claude_token_reaches_curl_on_stdin_and_nowhere_else
+            // | Ok(code @ (401 | 403)) => Err(format!("Claude usage request rejected: HTTP {code}: {body}")),
+            Ok(code @ (401 | 403)) => Err(format!("Claude usage request rejected: HTTP {code} (sign in again)")),
+            Ok(code) => Err(format!("Claude usage request failed: HTTP {code}")),
+            Err(_) => Err("Claude usage response has no HTTP status".into()),
+        }
+    }
+}
+
+/// `claudeAiOauth.accessToken`, from a bounded read.
+fn claude_token(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_CREDENTIALS_BYTES).read_to_string(&mut text))
+        .map_err(|error| format!("Claude credentials unreadable: {error}"))?;
+    let value: Value = serde_json::from_str(&text).map_err(|_| "Claude credentials are not JSON")?;
+    value
+        .pointer("/claudeAiOauth/accessToken")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "Claude credentials have no OAuth access token".into())
+}
+
+/// A curl config for the usage request. The body is followed by a newline
+/// and the HTTP status. Refuses a URL or token that would need quoting, so
+/// neither can add a curl option.
+fn curl_config(url: &str, token: &str) -> Result<String, String> {
+    let plain = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_graphic() && c != '"' && c != '\\');
+    if !plain(url) {
+        return Err("Claude usage URL has characters a curl config cannot hold".into());
+    }
+    if !plain(token) {
+        return Err("Claude OAuth token has unexpected characters".into());
+    }
+    Ok(format!(
+        "url = \"{url}\"\n\
+         header = \"Authorization: Bearer {token}\"\n\
+         header = \"Accept: application/json\"\n\
+         header = \"anthropic-beta: oauth-2025-04-20\"\n\
+         header = \"User-Agent: claude-code/2.0.0\"\n\
+         write-out = \"\\n%{{http_code}}\"\n"
+    ))
+}
+
+/// CLAIM(codex-live-rpc): Codex usage is one bounded `app-server` dialogue:
+/// `initialize`, the `initialized` notification, `account/read` without a
+/// token refresh, then `account/rateLimits/read`, whose whole reply is the
+/// body. Each reply is the line carrying its request's id; notifications and
+/// other lines between are skipped. The dialogue shares the probe bounds:
+/// [`MAX_PROBE_OUTPUT_BYTES`] of output in all, `timeout`, and its own
+/// process group killed at the end [uw-adapters codex.rs `limits` at
+/// 4d46bb27; keepalive_reads_the_codex_rate_limit_reply_after_initializing].
+pub(crate) async fn codex_dialogue(command: &mut tokio::process::Command, timeout: Duration) -> Result<String, String> {
+    use tokio::io::AsyncReadExt as _;
+    let program = command.as_std().get_program().to_string_lossy().into_owned();
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    lead_own_group(command);
+    let mut child = command.spawn().map_err(|error| format!("cannot start {program}: {error}"))?;
+    let mut guard = GroupGuard::of(&child);
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err(format!("{program} streams are not piped"));
+    };
+    let mut lines = tokio::io::BufReader::new(stdout.take(MAX_PROBE_OUTPUT_BYTES as u64 + 1));
+    let run = async {
+        let client = json!({"clientInfo": {"name": "vigil", "title": "vigil", "version": env!("CARGO_PKG_VERSION")}});
+        rpc(&mut stdin, &mut lines, &program, 1, "initialize", client).await?;
+        send(&mut stdin, &program, &json!({"method": "initialized"})).await?;
+        let account = rpc(&mut stdin, &mut lines, &program, 2, "account/read", json!({"refreshToken": false})).await?;
+        if account.get("result").is_none_or(Value::is_null) {
+            return Err(format!("{program} account/read has no result: {}", error_of(&account)));
+        }
+        let limits = rpc(&mut stdin, &mut lines, &program, 3, "account/rateLimits/read", json!({})).await?;
+        drop(stdin);
+        let _ = tokio::time::timeout(CODEX_EXIT_GRACE, child.wait()).await;
+        Ok(limits.to_string())
+    };
+    // ↳ CLAIM(codex-live-rpc)
+    // tq-mutant M-177 drop-effect assumes=A-77 replaces=3 killed-by=keepalive_reads_the_codex_rate_limit_reply_after_initializing
+    // | let outcome = probe_command(command, timeout).await;
+    let outcome = tokio::time::timeout(timeout, run)
+        .await
+        .unwrap_or_else(|_| Err(format!("{program} timed out after {} ms", timeout.as_millis())));
+    guard.kill_now();
+    outcome
+}
+
+async fn send(stdin: &mut tokio::process::ChildStdin, program: &str, message: &Value) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt as _;
+    let line = format!("{message}\n");
+    stdin.write_all(line.as_bytes()).await.map_err(|error| format!("writing to {program}: {error}"))?;
+    stdin.flush().await.map_err(|error| format!("writing to {program}: {error}"))
+}
+
+/// Send one request and read lines until the reply with its `id`.
+async fn rpc<R: tokio::io::AsyncBufRead + Unpin>(
+    stdin: &mut tokio::process::ChildStdin,
+    lines: &mut R,
+    program: &str,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    use tokio::io::AsyncBufReadExt as _;
+    send(stdin, program, &json!({"method": method, "id": id, "params": params})).await?;
+    loop {
+        let mut line = String::new();
+        let read = lines.read_line(&mut line).await.map_err(|error| format!("reading {program}: {error}"))?;
+        if read == 0 || !line.ends_with('\n') {
+            return Err(format!("{program} output ended before the {method} reply, or passed {MAX_PROBE_OUTPUT_BYTES} bytes"));
+        }
+        let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+        // ↳ CLAIM(codex-live-rpc)
+        // tq-mutant M-178 condition assumes=A-78 killed-by=keepalive_reads_the_codex_rate_limit_reply_after_initializing
+        // | if message.get("id").is_none_or(|_| true) {
+        if message.get("id").and_then(Value::as_u64) == Some(id) {
+            return Ok(message);
+        }
+    }
+}
+
+fn error_of(message: &Value) -> String {
+    message.get("error").map_or_else(|| "no error given".to_owned(), Value::to_string)
+}
+
+impl Vigil {
+    /// CLAIM(usage-keepalive-entry): a blocking call refreshes every set-up
+    /// provider before it senses, so a call that returns on its first tick
+    /// has polled too. Each refresh is gated by [`UsageStore::refresh`]
+    /// (live hold, poll interval, `credit.lock`) and bounded by the probe
+    /// timeout and the call's budget. Failures are recorded, never raised
+    /// [spec §2, slice 5; keepalive_polls_gemini_only_while_a_hold_is_live_and_reuses_the_poll].
+    pub(crate) async fn refresh_usage(&self, budget_end: Instant) {
+        let usage = UsageStore::new(self.store.clone());
+        for provider in self.usage_probes.providers() {
+            let left = budget_end.saturating_duration_since(Instant::now()).saturating_sub(crate::credit::CALL_MARGIN);
+            if left.is_zero() {
+                return;
+            }
+            let timeout = PROBE_TIMEOUT.min(left);
+            let now = self.clock.now();
+            let account = Account { provider, id: DEFAULT_ACCOUNT };
+            // ↳ CLAIM(account-poll-cadence)
+            // tq-mutant M-171 skip-branch assumes=A-71 killed-by=keepalive_polls_gemini_only_while_a_hold_is_live_and_reuses_the_poll
+            // | let _ = (&usage, account, self.usage_probes.probe(provider, now, timeout).await);
+            let _ = usage.refresh(account, now, || self.usage_probes.probe(provider, now, timeout)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

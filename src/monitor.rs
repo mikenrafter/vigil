@@ -194,7 +194,7 @@ fn credit_event(anchor: (&WatchId, u64), at: Timestamp, on_credits: bool, state:
         watch_id: anchor.0.to_string(),
         input: "credit".to_string(),
         summary: format!("{direction} (source {})", match state.source {
-            CreditSource::Uw => "uw",
+            CreditSource::Usage => "usage",
             CreditSource::Transcripts => "transcripts",
         }),
         judge: None,

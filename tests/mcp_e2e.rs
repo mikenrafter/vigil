@@ -633,9 +633,10 @@ async fn keepalive_over_mcp_lists_a_secondary_watchs_failed_save_in_persist_fail
 
 // ---- auto-interval (docs/specs/auto-interval.md) --------------------------------
 //
-// As in cli_e2e.rs: the sandbox HOME holds the transcript, `VIGIL_UW_COMMAND`
-// is a fake `uw`, and every watch fires on its first tick so no call waits out
-// its window; what is checked is the window vigil chose and reported.
+// As in cli_e2e.rs: the sandbox HOME holds the transcript, the state root a
+// current Claude usage reading, and every watch fires on its first tick so no
+// call waits out its window; what is checked is the window vigil chose and
+// reported.
 
 async fn connect_with_env(sandbox: &Sandbox, env: &[(&str, &std::ffi::OsStr)]) -> Client {
     let transport = TokioChildProcess::new(sandbox.tokio_command().configure(|c| {
@@ -648,23 +649,26 @@ async fn connect_with_env(sandbox: &Sandbox, env: &[(&str, &std::ffi::OsStr)]) -
     ().serve(transport).await.expect("initialize handshake")
 }
 
-fn transcript_sandbox() -> (Sandbox, std::path::PathBuf) {
-    use vigil::testing::{assistant_line, write_script, write_transcript};
+fn transcript_sandbox() -> Sandbox {
+    use vigil::testing::{assistant_line, write_transcript};
     let sandbox = Sandbox::new();
     write_transcript(&sandbox.home().join(".claude/projects"), "p", "sess-1", &[assistant_line(0, 500), assistant_line(900, 0)]);
-    let fake_uw = sandbox.dir.path().join("fake-uw");
-    write_script(&fake_uw, "echo '{\"usage\": []}'");
-    (sandbox, fake_uw)
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let state = serde_json::json!({"accounts": [{"provider": "claude", "id": "default", "polled_at": now,
+        "windows": [{"window": {"rolling": 300}, "samples": [{"at": now, "used_pct": 10, "resets_at": null}]}]}]});
+    std::fs::create_dir_all(sandbox.state_root()).unwrap();
+    std::fs::write(sandbox.state_root().join("usage-state.json"), state.to_string()).unwrap();
+    sandbox
 }
 
 /// Review S3: the first orchestrator call on a state root owes its due credit
 /// check even when its watch fires at once, so its `cache` also holds
-/// `credit_check` (the fake `uw` reports no credits). Returns `cache` without
+/// `credit_check` (the stored usage reports no credits). Returns `cache` without
 /// that key, after asserting it is there and says "not on credits".
 fn cache_without_credit_check(envelope: &serde_json::Value) -> serde_json::Value {
     let mut cache = envelope["cache"].clone();
     let check = cache.as_object_mut().expect("cache object").remove("credit_check").expect("S3: an orchestrator call that fires at once still makes its due credit check");
-    assert_eq!((&check["on_credits"], &check["source"]), (&serde_json::json!(false), &serde_json::json!("uw")), "{check}");
+    assert_eq!((&check["on_credits"], &check["source"]), (&serde_json::json!(false), &serde_json::json!("usage")), "{check}");
     cache
 }
 
@@ -711,8 +715,8 @@ async fn an_mcp_orchestrator_call_gets_the_one_hour_window_and_a_plain_call_does
     //      (a second watch) -> 270 s, unknown / default. Also the clock block
     //      is present on the wire.
     // proves: CLAIM(AI1'), CLAIM(AI3), CLAIM(AI4)
-    let (sandbox, fake_uw) = transcript_sandbox();
-    let client = connect_with_env(&sandbox, &[("CLAUDE_CODE_SESSION_ID", "sess-1".as_ref()), ("VIGIL_UW_COMMAND", fake_uw.as_os_str())]).await;
+    let sandbox = transcript_sandbox();
+    let client = connect_with_env(&sandbox, &[("CLAUDE_CODE_SESSION_ID", "sess-1".as_ref())]).await;
     let long = fired_keepalive(&client, &sandbox, "a", serde_json::json!({}), serde_json::json!({"watch_id": "a", "orchestrator": true})).await;
     assert_eq!(long["max_s"], 3000);
     assert_eq!(cache_without_credit_check(&long), serde_json::json!({"ttl": "1h", "source": "claude-transcript", "interval_s": 3000}));
@@ -729,8 +733,8 @@ async fn a_stored_orchestrator_flag_and_an_explicit_max_s_over_mcp() {
     //      bare keepalive (3000 s); an explicit max_s wins over it (max_s 45
     //      -> 45 s, source explicit).
     // proves: CLAIM(AI1'), CLAIM(AI3)
-    let (sandbox, fake_uw) = transcript_sandbox();
-    let client = connect_with_env(&sandbox, &[("CLAUDE_CODE_SESSION_ID", "sess-1".as_ref()), ("VIGIL_UW_COMMAND", fake_uw.as_os_str())]).await;
+    let sandbox = transcript_sandbox();
+    let client = connect_with_env(&sandbox, &[("CLAUDE_CODE_SESSION_ID", "sess-1".as_ref())]).await;
     let stored = fired_keepalive(&client, &sandbox, "a", serde_json::json!({"orchestrator": true, "expect_s": 600}), serde_json::json!({"watch_id": "a"})).await;
     assert_eq!(stored["cache"]["interval_s"], 3000);
     let explicit = fired_keepalive(&client, &sandbox, "b", serde_json::json!({"orchestrator": true}), serde_json::json!({"watch_id": "b", "max_s": 45})).await;
@@ -745,8 +749,8 @@ async fn an_mcp_server_started_by_codex_never_exceeds_270_s() {
     //      300 s). A Claude session id in the same environment would win (A3),
     //      so it is absent here.
     // proves: CLAIM(AI1'), CLAIM(AI3)
-    let (sandbox, fake_uw) = transcript_sandbox();
-    let client = connect_with_env(&sandbox, &[("AGENT", "codex".as_ref()), ("VIGIL_UW_COMMAND", fake_uw.as_os_str())]).await;
+    let sandbox = transcript_sandbox();
+    let client = connect_with_env(&sandbox, &[("AGENT", "codex".as_ref())]).await;
     let derived = fired_keepalive(&client, &sandbox, "a", serde_json::json!({}), serde_json::json!({"watch_id": "a", "orchestrator": true})).await;
     assert_eq!(cache_without_credit_check(&derived), serde_json::json!({"ttl": "5m", "source": "codex-default", "interval_s": 270}));
     let clamped = fired_keepalive(&client, &sandbox, "b", serde_json::json!({}), serde_json::json!({"watch_id": "b", "orchestrator": true, "max_s": 9999})).await;
@@ -1193,9 +1197,10 @@ async fn fix1_mcp_keepalive_accepts_confirm_and_registers_mcp_transport() {
 async fn mcp_session_selection_and_brief_output_use_the_same_engine() {
     // why: both new switches must survive the MCP schema and front door.
     // catches: schema accepts flags but drops them before keepalive.
+    // A PATH with no provider tools keeps usage lines out of `advice: off`.
     let sandbox = Sandbox::new();
     let mut command = sandbox.tokio_command();
-    command.arg("mcp").env("CODEX_SESSION_ID", "mcp-quiet-session");
+    command.arg("mcp").env("PATH", sandbox.dir.path().join("no-tools")).env("CODEX_SESSION_ID", "mcp-quiet-session");
     let client = ().serve(TokioChildProcess::new(command).unwrap()).await.unwrap();
     let created = call(client.peer(), "hold", serde_json::json!({"id": "h", "for": ["until:2020-01-01T00:00:00Z"], "orchestrator": false})).await;
     assert_ne!(created.is_error, Some(true));

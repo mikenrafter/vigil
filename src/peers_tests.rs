@@ -14,7 +14,7 @@ use crate::watch::WatchId;
 
 fn env() -> Env {
     let mut env = Env::with_clock(Arc::new(TokioClock::new(spec_instant())));
-    // Real `uw` I/O races paused time and changes the peer timing assertions.
+    // Real credit-probe I/O races paused time and changes the peer timing assertions.
     env.vigil = env.vigil.with_session_key(Some("pilot-session".into()))
         .with_credit_probe(ScriptedCreditProbe::new(credit_unknown(crate::credit::CreditSource::Transcripts)));
     env

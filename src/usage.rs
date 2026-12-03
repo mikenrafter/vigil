@@ -166,7 +166,9 @@ fn exhaustion(instance: &[WindowSample], rate: f32) -> Option<Timestamp> {
 #[cfg(test)]
 mod tests;
 
-mod polling;
+pub(crate) mod polling;
+pub(crate) mod live;
+pub(crate) mod report;
 mod session_burn;
 
 mod burst;
