@@ -636,8 +636,8 @@ impl UsageStore {
     ///
     /// Does nothing (`Ok(None)`, `probe` not called) when no hold is live,
     /// when the account was polled less than [`POLL_INTERVAL_S`] ago, or when
-    /// another process holds `credit.lock` (that process is polling or
-    /// checking credit; its result is shared through the state file).
+    /// another process holds `credit.lock`. A credit check can hold that
+    /// lock without polling usage.
     ///
     /// Errors: `credit.lock` cannot be opened, or the state cannot be written.
     /// A failed write keeps the previous state file.
@@ -793,7 +793,7 @@ impl UsageSnapshot {
         self
     }
 
-    /// Every stored window's [`UsageStore::read`] answer: per account its
+    /// Every stored window's reading: per account its
     /// windows in stored order, and an account with no window yet as one row
     /// with no window. An unreadable state file is one row with no provider.
     /// An account with an unpublished refresh newer than its stored poll
