@@ -182,6 +182,47 @@ async fn create_add_and_manual_done_publish_the_current_item_and_the_visible_boa
 }
 
 #[tokio::test]
+async fn a_page_renamed_over_with_an_unchanged_body_is_sent_once_more() {
+    // WHY: T3 pins the page's inode at PUT and answers 404 once it changes.
+    // catches: Skipping the PUT on an unchanged body alone, leaving a replaced page unregistered.
+    let sandbox = Sandbox::new();
+    let stub = Stub::new().await;
+    stub.run(
+        &sandbox,
+        &["hold", "--id", "renamed", "--for", "none", "--label", "Review"],
+        Some("204 No Content"),
+    )
+    .await;
+    let (_, idle) = stub.run(&sandbox, &["cold"], Some("204 No Content")).await;
+    let page = std::path::PathBuf::from(idle["html"]["path"].as_str().unwrap());
+
+    let output = stub.command(&sandbox, &["cold"]).output().unwrap();
+    assert!(output.status.success());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1500), stub.listener.accept())
+            .await
+            .is_err(),
+        "an unchanged body in the same file sends nothing"
+    );
+
+    let replacement = page.with_extension("swap");
+    std::fs::write(&replacement, std::fs::read(&page).unwrap()).unwrap();
+    std::fs::rename(&replacement, &page).unwrap();
+    let (_, resent) = stub.run(&sandbox, &["cold"], Some("204 No Content")).await;
+    assert_idle(&resent);
+    assert_eq!(resent["data"], idle["data"]);
+
+    let output = stub.command(&sandbox, &["cold"]).output().unwrap();
+    assert!(output.status.success());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1500), stub.listener.accept())
+            .await
+            .is_err(),
+        "the re-sent page is registered, so nothing more is sent"
+    );
+}
+
+#[tokio::test]
 async fn keepalive_publishes_a_sensed_end_then_replaces_a_released_hold_with_idle() {
     // WHY: Sensed ends run through keepalive and must advance the panel before the hold releases.
     // catches: Updating only from hold done or leaving the last item visible after keepalive releases.
