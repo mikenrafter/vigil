@@ -1,4 +1,5 @@
 """Synthetic SQLite sources for context tests. Run only by the fixture builder."""
+import json
 import sqlite3
 import sys
 
@@ -35,6 +36,57 @@ with sqlite3.connect(path) as db:
                    json_object('driver', 'codex', 'nativeId', ?, 'strength', 'strong')))""",
             ("provider-thread:child", thread, "provider-session:child", timestamp, native),
         )
+    elif kind in ("task", "profile", "prefix"):
+        db.executescript("""
+            CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY, thread_id TEXT, provider_thread_id TEXT, payload_json TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY, active_provider_thread_id TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_provider_threads (
+                provider_thread_id TEXT PRIMARY KEY, provider TEXT, payload_json TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_subagents (
+                subagent_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, child_thread_id TEXT, payload_json TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_context_transfers (
+                context_transfer_id TEXT PRIMARY KEY, source_thread_id TEXT, target_thread_id TEXT,
+                target_run_id TEXT, type TEXT, status TEXT, payload_json TEXT
+            );
+        """)
+
+        def bind(run, native, provider="codex", instance=None, task=None):
+            binding = "provider-thread:" + native
+            payload = {"nativeThreadRef": {"nativeId": native, "driver": provider}}
+            if instance:
+                payload["providerInstanceId"] = instance
+            db.execute("INSERT OR IGNORE INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?)",
+                       (binding, provider, json.dumps(payload)))
+            db.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?, 'child', ?, ?)",
+                       (run, binding, json.dumps({"delegatedTaskId": task} if task else {})))
+
+        if kind == "task":
+            initial, followup, first_native, second_native = fields
+            bind("initial-run", first_native)
+            bind("followup-run", second_native, task=followup)
+            db.executemany(
+                "INSERT INTO orchestration_v2_projection_subagents VALUES (?, 'parent', 'parent-run', 'child', ?)",
+                [(initial, '{"origin":"app_owned"}'), (followup, '{"origin":"app_owned"}')],
+            )
+            db.execute("INSERT INTO orchestration_v2_projection_context_transfers VALUES "
+                       "('spawn', 'parent', 'child', 'initial-run', 'subagent_spawn', 'consumed', '{}')")
+            db.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('child', ?)",
+                       ("provider-thread:" + second_native,))
+        elif kind == "profile":
+            run, native, instance = fields
+            bind(run, native, provider="antigravity", instance=instance)
+        else:
+            first_native, second_native = fields
+            for index in range(16):
+                bind(f"common-prefix-{index:02}", first_native)
+            bind("common-prefix-z", second_native)
+            bind("common-prefix-z-longer", first_native)
     else:
         # Preserve neon-usage's wire paths. The usage values are decoys for the
         # current context at 1.9.10.1.

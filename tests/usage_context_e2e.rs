@@ -1,5 +1,7 @@
 //! Slice 7 at the CLI boundary, with synthetic provider transcripts in a private HOME.
 mod common;
+#[path = "usage_context_e2e/holdouts.rs"]
+mod holdouts;
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use common::{Sandbox, change_watch_json, output_within, stdout_json};
@@ -15,6 +17,7 @@ use std::{
 
 const CLAUDE: &str = "00000000-0000-4000-8000-000000000001";
 const CODEX: &str = "00000000-0000-4000-8000-000000000002";
+const OTHER_CODEX: &str = "00000000-0000-4000-8000-000000000004";
 const NEON: &str = "00000000-0000-4000-8000-000000000003";
 const AGENT: &str = "abc123def456";
 const CLAUDE_MODEL: &str = "claude-opus-4-6[1m]";
@@ -128,14 +131,22 @@ impl ContextRig {
         );
     }
 
-    fn codex_path(&self) -> PathBuf {
+    fn codex_session_path(&self, session: &str) -> PathBuf {
         self.sandbox.home().join(format!(
-            ".codex/sessions/2026/12/03/rollout-2026-12-03T00-00-00-{CODEX}.jsonl"
+            ".codex/sessions/2026/12/03/rollout-2026-12-03T00-00-00-{session}.jsonl"
         ))
     }
 
+    fn codex_path(&self) -> PathBuf {
+        self.codex_session_path(CODEX)
+    }
+
     fn codex_turn(&self, tokens: u64, window: u64) {
-        let path = self.codex_path();
+        self.codex_count(CODEX, tokens, Some(window));
+    }
+
+    fn codex_count(&self, session: &str, tokens: u64, window: Option<u64>) {
+        let path = self.codex_session_path(session);
         append_record(
             &path,
             json!({
@@ -607,7 +618,8 @@ fn concurrent_keepalives_claim_a_context_crossing_once() {
             .map(|(id, value)| (id.to_owned(), value))
             .collect::<Vec<_>>()
     };
-    let statuses = [&blocked, &released].map(|pair| pair.each_ref().map(|report| &report["status"]));
+    let statuses =
+        [&blocked, &released].map(|pair| pair.each_ref().map(|report| &report["status"]));
     let notice = format!("{CLAUDE}:notice");
     assert_eq!(
         (statuses, notices(&blocked), notices(&released)),
@@ -864,5 +876,266 @@ fn idle_cli_and_keepalive_do_not_open_the_context_transcript() {
             &json!(true),
             &json!(true)
         ),
+    );
+}
+
+#[test]
+fn full_task_ids_resolve_their_bound_runs_on_a_reused_child_thread() {
+    // catches: S1 use the current child thread binding or treat a task id as a run id.
+    // reaches: a spawn and a tagged follow-up share a child thread with different provider sessions.
+    let rig = ContextRig::claude();
+    let initial = "task-6ef52517-4acb-4c4b-9405-d12d557e725b";
+    let followup = "task-62af271d-c9e7-4637-a632-ad5fdc3e2a9a";
+    rig.hold();
+    rig.codex_turn(101_000, 125_000);
+    rig.codex_count(OTHER_CODEX, 102_000, Some(125_000));
+    sqlite_fixture(
+        "task",
+        &rig.t3_db(),
+        &[initial, followup, CODEX, OTHER_CODEX],
+    );
+    rig.add_run("initial", initial);
+    rig.add_run("followup", followup);
+
+    let report = rig.usage();
+    assert_eq!(
+        (
+            &reading(&report, CODEX)["label"],
+            &reading(&report, OTHER_CODEX)["label"]
+        ),
+        (&json!("initial"), &json!("followup")),
+        "{report}"
+    );
+}
+
+#[test]
+fn delegated_antigravity_uses_its_bound_profile() {
+    // catches: S2 look in the caller's Antigravity profile for a bound T3 session.
+    // reaches: the same conversation id exists in the bound profile and in the caller's profile.
+    let rig = ContextRig::claude();
+    let instance = "antigravity-review";
+    let run = "run-1b490c57-531a-492e-ad43-26ff30a5d2ca";
+    rig.hold();
+    let db = rig.t3_db();
+    sqlite_fixture("profile", &db, &[run, NEON, instance]);
+    let profile = db.parent().unwrap().join(
+        "providers/antigravity/894a5d6e18aa556feb621d53f0d8d50b7be87ef3efeb52cd6990457022cdfbed",
+    );
+    sqlite_fixture(
+        "neon",
+        &profile.join(format!("antigravity-acp/conversations/{NEON}.db")),
+        &["1", "101000"],
+    );
+    sqlite_fixture("neon", &rig.neon_db(), &["1", "99000"]);
+    rig.add_run("delegated-antigravity", run);
+
+    let report = rig.usage();
+    assert_eq!(
+        reading(&report, NEON)["context_tokens"],
+        101_000,
+        "{report}"
+    );
+}
+
+#[test]
+fn codex_missing_window_reuses_same_model_window_without_rearming() {
+    // catches: S3 clear a claim when the newest count omits its window, or reuse a window after a model switch.
+    // reaches: a count without a window arrives both before and after a model switch.
+    let rig = ContextRig::new(("CODEX_THREAD_ID", CODEX));
+    let model = |name| {
+        append_record(
+            &rig.codex_path(),
+            json!({"type":"turn_context", "payload":{"model":name}}),
+        );
+    };
+    rig.hold();
+    model("first");
+    rig.codex_turn(101_000, 125_000);
+    let first = rig.tick("known-first", "5");
+    rig.codex_count(CODEX, 102_000, None);
+    let intermediate = rig.tick("missing-window", "5");
+    let snapshot = rig.usage();
+    model("second");
+    rig.codex_count(CODEX, 99_000, None);
+    let switched = rig.tick("switched", "5");
+    let switched_snapshot = rig.usage();
+    rig.codex_turn(103_000, 125_000);
+    let known_again = rig.tick("known-again", "5");
+    rig.codex_turn(99_000, 125_000);
+    let dropped = rig.tick("dropped", "5");
+    rig.codex_turn(104_000, 125_000);
+    let crossed = rig.tick("crossed-again", "5");
+
+    let advise = format!("{CODEX}:advise");
+    assert_eq!(
+        (
+            thresholds(&first),
+            thresholds(&intermediate),
+            thresholds(&switched),
+            thresholds(&known_again),
+            thresholds(&dropped),
+            thresholds(&crossed),
+            &reading(&snapshot, CODEX)["context_window"],
+            &reading(&switched_snapshot, CODEX)["context_window"],
+        ),
+        (
+            vec![(advise.as_str(), Some(101_000.0))],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![(advise.as_str(), Some(104_000.0))],
+            &json!(125_000),
+            &Value::Null,
+        )
+    );
+}
+
+#[test]
+fn a_nearly_full_crossing_ledger_retires_old_claims_and_keeps_live_claims() {
+    // catches: S4 keep retired sessions until new writes fail, or discard live claims to make room.
+    // reaches: a nearly full ledger has a live child claim and needs space for a new caller claim.
+    let rig = ContextRig::claude();
+    rig.hold();
+    let child = rig
+        .claude_path()
+        .with_extension("")
+        .join(format!("subagents/agent-{AGENT}.jsonl"));
+    rig.claude_turn(&child, 501_000, 2, 0, 0);
+    rig.add_run("active-child", AGENT);
+    let path = rig.sandbox.state_root().join("context-crossings.json");
+    const CAP: usize = 1024 * 1024;
+    let entry = json!({"above":["notice","advise"],"cache_warned":"2026-12-03T00:00:00Z"});
+    let mut states = serde_json::Map::new();
+    let row_len = json!({"00000000-0000-4000-8000-000000000000": entry})
+        .to_string()
+        .len()
+        - 1;
+    let live_len = json!({AGENT: entry}).to_string().len() - 1;
+    for index in 0..(CAP - live_len - 1) / row_len {
+        states.insert(
+            format!("10000000-0000-4000-8000-{index:012x}"),
+            entry.clone(),
+        );
+    }
+    states.insert(AGENT.into(), entry);
+    fs::write(&path, serde_json::to_vec(&states).unwrap()).unwrap();
+    rig.claude_turn(&rig.claude_path(), 501_000, 600, 1000, 0);
+
+    let first = rig.tick("full-ledger", "5");
+    let second = rig.tick("already-claimed", "5");
+    let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        (
+            thresholds(&first),
+            thresholds(&second),
+            saved.as_object().unwrap().len()
+        ),
+        (
+            vec![
+                (
+                    "00000000-0000-4000-8000-000000000001:notice",
+                    Some(501_000.0)
+                ),
+                (
+                    "00000000-0000-4000-8000-000000000001:advise",
+                    Some(501_000.0)
+                ),
+            ],
+            vec![],
+            2
+        )
+    );
+}
+
+#[test]
+fn a_crossing_ledger_write_failure_is_reported_without_claiming_the_notice() {
+    // catches: S4 swallow a ledger error or deliver a notice before its claim commits.
+    // reaches: the ledger path is a directory during the first claim and writable on retry.
+    let rig = ContextRig::claude();
+    rig.hold();
+    rig.claude_turn(&rig.claude_path(), 501_000, 2, 0, 0);
+    let path = rig.sandbox.state_root().join("context-crossings.json");
+    fs::create_dir(&path).unwrap();
+    let blocked = rig.tick("write-blocked", "5");
+    fs::remove_dir(&path).unwrap();
+    let retried = rig.tick("write-retried", "5");
+    assert_eq!(
+        (
+            context_advice(&blocked)
+                .iter()
+                .map(|(id, _, _)| *id)
+                .collect::<Vec<_>>(),
+            thresholds(&retried).len()
+        ),
+        (vec!["ledger:unavailable"], 2),
+    );
+}
+
+#[test]
+fn antigravity_advice_identifies_the_session_count_and_threshold_on_both_surfaces() {
+    // catches: S5 call the caller Neon and omit its measured context.
+    // reaches: Claude on Antigravity crosses the fresh-agent tier.
+    let rig = ContextRig::new(("ANTIGRAVITY_CONVERSATION_ID", NEON));
+    rig.hold();
+    sqlite_fixture("neon", &rig.neon_db(), &["1", "101000", "claude-opus-5-5"]);
+    let message = json!(
+        "context: this session (Antigravity) at 101k ≥ 100k — Start a fresh agent. Its cache lasts about 4–5 min, so a long context re-reads uncached each turn."
+    );
+    let id = format!("{NEON}:advise");
+    for report in [rig.usage(), rig.tick("antigravity-advice", "5")] {
+        assert_eq!(
+            context_advice(&report),
+            vec![(id.as_str(), Some(101_000.0), &message)]
+        );
+    }
+}
+
+#[test]
+fn codex_override_advice_names_the_effective_threshold_on_both_surfaces() {
+    // catches: S5 claim a token override is 80% of the recorded window.
+    // reaches: a configured 100k advise tier triggers in a 250k window.
+    let rig = ContextRig::new(("CODEX_THREAD_ID", CODEX));
+    rig.hold();
+    let path = rig.sandbox.dir.path().join("config/vigil/context.toml");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, "[codex.test-codex]\nadvise_tokens = 100000\n").unwrap();
+    append_record(
+        &rig.codex_path(),
+        json!({"type":"turn_context","payload":{"model":"test-codex"}}),
+    );
+    rig.codex_turn(101_000, 250_000);
+    let message = json!("context: this session at 101k ≥ 100k — compact or hand off");
+    let id = format!("{CODEX}:advise");
+    for report in [rig.usage(), rig.tick("codex-override", "5")] {
+        assert_eq!(
+            context_advice(&report),
+            vec![(id.as_str(), Some(101_000.0), &message)]
+        );
+    }
+}
+
+#[test]
+fn t3_prefix_checks_all_distinct_bindings_and_prefers_an_exact_id() {
+    // catches: S6 truncate repeated aliases before testing uniqueness, or let prefixes hide an exact id.
+    // reaches: sixteen aliases of one provider thread precede a different binding.
+    let rig = ContextRig::claude();
+    rig.hold();
+    rig.codex_turn(101_000, 125_000);
+    rig.codex_count(OTHER_CODEX, 102_000, Some(125_000));
+    sqlite_fixture("prefix", &rig.t3_db(), &[CODEX, OTHER_CODEX]);
+    rig.add_run("ambiguous", "common-prefix-");
+    rig.add_run("exact", "common-prefix-z");
+    let report = rig.usage();
+    assert_eq!(
+        (
+            &reading(&report, "common-prefix-")["error"],
+            &reading(&report, OTHER_CODEX)["label"]
+        ),
+        (
+            &json!("unresolved run (common-prefix-): ambiguous"),
+            &json!("exact")
+        ),
+        "{report}",
     );
 }
