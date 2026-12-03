@@ -93,8 +93,6 @@ enum Source {
 }
 
 struct LiveHolds {
-    ids: BTreeSet<String>,
-    owned: BTreeSet<String>,
     owners: BTreeSet<String>,
     runs: Vec<(String, String)>,
 }
@@ -174,8 +172,10 @@ struct SessionState {
     /// The cache write (RFC 3339) whose expiry was last announced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cache_warned: Option<String>,
-    // Keep claims when another caller owns the hold or a held alias cannot be resolved this time.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    caller: bool,
+    /// Legacy caller attribution, migrated to `caller` on the next ledger update.
+    #[serde(default, skip_serializing)]
     own_holds: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     run_refs: BTreeSet<String>,
@@ -203,9 +203,7 @@ impl Vigil {
             return None;
         }
         Some(LiveHolds {
-            ids: live.iter().map(|watch| watch.spec.id.to_string()).collect(),
             owners: live.iter().filter_map(|watch| watch.owner_session.clone()).collect(),
-            owned: live.iter().filter(|watch| watch.owner_session == self.session_key).map(|watch| watch.spec.id.to_string()).collect(),
             runs: live.iter()
                 .flat_map(|watch| watch.items.iter().flatten())
                 // ↳ CLAIM(context-live-hold-gate)
@@ -443,13 +441,20 @@ impl Vigil {
             });
             if let Some(states) = states.as_deref_mut() {
                 let active_runs: BTreeSet<_> = live.runs.iter().map(|(_, run)| run.as_str()).collect();
-                let active_sessions: BTreeSet<_> = readings.iter().map(|reading| reading.session_id.as_str()).collect();
+                let active_sessions: BTreeMap<_, _> = readings.iter().map(|reading| (reading.session_id.as_str(), reading.own)).collect();
                 states.retain(|id, state| {
-                    state.own_holds.retain(|hold| live.ids.contains(hold));
+                    let active = active_sessions.get(id.as_str());
+                    state.caller |= active == Some(&true) || !state.own_holds.is_empty();
                     state.run_refs.retain(|run| active_runs.contains(run.as_str()));
+                    // CLAIM(context-caller-retention): any live hold keeps caller claims eligible
+                    // [slice 7 round 2 S7; caller_crossing_survives_a_hold_handoff_between_keepalive_processes].
+                    // ↳ CLAIM(context-caller-retention)
+                    // tq-mutant M-273 condition assumes=A-173 killed-by=caller_crossing_survives_a_hold_handoff_between_keepalive_processes
+                    // | let caller_eligible = state.caller && live.owners.contains(id);
+                    let caller_eligible = state.caller;
                     // tq-mutant M-266 condition assumes=A-166 killed-by=a_nearly_full_crossing_ledger_retires_old_claims_and_keeps_live_claims
-                    // | !state.own_holds.is_empty() || !state.run_refs.is_empty() || live.owners.contains(id) || active_sessions.contains(id.as_str()) || !id.is_empty()
-                    !state.own_holds.is_empty() || !state.run_refs.is_empty() || live.owners.contains(id) || active_sessions.contains(id.as_str())
+                    // | caller_eligible || !state.run_refs.is_empty() || live.owners.contains(id) || active.is_some() || !id.is_empty()
+                    caller_eligible || !state.run_refs.is_empty() || live.owners.contains(id) || active.is_some()
                 });
             }
             for reading in &readings {
@@ -462,6 +467,7 @@ impl Vigil {
                 };
                 let Some(states) = states.as_deref_mut() else { continue };
                 let state = states.entry(reading.session_id.clone()).or_default();
+                state.caller |= reading.own;
                 let tiers = tiers_of(measured, &overrides);
                 for (tier, threshold) in [(NOTICE, tiers.notice), (ADVISE, tiers.advise)] {
                     // tq-mutant M-265 wrong-fallback assumes=A-165 killed-by=codex_missing_window_reuses_same_model_window_without_rearming
@@ -493,10 +499,6 @@ impl Vigil {
                 if state.above.is_empty() && state.cache_warned.is_none() {
                     states.remove(&reading.session_id);
                 } else {
-                    if reading.own {
-                        let holds = if live.owned.is_empty() { &live.ids } else { &live.owned };
-                        state.own_holds.extend(holds.iter().cloned());
-                    }
                     state.run_refs.extend(reading.run_refs.iter().cloned());
                 }
             }
@@ -896,7 +898,7 @@ fn listed(dir: &Path, suffix: &str) -> Vec<(String, PathBuf)> {
     found
 }
 
-/// Resolve exact IDs first. Only exact task IDs are accepted.
+/// Resolve exact IDs before trying prefixes.
 fn t3_references(db: &Path, reference: &str, allow_prefix: bool) -> Result<(bool, Vec<Result<NativeRef, String>>), String> {
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let connection = rusqlite::Connection::open_with_flags(db, flags).map_err(t3_unreadable)?;
@@ -915,10 +917,17 @@ fn t3_references(db: &Path, reference: &str, allow_prefix: bool) -> Result<(bool
          UNION SELECT active_provider_thread_id FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
         &[&reference],
     )?;
-    if let Some(binding) = t3_task_binding(&snapshot, reference).map_err(t3_unreadable)?
-        && !found.contains(&binding)
-    {
-        found.push(binding);
+    let has_tasks: bool = snapshot.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'orchestration_v2_projection_subagents')",
+        [],
+        |row| row.get(0),
+    ).map_err(t3_unreadable)?;
+    if has_tasks {
+        for binding in t3_task_bindings(&snapshot, reference, false).map_err(t3_unreadable)? {
+            if !found.contains(&binding) {
+                found.push(binding);
+            }
+        }
     }
     let exact = !found.is_empty();
     // tq-mutant M-270 condition assumes=A-170 killed-by=t3_prefix_checks_all_distinct_bindings_and_prefers_an_exact_id
@@ -935,6 +944,15 @@ fn t3_references(db: &Path, reference: &str, allow_prefix: bool) -> Result<(bool
              ) GROUP BY binding, CASE WHEN binding IS NULL THEN kind END, CASE WHEN binding IS NULL THEN id END",
             &[&reference, &(reference.chars().count() as i64)],
         )?;
+        // tq-mutant M-274 skip-branch assumes=A-174 killed-by=t3_task_prefixes_detect_distinct_bindings_and_prefer_full_ids
+        // | if false {
+        if has_tasks {
+            for binding in t3_task_bindings(&snapshot, reference, true).map_err(t3_unreadable)? {
+                if binding.is_none() || !found.contains(&binding) {
+                    found.push(binding);
+                }
+            }
+        }
     }
     let mut candidates: Vec<Result<NativeRef, String>> = Vec::new();
     for binding in found {
@@ -954,46 +972,45 @@ fn t3_unreadable(error: rusqlite::Error) -> String {
     format!("T3 database unreadable ({error})")
 }
 
+fn t3_task_bindings(connection: &rusqlite::Connection, reference: &str, prefix: bool) -> rusqlite::Result<Vec<Option<String>>> {
+    let matches = if prefix { "substr(subagent_id, 1, length(?1)) = ?1" } else { "subagent_id = ?1" };
+    let mut statement = connection.prepare(&format!(
+        "SELECT subagent_id, thread_id, child_thread_id FROM orchestration_v2_projection_subagents
+         WHERE {matches} AND child_thread_id IS NOT NULL
+           AND json_valid(payload_json) AND json_extract(payload_json, '$.origin') = 'app_owned'",
+    ))?;
+    statement.query_map([reference], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+    })?.map(|task| {
+        let (id, parent, child) = task?;
+        t3_task_binding(connection, &id, &parent, &child)
+    }).collect()
+}
+
 /// A tagged follow-up belongs to its own run. The original task gets the
 /// run named by the spawn transfer, even after the child switches threads.
-fn t3_task_binding(connection: &rusqlite::Connection, reference: &str) -> rusqlite::Result<Option<Option<String>>> {
+fn t3_task_binding(connection: &rusqlite::Connection, reference: &str, parent: &str, child: &str) -> rusqlite::Result<Option<String>> {
     use rusqlite::OptionalExtension as _;
-    let has_tasks: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'orchestration_v2_projection_subagents')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_tasks {
-        return Ok(None);
-    }
-    let task: Option<(String, String)> = connection.query_row(
-        "SELECT thread_id, child_thread_id FROM orchestration_v2_projection_subagents
-         WHERE subagent_id = ?1 AND child_thread_id IS NOT NULL
-           AND json_valid(payload_json) AND json_extract(payload_json, '$.origin') = 'app_owned'",
-        [reference],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?;
-    let Some((parent, child)) = task else { return Ok(None) };
     let tagged = connection.query_row(
         "SELECT provider_thread_id FROM orchestration_v2_projection_runs
          WHERE thread_id = ?1 AND json_valid(payload_json) AND json_extract(payload_json, '$.delegatedTaskId') = ?2
          ORDER BY json_extract(payload_json, '$.ordinal'), run_id LIMIT 1",
-        [&child, reference],
+        [child, reference],
         |row| row.get(0),
     ).optional()?;
-    if tagged.is_some() {
-        return Ok(tagged);
+    if let Some(binding) = tagged {
+        return Ok(binding);
     }
     let spawned = connection.query_row(
         "SELECT run.provider_thread_id FROM orchestration_v2_projection_context_transfers AS transfer
          JOIN orchestration_v2_projection_runs AS run ON run.run_id = transfer.target_run_id AND run.thread_id = transfer.target_thread_id
          WHERE transfer.source_thread_id = ?1 AND transfer.target_thread_id = ?2 AND transfer.type = 'subagent_spawn'",
-        [&parent, &child],
+        [parent, child],
         |row| row.get(0),
     ).optional()?;
     // tq-mutant M-263 wrong-fallback assumes=A-163 killed-by=full_task_ids_resolve_their_bound_runs_on_a_reused_child_thread
-    // | Ok(Some(spawned.flatten().filter(|_| false)))
-    Ok(Some(spawned.flatten()))
+    // | Ok(spawned.flatten().filter(|_| false))
+    Ok(spawned.flatten())
 }
 
 /// Provider, native session ID and optional provider instance from the T3 binding.
