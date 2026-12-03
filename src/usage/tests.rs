@@ -29,6 +29,7 @@ fn expected(
 #[test]
 fn a_single_sample_leaves_the_forecast_unknown() {
     // why: the current 60% used is a level and cannot give an hourly rate by itself.
+    // proves: CLAIM(two-observations)
     // catches: M-101 infer a first-point rate from a synthetic zero-usage anchor.
     // reaches: when the window has one observation, then the pace and exhaustion are absent.
     let last = sample(60, 60.0, 300);
@@ -48,6 +49,7 @@ fn a_single_sample_leaves_the_forecast_unknown() {
 #[test]
 fn the_first_sample_after_a_reset_has_no_forecast() {
     // why: the reset timestamp identifies a new instance even when used percentage rises.
+    // proves: CLAIM(reset-tolerance)
     // catches: M-102 retain the preceding instance's points when the reset moves.
     // reaches: when reset moves across instances, then the newest singleton has no pace or exhaustion.
     let earlier = sample(30, 50.0, 61);
@@ -70,6 +72,7 @@ fn the_first_sample_after_a_reset_has_no_forecast() {
 #[test]
 fn the_faster_rate_sets_exhaustion_in_either_direction() {
     // why: recent acceleration and recent slowdown need opposite picks to forecast conservatively.
+    // proves: CLAIM(faster-rate)
     // catches: M-103 prefer the short lookback whenever it has an anchor.
     for (middle_pct, hourly_pace, exhausts_minute) in [(60.0, 40.0, 90), (75.0, 20.0, 120)] {
         // Both series consume 20 points in an hour. Their last halves consume 20 and 5.
@@ -94,6 +97,7 @@ struct Capture {
 #[test]
 fn recorded_provider_series_match_the_pinned_policy_answers() {
     // why: a finite history and real observation intervals exercise rounding beyond hand-picked hours.
+    // proves: CLAIM(elapsed-interval)
     // catches: M-104 substitute the nominal lookback duration for the elapsed observation time.
     let captures: Vec<Capture> =
         serde_json::from_str(include_str!("../../tests/fixtures/usage_estimates.json")).unwrap();
@@ -109,3 +113,5 @@ fn recorded_provider_series_match_the_pinned_policy_answers() {
         assert_eq!(estimate(&samples, lookback), Some(vigil_expected), "{name}");
     }
 }
+
+mod usage_holdouts;

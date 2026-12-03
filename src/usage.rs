@@ -67,14 +67,18 @@ pub(crate) fn estimate(samples: &[WindowSample], lookback: Duration) -> Option<W
 /// Providers jitter the reported reset between polls (by about a second in the
 /// Claude capture) [uw-policy `same_window_instance`, `ROLLOVER_TOLERANCE`;
 /// the_first_sample_after_a_reset_has_no_forecast,
-/// recorded_provider_series_match_the_pinned_policy_answers].
+/// recorded_provider_series_match_the_pinned_policy_answers;
+/// the_reset_tolerance_includes_exactly_two_minutes].
 fn same_instance(a: Option<Timestamp>, b: Option<Timestamp>) -> bool {
+    // tq-mutant M-105 boundary assumes=A-05 killed-by=the_reset_tolerance_includes_exactly_two_minutes
+    // | let tolerance = chrono::Duration::seconds(119);
+    let tolerance = chrono::Duration::seconds(120);
     // tq-mutant M-102 constant-result assumes=A-02 replaces=5 killed-by=the_first_sample_after_a_reset_has_no_forecast
-    // | let _ = (a, b);
+    // | let _ = (a, b, tolerance);
     // | true
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => (a.0 - b.0).abs() <= chrono::Duration::seconds(120),
+        (Some(a), Some(b)) => (a.0 - b.0).abs() <= tolerance,
         _ => false,
     }
 }
@@ -149,9 +153,11 @@ fn exhaustion(instance: &[WindowSample], rate: f32) -> Option<Timestamp> {
     // CLAIM(before-reset): a forecast at or after the instance's reset is
     // dropped, because the window refills first. The instance's reset is its
     // first observation's [uw-policy `projected_exhaustion_with_lookback`
-    // filters on the block reset; the_first_sample_after_a_reset_has_no_forecast].
+    // filters on the block reset; exhaustion_must_precede_the_reset].
     // ↳ CLAIM(before-reset)
     match first.resets_at {
+        // tq-mutant M-106 boundary assumes=A-06 killed-by=exhaustion_must_precede_the_reset
+        // | Some(reset) if projected > reset => None,
         Some(reset) if projected >= reset => None,
         _ => Some(projected),
     }
