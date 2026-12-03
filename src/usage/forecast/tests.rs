@@ -198,3 +198,40 @@ async fn delayed_prune_preserves_new_verdict() -> (bool, usize) {
     (ledger(&env).contains_key("second/b|codex default 5h"),
      env.another_process().forecast_transitions(&["second".into()]).len())
 }
+
+#[tokio::test]
+async fn antigravity_dispatch_keeps_model_families_in_separate_pools() {
+    // why: both pools are below reserve, so an account-wide filter reports
+    // too many windows and model-only routing misses Claude on Antigravity.
+    // catches: M-277 ignore the explicit harness; M-278 use the entire Antigravity account.
+    let env = environment();
+    let reset = stamp(3600);
+    let samples = |older, newer| json!([
+        {"at": stamp(-900), "used_pct": older, "resets_at": reset},
+        {"at": stamp(0), "used_pct": newer, "resets_at": reset},
+    ]);
+    std::fs::create_dir_all(env.root()).unwrap();
+    std::fs::write(env.root().join("usage-state.json"), json!({"accounts": [{
+        "provider": "gemini", "id": "default", "polled_at": stamp(0),
+        "windows": [
+            {"window": {"rolling": 300}, "samples": samples(71, 90)},
+            {"window": {"named": "Claude and GPT models: Five Hour Limit Remaining"}, "samples": samples(80, 95)},
+        ],
+    }]}).to_string()).unwrap();
+    env.vigil.hold(HoldRequest { id: Some("work".into()), orchestrator: Some(false), ..HoldRequest::default() }).await.unwrap();
+    for (model, expected) in [
+        ("claude-opus-5-5", "forecast-gemini-default-Claude-and-GPT-models:-Five-Hour-Limit-Remaining"),
+        ("gpt-6-sol", "forecast-gemini-default-Claude-and-GPT-models:-Five-Hour-Limit-Remaining"),
+        ("gemini-3-pro", "forecast-gemini-default-5h"),
+    ] {
+        let meta = BTreeMap::from([
+            ("model".into(), model.into()),
+            ("harness".into(), "antigravity".into()),
+            ("p50".into(), "1800".into()),
+        ]);
+        let request = HoldItemRequest { meta, work: "none".into(), expect_s: None, label: Some(model.into()), cap: None };
+        let report = env.vigil.hold_add(&WatchId::parse("work").unwrap(), request).await.unwrap();
+        let windows: Vec<_> = report.advice.unwrap_or_default().into_iter().map(|entry| entry.id).collect();
+        assert_eq!(windows, [expected], "{model}");
+    }
+}
