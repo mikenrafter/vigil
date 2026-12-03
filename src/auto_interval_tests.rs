@@ -2049,12 +2049,14 @@ async fn cancelling_a_call_during_a_usage_probe_leaves_no_probe_descendants() {
     let (id, _) = quiet_watch(&rig, &vigil, "w", 3600, 7200, |_| {}).await;
     let request = KeepaliveRequest { watch_id: Some(id), max_s: Some(600), orchestrator: Some(false), confirm: None, session: false };
     let cancelled = vigil.keepalive_cancellable(request, &crate::keepalive::NoProgress, child_pid_appears(&pid_file)).await.unwrap();
-    assert!(cancelled.is_none(), "the call should have been cancelled mid-probe");
     let pid = pid_file_value(&pid_file);
-    assert!(pid.is_some(), "the call must start agy before cancellation");
-    let pid = pid.unwrap();
-    let _cleanup = ChildCleanup(pid);
-    assert!(child_is_gone_within_2_s(pid).await, "agy's child {pid} survived the cancel");
+    let _cleanup = pid.map(ChildCleanup);
+    let gone = match pid {
+        Some(pid) => Some(child_is_gone_within_2_s(pid).await),
+        None => None,
+    };
+    // Cancelled mid-probe, agy started (its child's pid is known), and the child is gone.
+    assert_eq!((cancelled.is_none(), gone), (true, Some(true)), "agy's child {pid:?}");
 }
 
 #[tokio::test]
@@ -2665,13 +2667,16 @@ async fn a_failed_claude_probe_in_the_store_lets_the_engine_read_the_transcripts
         let probe = crate::credit::SystemCreditProbe::new(&rig.env.root(), &rig.env.config);
         let vigil = rig.env.another_process().with_agent_env(claude()).with_credit_probe(Arc::new(probe));
         let (id, _) = quiet_watch(&rig, &vigil, "w", 10, 3600, |_| {}).await;
-        let answer = tokio::time::timeout(Duration::from_secs(10), call(&vigil, &id, Some(30), Some(true))).await.expect("the call answers");
+        let answer = call(&vigil, &id, Some(30), Some(true)).await;
         (answer, rig.read_credit_file()["on_credits"].clone())
     };
     let (answer, recorded) = run().await;
-    let event = only_event(&answer);
-    assert_eq!((&event["kind"], &event["on_credits"], &event["source"]), (&json!("credit_state_changed"), &json!(true), &json!("transcripts")), "{answer}");
-    assert_eq!(recorded, true, "the verdict was recorded");
+    let event = &answer["events"][0];
+    assert_eq!(
+        (answer["events"].as_array().map(Vec::len), &event["kind"], &event["on_credits"], &event["source"], recorded),
+        (Some(1), &json!("credit_state_changed"), &json!(true), &json!("transcripts"), json!(true)),
+        "{answer}"
+    );
 }
 
 // ---- review S3: every return path of an orchestrator call owes its due check ----

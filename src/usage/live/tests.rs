@@ -71,7 +71,7 @@ async fn the_claude_token_reaches_curl_on_stdin_and_nowhere_else() {
     let live = probes(Some(home.path()), Some(tools.path()), "https://usage.invalid/api/oauth/usage");
     let rows = live.probe(Provider::Claude, spec_instant(), Duration::from_secs(5)).await.unwrap();
     let (args_text, stdin_text) = (std::fs::read_to_string(&args).unwrap(), std::fs::read_to_string(&stdin).unwrap());
-    assert!(!args_text.contains(TOKEN), "token on the command line: {args_text}");
+    assert_eq!(args_text.lines().collect::<Vec<_>>(), ["--silent", "--show-error", "--config", "-"], "only these arguments; the token stays off the command line");
     assert!(stdin_text.contains(&format!("header = \"Authorization: Bearer {TOKEN}\"")), "{stdin_text}");
     assert!(stdin_text.contains("url = \"https://usage.invalid/api/oauth/usage\""), "{stdin_text}");
     assert_eq!(rows.iter().map(|(window, sample)| (window.clone(), sample.used_pct)).collect::<Vec<_>>(), vec![(Window::Rolling(300), 20.0)]);
@@ -118,9 +118,11 @@ fn a_url_or_token_that_would_need_quoting_is_refused() {
     //      output file). Both are refused and the error never echoes them.
     // proves: CLAIM(claude-token-on-stdin)
     // catches: M-183 accept a URL or token with quotes or newlines.
-    assert!(curl_config("https://usage.invalid/u", TOKEN).is_ok());
-    for (url, token) in [("https://x\"\noutput = \"/tmp/x", TOKEN), ("https://usage.invalid/u", "abc\"\nurl = \"http://evil"), ("", TOKEN)] {
-        let error = curl_config(url, token).unwrap_err();
-        assert!(!error.contains("evil") && !error.contains("/tmp/x"), "{error}");
-    }
+    let cases = [("https://usage.invalid/u", TOKEN), ("https://x\"\noutput = \"/tmp/x", TOKEN), ("https://usage.invalid/u", "abc\"\nurl = \"http://evil"), ("", TOKEN)];
+    // Per case: refused, and whether the error echoes the injected text.
+    let outcomes: Vec<Option<bool>> = cases
+        .iter()
+        .map(|(url, token)| curl_config(url, token).err().map(|error| error.contains("evil") || error.contains("/tmp/x")))
+        .collect();
+    assert_eq!(outcomes, [None, Some(false), Some(false), Some(false)]);
 }
