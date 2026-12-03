@@ -397,6 +397,43 @@ fn neon_uses_latest_db_context_and_names_the_fresh_agent_rule() {
 }
 
 #[test]
+fn a_claude_model_on_antigravity_gets_the_fresh_agent_rule_not_the_claude_tiers() {
+    // why: Claude-on-Antigravity has not been shown to cache like Claude Code, so the harness decides (spec ruling 1).
+    // proves: CLAIM(context-antigravity-harness)
+    // catches: M-233 pick thresholds and cache clock from the model name instead of the Antigravity harness.
+    // reaches: when an Antigravity conversation runs claude-opus-5-5 at 101k, then the fresh-agent rule fires and no Claude tier does.
+    let rig = ContextRig::new(("ANTIGRAVITY_CONVERSATION_ID", NEON));
+    rig.hold();
+    let path = rig.neon_db();
+    let rule = json!(
+        "Neon crossed 100k context tokens. Start a fresh agent. Its cache lasts about 4–5 min, so a long context re-reads uncached each turn."
+    );
+    let advise = format!("{NEON}:advise");
+    for (idx, tokens, expected) in [
+        (1, 99_000, vec![]),
+        (2, 101_000, vec![(advise.as_str(), Some(101_000.0), &rule)]),
+        (3, 501_000, vec![]),
+    ] {
+        sqlite_fixture(
+            "neon",
+            &path,
+            &[&idx.to_string(), &tokens.to_string(), "claude-opus-5-5"],
+        );
+        let envelope = rig.tick(&format!("agy-claude-{tokens}"), "30");
+        let snapshot = rig.usage();
+        assert_eq!(
+            (
+                context_advice(&envelope),
+                &reading(&snapshot, NEON)["context_tokens"],
+                &reading(&snapshot, NEON)["cache_ttl_s"],
+            ),
+            (expected, &json!(tokens), &json!(240)),
+            "{tokens}: {snapshot} / {envelope}"
+        );
+    }
+}
+
+#[test]
 fn held_claude_subagent_crosses_independently_of_its_small_parent() {
     // why: the parent's context and an unheld sibling's context say nothing about the held sidechain.
     // proves: CLAIM(context-held-subagent)

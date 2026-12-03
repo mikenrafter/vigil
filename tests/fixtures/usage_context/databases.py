@@ -49,10 +49,10 @@ with sqlite3.connect(path) as db:
         def message(field, contents):
             return varint(field * 8 + 2) + varint(len(contents)) + contents
 
-        def metadata(context):
+        def metadata(context, model):
             usage = message(4, b"\x10\x09\x28\x14")
             size = message(9, message(10, b"\x08" + varint(context)))
-            return message(1, usage + size + message(19, b"gemini-3-pro"))
+            return message(1, usage + size + message(19, model.encode()))
 
         db.execute("CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0)")
-        db.execute("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)", (int(fields[0]), metadata(int(fields[1]))))
+        db.execute("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)", (int(fields[0]), metadata(int(fields[1]), fields[2] if len(fields) > 2 else "gemini-3-pro")))
