@@ -525,6 +525,9 @@ impl UsageState {
                     failures: 0,
                     error: String::new(),
                 });
+                // ↳ CLAIM(probe-outage-announcement)
+                // tq-mutant M-208 wrong-constant assumes=A-108 killed-by=keepalive_announces_the_third_failed_poll_once_across_processes
+                // | outage.failures = outage.failures.saturating_add(1).min(BROKEN_AFTER);
                 outage.failures = outage.failures.saturating_add(1);
                 outage.error = truncated(error, MAX_ERROR_BYTES);
                 // CLAIM(probe-outage-announcement): a run of failed polls is
@@ -532,7 +535,7 @@ impl UsageState {
                 // naming the run's first failure [spec R1 ceiling;
                 // a_consecutive_outage_announces_once_at_the_threshold].
                 // ↳ CLAIM(probe-outage-announcement)
-                // tq-mutant M-121 boundary assumes=A-21 killed-by=a_consecutive_outage_announces_once_at_the_threshold,keepalive_announces_the_third_failed_poll_once_across_processes
+                // tq-mutant M-121 boundary assumes=A-21 killed-by=a_consecutive_outage_announces_once_at_the_threshold
                 // | (outage.failures >= BROKEN_AFTER).then(|| {
                 (outage.failures == BROKEN_AFTER).then(|| {
                     // ↳ CLAIM(probe-outage-announcement)

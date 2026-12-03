@@ -313,7 +313,7 @@ impl Vigil {
             let account = Account { provider, id: DEFAULT_ACCOUNT };
             // ↳ CLAIM(account-poll-cadence)
             // tq-mutant M-171 skip-branch assumes=A-71 killed-by=keepalive_polls_gemini_only_while_a_hold_is_live_and_reuses_the_poll
-            // | let _ = (&usage, account, self.usage_probes.probe(provider, now, timeout).await);
+            // | let notice: std::io::Result<Option<String>> = { let _ = (&usage, account, self.usage_probes.probe(provider, now, timeout).await); Ok(None) };
             let notice = usage.refresh(account, now, || self.usage_probes.probe(provider, now, timeout)).await;
             // ↳ CLAIM(probe-outage-delivery)
             // tq-mutant M-207 drop-effect assumes=A-107 killed-by=keepalive_announces_the_third_failed_poll_once_across_processes

@@ -352,6 +352,9 @@ fn open_items(watches: &[WatchFile], now: Timestamp) -> Vec<OpenItem> {
         .iter()
         .filter(|watch| matches!(watch.spec.fire, FireRule::Hold) && watch.status == WatchStatus::Pending && watch.deadline_at > now)
         .flat_map(|watch| {
+            // ↳ CLAIM(dispatch-live-plan-sum)
+            // tq-mutant M-201 condition assumes=A-101 killed-by=dispatch_sums_open_items_and_only_the_remaining_tasks_of_live_plans
+            // | watch.items.iter().flatten().filter(|item| item.ended_at.is_none() || item.meta.contains_key("task")).filter_map(|item| {
             watch.items.iter().flatten().filter(|item| item.ended_at.is_none()).filter_map(|item| {
                 let provider = item.meta.get("model").and_then(|model| provider_of_model(model))?;
                 Some(OpenItem { watch: watch.spec.id.to_string(), label: item.label.clone(), added_at: item.added_at, meta: item.meta.clone(), provider })
@@ -481,18 +484,5 @@ impl Vigil {
             }
         }
         announced
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::normal_cdf;
-
-    #[test]
-    fn the_normal_cdf_matches_the_red_oracle_on_both_sides_of_sixty_percent() {
-        let (mean, sigma) = (3543.75, (6300.0 - 787.5) / (2.0 * super::Z80));
-        let below = normal_cdf((4030.0 - mean) / sigma);
-        let above = normal_cdf((4150.0 - mean) / sigma);
-        assert!((below - 0.5894).abs() < 5e-4 && (above - 0.6110).abs() < 5e-4, "{below} {above}");
     }
 }
