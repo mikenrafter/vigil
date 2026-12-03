@@ -370,7 +370,7 @@ fn neon_uses_latest_db_context_and_names_the_fresh_agent_rule() {
     sqlite_fixture("neon", &path, &["1", "501000"]);
     let id = format!("{NEON}:advise");
     let rule = json!(
-        "Neon crossed 100k context tokens. Start a fresh agent. Its cache lasts about 4–5 min, so a long context re-reads uncached each turn."
+        "context: this session (Antigravity) at 101k ≥ 100k — Start a fresh agent. Its cache lasts about 4–5 min, so a long context re-reads uncached each turn."
     );
     for (idx, tokens, crosses) in [
         (2, 99_000, false),
@@ -418,7 +418,7 @@ fn a_claude_model_on_antigravity_gets_the_fresh_agent_rule_not_the_claude_tiers(
     rig.hold();
     let path = rig.neon_db();
     let rule = json!(
-        "Neon crossed 100k context tokens. Start a fresh agent. Its cache lasts about 4–5 min, so a long context re-reads uncached each turn."
+        "context: this session (Antigravity) at 101k ≥ 100k — Start a fresh agent. Its cache lasts about 4–5 min, so a long context re-reads uncached each turn."
     );
     let advise = format!("{NEON}:advise");
     for (idx, tokens, expected) in [

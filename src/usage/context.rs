@@ -92,11 +92,19 @@ enum Source {
     Antigravity(PathBuf),
 }
 
+struct LiveHolds {
+    ids: BTreeSet<String>,
+    owned: BTreeSet<String>,
+    owners: BTreeSet<String>,
+    runs: Vec<(String, String)>,
+}
+
 /// One session to measure, or why it cannot be.
 struct Target {
     session_id: String,
     label: String,
     own: bool,
+    run_refs: BTreeSet<String>,
     /// `Err((event, message))`: `unknown` for an own session without a
     /// readable source, `unresolved` for a run reference.
     source: Result<Source, (&'static str, String)>,
@@ -135,6 +143,7 @@ struct Reading {
     session_id: String,
     label: String,
     own: bool,
+    run_refs: BTreeSet<String>,
     result: Result<Measured, (&'static str, String)>,
 }
 
@@ -147,8 +156,12 @@ struct Tiers {
 
 /// A run reference's native session id and source, or why not.
 type Resolved = Result<(String, Source), String>;
-/// A T3 reference's provider and native id, or why not.
-type NativeRef = Result<(String, String), String>;
+#[derive(PartialEq, Eq)]
+struct NativeRef {
+    provider: String,
+    id: String,
+    instance: Option<String>,
+}
 
 /// `[<harness>."<model>"]` overrides from `context.toml`.
 type Overrides = BTreeMap<(String, String), Tiers>;
@@ -161,12 +174,17 @@ struct SessionState {
     /// The cache write (RFC 3339) whose expiry was last announced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cache_warned: Option<String>,
+    // Keep claims when another caller owns the hold or a held alias cannot be resolved this time.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    own_holds: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    run_refs: BTreeSet<String>,
 }
 
 impl Vigil {
-    /// The open items of live holds that name a run, as `(label, run)`;
+    /// Live holds and the `(label, run)` pairs of their open items.
     /// `None` when no hold is live. Reads only vigil's own watch files.
-    fn live_runs(&self, now: Timestamp) -> Option<Vec<(String, String)>> {
+    fn live_runs(&self, now: Timestamp) -> Option<LiveHolds> {
         let watches = self.store.list().ok()?;
         let live: Vec<_> = watches
             .iter()
@@ -184,15 +202,18 @@ impl Vigil {
             // | let _ = self.context_readings(&[]); return None;
             return None;
         }
-        Some(
-            live.iter()
+        Some(LiveHolds {
+            ids: live.iter().map(|watch| watch.spec.id.to_string()).collect(),
+            owners: live.iter().filter_map(|watch| watch.owner_session.clone()).collect(),
+            owned: live.iter().filter(|watch| watch.owner_session == self.session_key).map(|watch| watch.spec.id.to_string()).collect(),
+            runs: live.iter()
                 .flat_map(|watch| watch.items.iter().flatten())
                 // ↳ CLAIM(context-live-hold-gate)
                 .filter(|item| item.ended_at.is_none())
                 .filter_map(|item| Some((item.label.clone(), item.meta.get("run")?.trim().to_owned())))
                 .filter(|(_, run)| !run.is_empty())
                 .collect(),
-        )
+        })
     }
 
     /// The caller's own sessions, from the identity environment.
@@ -204,14 +225,14 @@ impl Vigil {
             let source = path
                 .map(|path| Source::Claude { path, sidechain: false })
                 .ok_or(("unknown", "context unknown (no Claude transcript for this session)".to_owned()));
-            targets.push(Target { session_id: id.to_owned(), label: "this session".into(), own: true, source });
+            targets.push(Target { session_id: id.to_owned(), label: "this session".into(), own: true, run_refs: BTreeSet::new(), source });
         }
         if let Some(id) = sources.codex_thread_id.as_deref() {
             let path = sources.codex_sessions_dir.as_deref().and_then(|dir| {
                 codex_transcripts(dir).into_iter().filter(|(_, session, _)| session == id).max().map(|(_, _, path)| path)
             });
             let source = path.map(Source::Codex).ok_or(("unknown", "context unknown (no Codex rollout for this session)".to_owned()));
-            targets.push(Target { session_id: id.to_owned(), label: "this session".into(), own: true, source });
+            targets.push(Target { session_id: id.to_owned(), label: "this session".into(), own: true, run_refs: BTreeSet::new(), source });
         }
         if let Some(id) = sources.antigravity_conversation_id.as_deref() {
             let path = sources
@@ -221,7 +242,7 @@ impl Vigil {
             let source = path
                 .map(Source::Antigravity)
                 .ok_or(("unknown", "context unknown (no Antigravity conversation database for this session)".to_owned()));
-            targets.push(Target { session_id: id.to_owned(), label: "this session".into(), own: true, source });
+            targets.push(Target { session_id: id.to_owned(), label: "this session".into(), own: true, run_refs: BTreeSet::new(), source });
         }
         targets
     }
@@ -272,11 +293,12 @@ impl Vigil {
         }
         let mut t3_error = None;
         if let Some(db) = sources.t3_db.as_deref().filter(|db| db.is_file()) {
-            match t3_references(db, run) {
-                Ok(rows) => {
-                    for (id, native) in rows {
-                        let resolved = native.and_then(|(provider, native)| self.native_source(&provider, &native).map(|source| (native, source)));
-                        candidates.push((id == run, resolved));
+            let allow_prefix = !candidates.iter().any(|(exact, _)| *exact);
+            match t3_references(db, run, allow_prefix) {
+                Ok((exact, bindings)) => {
+                    for native in bindings {
+                        let resolved = native.and_then(|native| self.native_source(db, &native).map(|source| (native.id, source)));
+                        candidates.push((exact, resolved));
                     }
                 }
                 Err(error) => t3_error = Some(error),
@@ -288,7 +310,7 @@ impl Vigil {
         let mut distinct: Vec<Resolved> = Vec::new();
         for (_, candidate) in chosen {
             let duplicate = distinct.iter().any(|seen| match (seen, &candidate) {
-                (Ok((left, _)), Ok((right, _))) => left == right,
+                (Ok(left), Ok(right)) => left == right,
                 _ => false,
             });
             if !duplicate {
@@ -306,9 +328,10 @@ impl Vigil {
     }
 
     /// The transcript of a provider-native session id.
-    fn native_source(&self, provider: &str, native: &str) -> Result<Source, String> {
+    fn native_source(&self, db: &Path, binding: &NativeRef) -> Result<Source, String> {
         let sources = &self.config.context;
-        let provider = provider.to_ascii_lowercase();
+        let provider = binding.provider.to_ascii_lowercase();
+        let native = binding.id.as_str();
         if provider.contains("codex") {
             let dir = sources.codex_sessions_dir.as_deref().ok_or("no Codex sessions directory")?;
             codex_transcripts(dir)
@@ -323,7 +346,10 @@ impl Vigil {
                 .map(|path| Source::Claude { path, sidechain: false })
                 .ok_or_else(|| format!("no Claude transcript for {native}"))
         } else if provider.contains("antigravity") || provider.contains("gemini") || provider.contains("agy") {
-            let dir = sources.antigravity_conversations_dir.as_deref().ok_or("no Antigravity conversations directory")?;
+            let profile = binding.instance.as_deref().and_then(|instance| {
+                Some(db.parent()?.join("providers/antigravity").join(crate::inputs::hash_hex(instance)).join("antigravity-acp/conversations"))
+            });
+            let dir = profile.as_deref().or(sources.antigravity_conversations_dir.as_deref()).ok_or("no Antigravity conversations directory")?;
             listed(dir, ".db")
                 .into_iter()
                 .find(|(name, _)| name == native)
@@ -342,17 +368,24 @@ impl Vigil {
             _ => None,
         });
         for (label, run) in runs {
-            let target = match self.resolve_run(run, own_claude.as_deref()) {
-                Ok((session_id, source)) => Target { session_id, label: label.clone(), own: false, source: Ok(source) },
-                Err(message) => Target { session_id: run.clone(), label: label.clone(), own: false, source: Err(("unresolved", message)) },
+            let (session_id, source) = match self.resolve_run(run, own_claude.as_deref()) {
+                Ok((session_id, source)) => (session_id, Ok(source)),
+                Err(message) => (run.clone(), Err(("unresolved", message))),
             };
             // ↳ CLAIM(context-t3-provider-resolution)
             // tq-mutant M-225 skip-branch assumes=A-125 killed-by=delegated_t3_run_and_child_thread_resolve_to_one_native_transcript
-            // | if false {
-            if targets.iter().any(|seen| seen.session_id == target.session_id) {
+            // | if let Some(seen) = targets.iter_mut().find(|_| false) {
+            if let Some(seen) = targets.iter_mut().find(|seen| seen.session_id == session_id) {
+                if seen.run_refs.is_empty() || seen.source.is_err() {
+                    seen.label.clone_from(label);
+                    if source.is_ok() {
+                        seen.source = source;
+                    }
+                }
+                seen.run_refs.insert(run.clone());
                 continue;
             }
-            targets.push(target);
+            targets.push(Target { session_id, label: label.clone(), own: false, run_refs: BTreeSet::from([run.clone()]), source });
         }
         targets
     }
@@ -364,6 +397,7 @@ impl Vigil {
                 session_id: target.session_id,
                 label: target.label,
                 own: target.own,
+                run_refs: target.run_refs,
                 result: target.source.and_then(|source| measure(&source).map_err(|message| ("unknown", message))),
             })
             .collect()
@@ -393,15 +427,28 @@ impl Vigil {
     /// threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate,
     /// cache_expiry_follows_the_last_write_and_the_keepalive_window].
     pub(crate) fn context_transitions(&self, interval_s: u64) -> Vec<Advice> {
-        let Some(runs) = self.live_runs(self.clock.now()) else { return Vec::new() };
+        if self.live_runs(self.clock.now()).is_none() {
+            return Vec::new();
+        }
         let collect = |mut states: Option<&mut BTreeMap<String, SessionState>>| {
             let now = self.clock.now();
+            let Some(live) = self.live_runs(now) else { return Vec::new() };
+            let readings = self.context_readings(&live.runs);
             let mut advice = Vec::new();
             let overrides = self.context_overrides().unwrap_or_else(|error| {
                 advice.push(config_advice(&error, now));
                 Overrides::new()
             });
-            for reading in &self.context_readings(&runs) {
+            if let Some(states) = states.as_deref_mut() {
+                let active_runs: BTreeSet<_> = live.runs.iter().map(|(_, run)| run.as_str()).collect();
+                let active_sessions: BTreeSet<_> = readings.iter().map(|reading| reading.session_id.as_str()).collect();
+                states.retain(|id, state| {
+                    state.own_holds.retain(|hold| live.ids.contains(hold));
+                    state.run_refs.retain(|run| active_runs.contains(run.as_str()));
+                    !state.own_holds.is_empty() || !state.run_refs.is_empty() || live.owners.contains(id) || active_sessions.contains(id.as_str())
+                });
+            }
+            for reading in &readings {
                 let measured = match &reading.result {
                     Ok(measured) => measured,
                     Err((event, message)) => {
@@ -411,17 +458,22 @@ impl Vigil {
                 };
                 let Some(states) = states.as_deref_mut() else { continue };
                 let state = states.entry(reading.session_id.clone()).or_default();
-                let active = active_tiers(tiers_of(measured, &overrides), measured.tokens);
-                for (tier, threshold) in &active {
+                let tiers = tiers_of(measured, &overrides);
+                for (tier, threshold) in [(NOTICE, tiers.notice), (ADVISE, tiers.advise)] {
+                    let Some(threshold) = threshold else { continue };
+                    // CLAIM(context-crossing-rearm): a tier re-arms only on an observed drop below its threshold.
+                    if measured.tokens < threshold {
+                        state.above.remove(tier);
+                        continue;
+                    }
                     // ↳ CLAIM(context-agent-delivery)
                     // tq-mutant M-226 constant-result assumes=A-126 killed-by=threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate
                     // | if true {
-                    if !state.above.contains(*tier) {
-                        advice.push(threshold_advice(reading, measured, tier, *threshold, now));
+                    if !state.above.contains(tier) {
+                        advice.push(threshold_advice(reading, measured, tier, threshold, &overrides, now));
+                        state.above.insert(tier.to_owned());
                     }
                 }
-                // CLAIM(context-crossing-rearm): a tier re-arms only once the session is below that tier's own threshold [slice 7 contract "Who it reaches"; usage_context_e2e threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate]
-                state.above = active.iter().map(|(tier, _)| (*tier).to_owned()).collect();
                 if let Some(left) = measured.expires_in_s(now) {
                     let write = measured.written_at.map(super::report::rfc3339);
                     // ↳ CLAIM(context-agent-delivery)
@@ -430,21 +482,35 @@ impl Vigil {
                         state.cache_warned = write;
                     }
                 }
-                if *state == SessionState::default() {
+                if state.above.is_empty() && state.cache_warned.is_none() {
                     states.remove(&reading.session_id);
+                } else {
+                    if reading.own {
+                        let holds = if live.owned.is_empty() { &live.ids } else { &live.owned };
+                        state.own_holds.extend(holds.iter().cloned());
+                    }
+                    state.run_refs.extend(reading.run_refs.iter().cloned());
                 }
             }
             advice
         };
 
-        // Measure under the lock too. A delayed low reading could otherwise
-        // re-arm a tier after another keepalive has claimed the next crossing.
+        // Refresh holds and measure under the lock. A delayed low reading
+        // could re-arm a tier after another keepalive has claimed it.
         // ↳ CLAIM(context-agent-delivery)
         // tq-mutant M-262 skip-branch assumes=A-162 killed-by=concurrent_keepalives_claim_a_context_crossing_once
         // | let claimed = Ok::<_, std::io::Error>(Some(collect(Some(&mut BTreeMap::new()))));
         let claimed = self.store.update_ledger(CROSSINGS_FILE, MAX_CROSSINGS_BYTES, CROSSINGS_WAIT, |states| collect(Some(states)));
         // Only diagnostics can be returned without a committed claim.
-        claimed.ok().flatten().unwrap_or_else(|| collect(None))
+        match claimed {
+            Ok(Some(advice)) => advice,
+            Ok(None) => collect(None),
+            Err(error) => {
+                let mut advice = collect(None);
+                advice.push(failure_advice("ledger", "unavailable", &format!("context crossing ledger update failed ({error})"), self.clock.now()));
+                advice
+            }
+        }
     }
 
     /// `vigil usage`'s view while a hold is live: one row per session and
@@ -453,8 +519,8 @@ impl Vigil {
     /// hold is live (the report keeps its idle shape).
     pub(crate) fn context_snapshot(&self) -> Option<(Vec<Value>, Vec<Advice>)> {
         let now = self.clock.now();
-        let runs = self.live_runs(now)?;
-        let readings = self.context_readings(&runs);
+        let live = self.live_runs(now)?;
+        let readings = self.context_readings(&live.runs);
         let mut advice = Vec::new();
         let overrides = self.context_overrides().unwrap_or_else(|error| {
             advice.push(config_advice(&error, now));
@@ -469,7 +535,7 @@ impl Vigil {
                     // | let active: Vec<(&'static str, u64)> = active_tiers(tiers_of(measured, &overrides), measured.tokens).into_iter().filter(|(tier, _)| *tier == ADVISE).collect();
                     let active = active_tiers(tiers_of(measured, &overrides), measured.tokens);
                     for (tier, threshold) in active {
-                        advice.push(threshold_advice(reading, measured, tier, threshold, now));
+                        advice.push(threshold_advice(reading, measured, tier, threshold, &overrides, now));
                     }
                     rows.push(json!({
                         "session_id": reading.session_id,
@@ -519,16 +585,19 @@ fn tiers_of(measured: &Measured, overrides: &Overrides) -> Tiers {
         // | Harness::Antigravity => if measured.model.as_deref().is_some_and(|model| model.starts_with("claude")) { Tiers { notice: Some(CLAUDE_NOTICE_TOKENS), advise: Some(CLAUDE_ADVISE_TOKENS) } } else { Tiers { notice: None, advise: Some(ANTIGRAVITY_ADVISE_TOKENS) } },
         Harness::Antigravity => Tiers { notice: None, advise: Some(ANTIGRAVITY_ADVISE_TOKENS) },
     };
+    match tier_override(measured, overrides) {
+        Some(tiers) => Tiers { notice: tiers.notice.or(defaults.notice), advise: tiers.advise.or(defaults.advise) },
+        None => defaults,
+    }
+}
+
+fn tier_override<'a>(measured: &Measured, overrides: &'a Overrides) -> Option<&'a Tiers> {
     // CLAIM(context-model-config): an override applies only to its exact harness and model [slice 7 contract "Thresholds"; usage_context_e2e a_model_override_changes_only_that_models_thresholds]
     let model = measured.model.clone().unwrap_or_default();
     // ↳ CLAIM(context-model-config)
     // tq-mutant M-230 wrong-argument assumes=A-130 killed-by=a_model_override_changes_only_that_models_thresholds
-    // | let configured = overrides.iter().find(|((harness, _), _)| harness == measured.harness.key()).map(|(_, tiers)| tiers);
-    let configured = overrides.get(&(measured.harness.key().to_owned(), model));
-    match configured {
-        Some(tiers) => Tiers { notice: tiers.notice.or(defaults.notice), advise: tiers.advise.or(defaults.advise) },
-        None => defaults,
-    }
+    // | overrides.iter().find(|((harness, _), _)| harness == measured.harness.key()).map(|(_, tiers)| tiers)
+    overrides.get(&(measured.harness.key().to_owned(), model))
 }
 
 /// The tiers `tokens` is at or above, lower first.
@@ -547,20 +616,17 @@ fn thousands(tokens: u64) -> String {
 
 const FRESH_AGENT_RULE: &str = "Start a fresh agent. Its cache lasts about 4–5 min, so a long context re-reads uncached each turn.";
 
-/// Threshold advice names the session, the count, the threshold and the
-/// action (ruling 4); an own Antigravity session gets the fresh-agent rule as
-/// written in quirks-neon.md (↳ CLAIM(context-neon-rule)).
-fn threshold_advice(reading: &Reading, measured: &Measured, tier: &str, threshold: u64, now: Timestamp) -> Advice {
-    let head = format!("context: {} at {} ≥ {}", reading.label, thousands(measured.tokens), thousands(threshold));
-    let message = match (measured.harness, tier) {
-        (Harness::Antigravity, ADVISE) if reading.own => format!("Neon crossed {} context tokens. {FRESH_AGENT_RULE}", thousands(threshold)),
-        (Harness::Antigravity, ADVISE) => format!("{head} — {FRESH_AGENT_RULE}"),
-        (Harness::Antigravity, _) => format!("{head} — plan a fresh agent soon"),
-        (Harness::Codex, ADVISE) => match measured.window {
-            Some(window) => format!("{head} ({CODEX_ADVISE_PERCENT}% of the {} window) — compact or hand off", thousands(window)),
-            None => format!("{head} — compact or hand off"),
-        },
-        (_, ADVISE) => format!("{head} — compact or hand off"),
+/// Threshold advice names the session, count, effective threshold and action.
+fn threshold_advice(reading: &Reading, measured: &Measured, tier: &str, threshold: u64, overrides: &Overrides, now: Timestamp) -> Advice {
+    let label = &reading.label;
+    let harness = if measured.harness == Harness::Antigravity { " (Antigravity)" } else { "" };
+    let head = format!("context: {label}{harness} at {} ≥ {}", thousands(measured.tokens), thousands(threshold));
+    let default_window = measured.window.filter(|_| tier_override(measured, overrides).and_then(|tiers| tiers.advise).is_none());
+    let message = match (measured.harness, tier, default_window) {
+        (Harness::Antigravity, ADVISE, _) => format!("{head} — {FRESH_AGENT_RULE}"),
+        (Harness::Antigravity, _, _) => format!("{head} — plan a fresh agent soon"),
+        (Harness::Codex, ADVISE, Some(window)) => format!("{head} ({CODEX_ADVISE_PERCENT}% of the {} window) — compact or hand off", thousands(window)),
+        (_, ADVISE, _) => format!("{head} — compact or hand off"),
         _ => format!("{head} — plan to compact or hand off soon"),
     };
     Advice {
@@ -653,46 +719,51 @@ fn parse_time(text: &str) -> Option<Timestamp> {
     record_time(&json!({ "timestamp": text }))
 }
 
-/// A Codex rollout's latest context: the newest `event_msg` `token_count`
-/// with `info.last_token_usage.total_tokens` (one turn's context, not the
-/// session's cumulative total), its recorded `model_context_window` (else a
-/// `task_started` one), and the newest `turn_context` model. The cache clock
-/// is that turn's time with Codex's 5-minute TTL.
+/// The latest per-turn count and the most recent window for its model or task.
 fn codex_context(tail: &[u8]) -> Option<Measured> {
-    let mut found: Option<Measured> = None;
+    let mut found = None;
     let mut model = None;
+    let mut model_window = None;
+    let mut task_window = None;
     for record in tail
-        .rsplit(|&byte| byte == b'\n')
+        .split(|&byte| byte == b'\n')
         .filter(|line| !line.is_empty() && line.len() <= MAX_TRANSCRIPT_LINE_BYTES)
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
     {
-        let payload_type = record.pointer("/payload/type").and_then(Value::as_str);
-        if record.get("type").and_then(Value::as_str) == Some("turn_context") && model.is_none() {
-            model = record.pointer("/payload/model").and_then(Value::as_str).map(str::to_owned);
-        }
-        if record.get("type").and_then(Value::as_str) != Some("event_msg") {
-            continue;
-        }
-        match (payload_type, found.as_mut()) {
-            (Some("token_count"), None) => {
-                // ↳ CLAIM(context-codex-window)
-                let Some(tokens) = record.pointer("/payload/info/last_token_usage/total_tokens").and_then(Value::as_u64) else { continue };
-                found = Some(Measured {
-                    harness: Harness::Codex,
-                    tokens,
-                    model: None,
-                    window: record.pointer("/payload/info/model_context_window").and_then(Value::as_u64),
-                    cache_ttl_s: Some(CODEX_CACHE_TTL_S),
-                    written_at: record_time(&record),
-                });
+        match record.get("type").and_then(Value::as_str) {
+            Some("turn_context") => {
+                if let Some(next_model) = record.pointer("/payload/model").and_then(Value::as_str).filter(|next| Some(*next) != model.as_deref()) {
+                    model = Some(next_model.to_owned());
+                    model_window = None;
+                }
             }
-            (Some("task_started"), Some(measured)) if measured.window.is_none() => {
-                measured.window = record.pointer("/payload/model_context_window").and_then(Value::as_u64);
-            }
+            Some("event_msg") => match record.pointer("/payload/type").and_then(Value::as_str) {
+                Some("task_started") => {
+                    task_window = record.pointer("/payload/model_context_window").and_then(Value::as_u64).filter(|&window| window > 0);
+                    if model.is_none() {
+                        model_window = None;
+                    }
+                }
+                Some("token_count") => {
+                    // ↳ CLAIM(context-codex-window)
+                    let Some(tokens) = record.pointer("/payload/info/last_token_usage/total_tokens").and_then(Value::as_u64) else { continue };
+                    let window = record.pointer("/payload/info/model_context_window").and_then(Value::as_u64).filter(|&window| window > 0);
+                    model_window = window.or(task_window.take()).or(model_window);
+                    found = Some(Measured {
+                        harness: Harness::Codex,
+                        tokens,
+                        model: model.clone(),
+                        window: model_window,
+                        cache_ttl_s: Some(CODEX_CACHE_TTL_S),
+                        written_at: record_time(&record),
+                    });
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
-    found.map(|measured| Measured { model, ..measured })
+    found
 }
 
 /// An Antigravity conversation's latest context, from its database opened
@@ -809,39 +880,101 @@ fn listed(dir: &Path, suffix: &str) -> Vec<(String, PathBuf)> {
     found
 }
 
-/// The T3 runs and child threads whose id is `reference` or starts with it,
-/// as `(id, Ok((provider, native id)) or why not)`. The database is opened
-/// read-only and only read.
-fn t3_references(db: &Path, reference: &str) -> Result<Vec<(String, NativeRef)>, String> {
+/// Resolve exact IDs first. Only exact task IDs are accepted.
+fn t3_references(db: &Path, reference: &str, allow_prefix: bool) -> Result<(bool, Vec<Result<NativeRef, String>>), String> {
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let unreadable = |error: rusqlite::Error| format!("T3 database unreadable ({error})");
-    let connection = rusqlite::Connection::open_with_flags(db, flags).map_err(unreadable)?;
+    let connection = rusqlite::Connection::open_with_flags(db, flags).map_err(t3_unreadable)?;
     let _ = connection.busy_timeout(std::time::Duration::from_millis(500));
-    let length = reference.chars().count() as i64;
-    let mut found = Vec::new();
-    for query in [
-        "SELECT run_id, provider_thread_id FROM orchestration_v2_projection_runs WHERE substr(run_id, 1, ?2) = ?1 LIMIT 16",
-        "SELECT thread_id, active_provider_thread_id FROM orchestration_v2_projection_threads WHERE substr(thread_id, 1, ?2) = ?1 LIMIT 16",
-    ] {
-        let mut statement = connection.prepare(query).map_err(unreadable)?;
-        let rows: Vec<(String, Option<String>)> = statement
-            .query_map(rusqlite::params![reference, length], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(unreadable)?
-            .collect::<Result<_, _>>()
-            .map_err(unreadable)?;
-        for (id, provider_thread) in rows {
-            let native = match provider_thread {
-                None => Err("no provider thread yet".to_owned()),
-                Some(provider_thread) => provider_native(&connection, &provider_thread),
-            };
-            found.push((id, native));
-        }
+    let snapshot = connection.unchecked_transaction().map_err(t3_unreadable)?;
+
+    let bindings = |query, parameters: &[&dyn rusqlite::ToSql]| -> Result<Vec<Option<String>>, String> {
+        let mut statement = snapshot.prepare(query).map_err(t3_unreadable)?;
+        statement.query_map(parameters, |row| row.get(0)).map_err(t3_unreadable)?.collect::<Result<_, _>>().map_err(t3_unreadable)
+    };
+    let mut found = bindings(
+        "SELECT provider_thread_id FROM orchestration_v2_projection_runs WHERE run_id = ?1
+         UNION SELECT active_provider_thread_id FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+        &[&reference],
+    )?;
+    if let Some(binding) = t3_task_binding(&snapshot, reference).map_err(t3_unreadable)?
+        && !found.contains(&binding)
+    {
+        found.push(binding);
     }
-    Ok(found)
+    let exact = !found.is_empty();
+    if !exact && allow_prefix {
+        // Collapse provider-thread aliases in SQLite. Keep unbound IDs distinct.
+        found = bindings(
+            "SELECT binding FROM (
+                 SELECT provider_thread_id AS binding, run_id AS id, 'run' AS kind
+                 FROM orchestration_v2_projection_runs WHERE substr(run_id, 1, ?2) = ?1
+                 UNION ALL
+                 SELECT active_provider_thread_id, thread_id, 'thread'
+                 FROM orchestration_v2_projection_threads WHERE substr(thread_id, 1, ?2) = ?1
+             ) GROUP BY binding, CASE WHEN binding IS NULL THEN kind END, CASE WHEN binding IS NULL THEN id END",
+            &[&reference, &(reference.chars().count() as i64)],
+        )?;
+    }
+    let mut candidates: Vec<Result<NativeRef, String>> = Vec::new();
+    for binding in found {
+        let native = match binding {
+            Some(binding) => provider_native(&snapshot, &binding),
+            None => Err("no provider thread yet".to_owned()),
+        };
+        if native.as_ref().is_ok_and(|native| candidates.iter().any(|candidate| candidate.as_ref() == Ok(native))) {
+            continue;
+        }
+        candidates.push(native);
+    }
+    Ok((exact, candidates))
 }
 
-/// A T3 provider thread's provider and `nativeThreadRef.nativeId`.
-fn provider_native(connection: &rusqlite::Connection, provider_thread: &str) -> Result<(String, String), String> {
+fn t3_unreadable(error: rusqlite::Error) -> String {
+    format!("T3 database unreadable ({error})")
+}
+
+/// A tagged follow-up belongs to its own run. The original task gets the
+/// run named by the spawn transfer, even after the child switches threads.
+fn t3_task_binding(connection: &rusqlite::Connection, reference: &str) -> rusqlite::Result<Option<Option<String>>> {
+    use rusqlite::OptionalExtension as _;
+    let has_tasks: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'orchestration_v2_projection_subagents')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_tasks {
+        return Ok(None);
+    }
+    let task: Option<(String, String)> = connection.query_row(
+        "SELECT thread_id, child_thread_id FROM orchestration_v2_projection_subagents
+         WHERE subagent_id = ?1 AND child_thread_id IS NOT NULL
+           AND json_valid(payload_json) AND json_extract(payload_json, '$.origin') = 'app_owned'",
+        [reference],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let Some((parent, child)) = task else { return Ok(None) };
+    let tagged = connection.query_row(
+        "SELECT provider_thread_id FROM orchestration_v2_projection_runs
+         WHERE thread_id = ?1 AND json_valid(payload_json) AND json_extract(payload_json, '$.delegatedTaskId') = ?2
+         ORDER BY json_extract(payload_json, '$.ordinal'), run_id LIMIT 1",
+        [&child, reference],
+        |row| row.get(0),
+    ).optional()?;
+    if tagged.is_some() {
+        return Ok(tagged);
+    }
+    let spawned = connection.query_row(
+        "SELECT run.provider_thread_id FROM orchestration_v2_projection_context_transfers AS transfer
+         JOIN orchestration_v2_projection_runs AS run ON run.run_id = transfer.target_run_id AND run.thread_id = transfer.target_thread_id
+         WHERE transfer.source_thread_id = ?1 AND transfer.target_thread_id = ?2 AND transfer.type = 'subagent_spawn'",
+        [&parent, &child],
+        |row| row.get(0),
+    ).optional()?;
+    Ok(Some(spawned.flatten()))
+}
+
+/// Provider, native session ID and optional provider instance from the T3 binding.
+fn provider_native(connection: &rusqlite::Connection, provider_thread: &str) -> Result<NativeRef, String> {
     let row: Option<(String, String)> = connection
         .query_row(
             "SELECT provider, payload_json FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id = ?1",
@@ -850,14 +983,15 @@ fn provider_native(connection: &rusqlite::Connection, provider_thread: &str) -> 
         )
         .map(Some)
         .or_else(|error| if matches!(error, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(error) })
-        .map_err(|error| format!("T3 database unreadable ({error})"))?;
+        .map_err(t3_unreadable)?;
     let (provider, payload) = row.ok_or_else(|| format!("provider thread {provider_thread} not found"))?;
     let payload: Value = serde_json::from_str(&payload).map_err(|_| format!("provider thread {provider_thread} has no readable payload"))?;
     let native = payload
         .pointer("/nativeThreadRef/nativeId")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("provider thread {provider_thread} has no native id"))?;
-    Ok((provider, native.to_owned()))
+    let instance = payload.get("providerInstanceId").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned);
+    Ok(NativeRef { provider, id: native.to_owned(), instance })
 }
 
 /// `[<harness>."<model>"]` tables with integer `notice_tokens` and
