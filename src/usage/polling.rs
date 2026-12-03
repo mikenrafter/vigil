@@ -18,10 +18,10 @@
 //!   unknown with that poll's error.
 //!
 //! Mating parts: the estimator in `usage.rs` consumes [`UsageStore::history`];
-//! `Store::save_usage_state` is the only writer of the state file and
-//! [`UsageStore`]'s bounded load its only reader. `live.rs` supplies the
-//! probes and calls refresh from keepalive; `report.rs` (advice, `vigil
-//! usage`) and `credit.rs` read through [`UsageStore::rows`].
+//! `Store::save_usage_state` publishes poll outcomes, and
+//! `Store::save_usage_failure` publishes a masked generation through a
+//! second staging path. `live.rs` supplies the probes. Usage, advice and
+//! credit all read through [`UsageStore::snapshot`].
 
 use super::{WindowSample, same_instance};
 use crate::{

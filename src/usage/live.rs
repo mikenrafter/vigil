@@ -368,8 +368,8 @@ impl Vigil {
             // | let _ = self.usage_probes.probe(provider, now, timeout).await;
             // | let notice = usage.refresh(account, now, || self.usage_probes.probe(provider, now, timeout)).await;
             let notice = usage.refresh(account, now, || self.usage_probes.probe(provider, now, timeout)).await;
-            // ↳ CLAIM(unpublished-refresh-unknown): this call shows the
-            // provider unavailable, and this process masks its rows.
+            // ↳ CLAIM(unpublished-refresh-unknown): UsageStore masks failed
+            // publications, and the call surfaces the refresh error.
             if let Err(error) = &notice {
                 let head = format!("{} {DEFAULT_ACCOUNT}", provider_label(provider));
                 notices.push(Advice {
@@ -407,8 +407,8 @@ impl Vigil {
 }
 
 impl Vigil {
-    /// The earliest account due time, or the discovery interval when no
-    /// configured account can poll while a hold is live.
+    /// The earliest eligible account's due time. If none can poll, check
+    /// again after a poll interval.
     pub(crate) fn next_usage_due(&self) -> Timestamp {
         let now = self.clock.now();
         let accounts = self.usage_probes.providers().into_iter().map(|provider| Account { provider, id: DEFAULT_ACCOUNT });
