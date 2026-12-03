@@ -1195,22 +1195,44 @@ fn t3_task_prefixes_detect_distinct_bindings_and_prefer_full_ids() {
 }
 
 #[test]
-fn claude_short_context_models_require_an_explicit_threshold() {
-    // why: 400k and 500k defaults only describe 1M Claude models.
-    // catches: M-281 apply the 1M defaults to every Claude model.
+fn real_claude_model_name_gets_the_default_tiers() {
+    // Claude Code records the API model ID even in a 1M-context session.
     let rig = ContextRig::claude();
     rig.hold();
-    // Oversized input discriminates a disabled tier from an unreachable default.
-    append_record(&rig.claude_path(), json!({
-        "type": "assistant", "timestamp": rig.stamp(2),
-        "message": {"model": "claude-haiku-5-5", "usage": {"input_tokens": 510000}},
-    }));
-    let default = rig.usage();
+    append_record(
+        &rig.claude_path(),
+        json!({
+            "type": "assistant", "timestamp": rig.stamp(2),
+            "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 510000}},
+        }),
+    );
+    assert_eq!(
+        thresholds(&rig.usage()),
+        vec![
+            ("00000000-0000-4000-8000-000000000001:notice", Some(510_000.0)),
+            ("00000000-0000-4000-8000-000000000001:advise", Some(510_000.0)),
+        ],
+    );
+}
+
+#[test]
+fn claude_short_context_model_can_set_a_lower_threshold() {
+    let rig = ContextRig::claude();
+    rig.hold();
+    append_record(
+        &rig.claude_path(),
+        json!({
+            "type": "assistant", "timestamp": rig.stamp(2),
+            "message": {"model": "claude-haiku-5-5", "usage": {"input_tokens": 180000}},
+        }),
+    );
+    assert!(thresholds(&rig.usage()).is_empty());
     let path = rig.sandbox.dir.path().join("config/vigil/context.toml");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, "[claude.\"claude-haiku-5-5\"]\nnotice_tokens = 150000\n").unwrap();
-    let configured = rig.usage();
 
-    assert_eq!(thresholds(&default), vec![]);
-    assert_eq!(thresholds(&configured), vec![(concat!("00000000-0000-4000-8000-000000000001", ":notice"), Some(510_000.0))]);
+    assert_eq!(
+        thresholds(&rig.usage()),
+        vec![("00000000-0000-4000-8000-000000000001:notice", Some(180_000.0))],
+    );
 }
