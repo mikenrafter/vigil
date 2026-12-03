@@ -155,7 +155,7 @@ impl Vigil {
     /// `resets_at` (UTC RFC 3339) and `error` (set only when the reading is
     /// unknown, which nulls the two figures).
     ///
-    /// While a hold is live it also has `context` (one row per measured
+    /// While a hold is live and there is a session to measure, it also has `context` (one row per measured
     /// session: `session_id`, `label`, `harness`, `model`,
     /// `context_tokens`, `context_window`, `cache_ttl_s`,
     /// `cache_expires_in_s`, `error`; unknown figures are null) and `advice`
@@ -164,7 +164,8 @@ impl Vigil {
     pub fn usage_report(&self) -> Value {
         let mut report = json!({"windows": self.usage_rows().iter().map(row_json).collect::<Vec<_>>()});
         // ↳ CLAIM(context-agent-delivery)
-        if let Some((rows, advice)) = self.context_snapshot() {
+        // With no session to measure (no identity and no held run) the shape stays as it was.
+        if let Some((rows, advice)) = self.context_snapshot().filter(|(rows, advice)| !rows.is_empty() || !advice.is_empty()) {
             report["context"] = json!(rows);
             report["advice"] = json!(advice);
         }
