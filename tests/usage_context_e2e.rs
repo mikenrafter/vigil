@@ -501,11 +501,18 @@ fn delegated_t3_run_and_child_thread_resolve_to_one_native_transcript() {
         }
         let envelope = rig.tick("delegate", "30");
         let snapshot = rig.usage();
+        let codex_rows = snapshot["context"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["session_id"] == CODEX)
+            .count();
         assert_eq!(
             (
                 thresholds(&envelope),
                 &reading(&snapshot, CLAUDE)["context_tokens"],
                 &reading(&snapshot, CODEX)["context_tokens"],
+                codex_rows,
                 fs::read(&db).unwrap() == before,
             ),
             (
@@ -515,6 +522,7 @@ fn delegated_t3_run_and_child_thread_resolve_to_one_native_transcript() {
                 )],
                 &json!(30_000),
                 &expected,
+                1,
                 true
             ),
             "{references:?}: {snapshot} / {envelope}",
