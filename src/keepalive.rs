@@ -545,7 +545,7 @@ impl crate::engine::Vigil {
             active: &mut BTreeSet<WatchId>,
             retained: &mut BTreeMap<WatchId, std::sync::Arc<Retained>>,
             call: &mut CallRecord,
-            ticks_in_call: &mut u64,
+            ticks_in_call: &mut u64
         | -> Result<(), VigilError> {
             active.remove(&id);
             let slot = retained.remove(&id).expect("every active tick owns a retained slot");
