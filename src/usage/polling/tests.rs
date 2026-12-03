@@ -733,9 +733,11 @@ async fn r3_unwritable_state_warns_the_writer_and_bounds_other_readers() {
     let first = spec_instant();
     if let Some(root) = std::env::var_os("VIGIL_USAGE_TEST_OBSERVER_ROOT") {
         let reader = UsageStore::new(Store::new(Path::new(&root)));
-        let observe = |age| used(reader.read(ACCOUNT, &SHORT, first.plus_secs(age)));
-        assert_eq!(observe(480), Ok(55.0));
-        assert!(matches!(observe(481), Err(reason) if reason.contains("cache lifetime")));
+        let observe = |now| used(reader.read(ACCOUNT, &SHORT, now));
+        let expiry = first.plus_secs(480);
+        assert_eq!(observe(expiry), Ok(55.0));
+        let after_expiry = expiry.plus_duration(Duration::from_nanos(1));
+        assert!(matches!(observe(after_expiry), Err(reason) if reason.contains("cache lifetime")));
         return;
     }
     let env = environment();
