@@ -139,8 +139,8 @@ pub fn run(
                 claim.delivered = Some(claim.generation);
             }
 
-            // Read under the claim lock. A waiting call cannot commit older
-            // observations after another process moves the cursor or baseline.
+            // Read the transcript and skill files inside the ledger transaction
+            // so each observation uses the last committed cursor [spec Q8].
             let skills = if provider == Provider::ClaudeCode {
                 claim.skills.observe(&payload, &dirs, event)
             } else {
