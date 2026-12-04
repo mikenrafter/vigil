@@ -146,7 +146,7 @@ pub fn run(
     let home = lookup("HOME").map(PathBuf::from);
     let thread = lookup("T3CODE_THREAD_ID").filter(|id| !id.is_empty());
     let owner = session_owner(provider, session, &lookup);
-    // tq-mutant M-1912 wrong-fallback assumes=A-1912 replaces=1 killed-by=eligible_prompt_tool_and_restart_never_probe_even_during_setup,installed_prompt_and_tool_launcher_p95_is_under_fifty_ms
+    // tq-mutant M-1912 wrong-fallback assumes=A-1912 replaces=1 killed-by=eligible_prompt_tool_and_restart_never_probe_even_during_setup
     // | let _ = std::process::Command::new("claude").output();
     // | let config = Config::from_lookup(&lookup);
     let config = Config::from_lookup(&lookup);

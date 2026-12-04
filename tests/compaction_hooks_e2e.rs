@@ -994,7 +994,7 @@ fn workq_owner_capture_preserves_existing_order_and_utf8_compact_budget() {
 fn installed_prompt_and_tool_launcher_p95_is_under_fifty_ms() {
     // why: every turn and tool call pays the full launcher cost, including lock contention.
     // proves: CLAIM(hook-latency-budget)
-    // catches: M-1912 replace the local usage read with an executable probe.
+    // catches: bypass the work measured by the enabled and contended prompt cohorts.
     // reaches: when the fixture loads eight skills and both queue states run with free and held locks, then each 100-call p95 stays below 50 ms.
     let control = HookRig::new(CLAUDE);
     for_event(&control, &control.event("UserPromptSubmit", None));
@@ -1002,7 +1002,8 @@ fn installed_prompt_and_tool_launcher_p95_is_under_fifty_ms() {
         .enable_all()
         .build()
         .unwrap();
-    let mut misses = Vec::new();
+    let mut slowest_p95 = Duration::ZERO;
+    let mut accepted_captures = 0;
     for (event, command_var) in [
         ("UserPromptSubmit", "VIGIL_TEST_CLAUDE_PROMPT_COMMAND"),
         ("PostToolUse", "VIGIL_TEST_CLAUDE_TOOL_COMMAND"),
@@ -1085,17 +1086,14 @@ fn installed_prompt_and_tool_launcher_p95_is_under_fifty_ms() {
                     samples.sort_unstable();
                     let p95 = samples[94];
                     eprintln!("{cohort} n=100 p95={p95:?} accepted={captures}");
-                    if p95 >= Duration::from_millis(50) {
-                        misses.push(format!("{cohort}: p95 {p95:?}"));
-                    }
-                    if enabled && event == "UserPromptSubmit" && captures != 100 {
-                        misses.push(format!("{cohort}: {captures}/100 requests retained"));
-                    }
+                    slowest_p95 = slowest_p95.max(p95);
+                    accepted_captures += captures;
                 }
             }
         }
     }
-    assert!(misses.is_empty(), "{}", misses.join("\n"));
+    assert_eq!(accepted_captures, 400, "four enabled prompt cohorts must retain 100 each");
+    assert!(slowest_p95 < Duration::from_millis(50), "slowest p95: {slowest_p95:?}");
 }
 
 async fn timed_hook(command: Command, input: &str) -> Output {
