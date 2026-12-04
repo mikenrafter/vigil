@@ -83,14 +83,9 @@ pub(super) fn context(
     if !matches!(operation, Operation::Toggle("on")) && !has_queue {
         return None;
     }
-    // A busy queue can skip interpreter startup. Workq still acquires
-    // the authoritative write lock before replay or mutation.
-    if has_queue {
-        let available = std::fs::File::open(events).ok()?.try_lock_shared().is_ok();
-        if !available {
-            return None;
-        }
-    }
+    // tq-mutant M-1923 skip-branch assumes=A-1923 killed-by=contended_workq_capture_is_drained_before_the_next_prompt
+    // | if has_queue && std::fs::File::open(&events).ok()?.try_lock_shared().is_err() { return None; }
+    // | let request = match operation {
     let request = match operation {
         Operation::Toggle(action) => json!({"version": 1, "session": session, "action": action}),
         Operation::Capture(prompt) => {
@@ -112,10 +107,22 @@ pub(super) fn context(
         .await
         .ok()
         .flatten()
-    })?;
-    let response: serde_json::Value = serde_json::from_str(&output).ok()?;
+    });
+    let Some(response) =
+        output.and_then(|output| serde_json::from_str::<serde_json::Value>(&output).ok())
+    else {
+        return Some(include_str!("copy/workq-unavailable.txt").trim_end().into());
+    };
     if response.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
         return Some(FALLBACK.trim_end().into());
+    }
+    // tq-mutant M-1924 condition assumes=A-1924 killed-by=workq_refuses_a_capture_that_would_cross_the_cap
+    // | if false {
+    if response.get("full").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Some(include_str!("copy/workq-full.txt").trim_end().into());
+    }
+    if response.get("busy").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Some(include_str!("copy/workq-unavailable.txt").trim_end().into());
     }
     let response: QueueData = serde_json::from_value(response).ok()?;
     if !response.enabled {

@@ -126,9 +126,13 @@ impl Vigil {
                 output.push(threshold_advice(&reading, &measured, ADVISE, tier, &overrides, now));
             }
         } else {
-            // tq-mutant M-1910 drop-effect assumes=A-1910 killed-by=prompt_and_tool_claim_each_band_and_skill_revision_once_then_rearm
-            // | let _ = &bands.advice;
-            bands.advice = None;
+            // tq-mutant M-1921 condition assumes=A-1921 killed-by=unknown_codex_window_preserves_advice_claim
+            // | if true {
+            if tiers.advise.is_some() {
+                // tq-mutant M-1910 drop-effect assumes=A-1910 killed-by=prompt_and_tool_claim_each_band_and_skill_revision_once_then_rearm
+                // | let _ = &bands.advice;
+                bands.advice = None;
+            }
             if let Some((_, tier)) = active.iter().find(|(key, _)| *key == NOTICE)
                 && bands.notice != Some(*tier)
             {

@@ -819,10 +819,13 @@ impl Store {
     }
 
     /// Bound both enumeration and file reads for a synchronous hook.
-    pub(crate) fn hook_watches(&self) -> Vec<WatchFile> {
+    pub(crate) fn hook_watches(&self) -> (Vec<WatchFile>, bool) {
         use std::io::Read as _;
-        let Ok(entries) = std::fs::read_dir(self.watches_dir()) else { return Vec::new() };
-        let mut watches: Vec<WatchFile> = entries.take(256).filter_map(Result::ok)
+        let mut entries = match std::fs::read_dir(self.watches_dir()) {
+            Ok(entries) => entries,
+            Err(error) => return (Vec::new(), error.kind() == io::ErrorKind::NotFound),
+        };
+        let mut watches: Vec<WatchFile> = entries.by_ref().take(256).filter_map(Result::ok)
             .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
             .filter_map(|entry| {
                 if !entry.file_type().ok()?.is_file() {
@@ -834,7 +837,7 @@ impl Store {
                 (bytes.len() <= 128 * 1024).then(|| serde_json::from_slice(&bytes).ok()).flatten()
             }).collect();
         watches.sort_unstable_by(|a, b| a.spec.id.cmp(&b.spec.id));
-        watches
+        (watches, entries.next().is_none())
     }
 
     /// Open (creating on demand) a lock file, once, with no rescue. Opening an

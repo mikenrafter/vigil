@@ -68,6 +68,21 @@ impl Directories {
 }
 
 impl History {
+    pub(super) fn restart_rereads(&mut self, payload: &Payload, dirs: &Directories) -> Vec<String> {
+        let scanned = payload
+            .transcript_path
+            .as_deref()
+            .and_then(|path| self.scan(path, payload.cwd.as_deref(), dirs, &mut BTreeSet::new()));
+        let mut lines = self.rereads();
+        lines.extend(self.history_limit(scanned));
+        lines
+    }
+
+    fn history_limit(&self, scanned: Option<bool>) -> Option<String> {
+        (scanned != Some(true) || self.limited)
+            .then(|| include_str!("copy/skill-history.txt").trim_end().into())
+    }
+
     pub(super) fn observe(
         &mut self,
         payload: &Payload,
@@ -97,8 +112,8 @@ impl History {
             lines.push(include_str!("copy/skill-changes.txt").trim_end().into());
             lines.extend(changes);
         }
-        if restart && (scanned != Some(true) || self.limited) {
-            lines.push(include_str!("copy/skill-history.txt").trim_end().into());
+        if restart {
+            lines.extend(self.history_limit(scanned));
         }
         lines
     }
@@ -203,7 +218,9 @@ impl History {
         static BASH: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r#"(?:~|\$HOME|\$\{HOME\})?[^\s'"\x60=]*?/SKILL\.md"#).unwrap()
         });
-        if row["isSidechain"] == true {
+        // tq-mutant M-1919 skip-branch assumes=A-1919 killed-by=compact_summary_is_not_skill_evidence
+        // | if row["isSidechain"] == true {
+        if row["isSidechain"] == true || row["isCompactSummary"] == true {
             return;
         }
         let cwd = row["cwd"].as_str().map(Path::new).or(cwd);

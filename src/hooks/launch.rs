@@ -64,6 +64,11 @@ pub async fn launch(provider: Provider, slot: Slot, program: &OsStr) -> String {
         // | return "{}".into();
         return context_output(Event::Restart, FALLBACK.trim_end());
     }
+    // tq-mutant M-1922 condition assumes=A-1922 killed-by=cursor_precompact_launcher_uses_user_message_on_child_failure
+    // | if false {
+    if provider == Provider::Cursor && matches!(slot, Slot::PreCompact) {
+        return serde_json::json!({"user_message": FALLBACK.trim_end()}).to_string();
+    }
     if text { String::new() } else { "{}".into() }
 }
 
