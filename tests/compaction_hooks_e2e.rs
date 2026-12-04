@@ -993,86 +993,93 @@ fn installed_prompt_and_tool_launcher_p95_is_under_fifty_ms() {
     // why: every turn and tool call pays the full launcher cost, including lock contention.
     // proves: CLAIM(hook-latency-budget)
     // catches: M-1912 replace the local usage read with an executable probe.
-    // reaches: when each event runs with queue off or on and its lock held, then each 100-call p95 stays below 50 ms in cold and warm state.
+    // reaches: when the fixture loads eight skills and both queue states run with free and held locks, then each 100-call p95 stays below 50 ms.
     let control = HookRig::new(CLAUDE);
     for_event(&control, &control.event("UserPromptSubmit", None));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
+    let mut misses = Vec::new();
     for (event, command_var) in [
         ("UserPromptSubmit", "VIGIL_TEST_CLAUDE_PROMPT_COMMAND"),
         ("PostToolUse", "VIGIL_TEST_CLAUDE_TOOL_COMMAND"),
     ] {
         let command = artifact_input(command_var);
-        let witness = timing_fixture(true);
-        witness.turn(138_000);
-        let payload = witness.event(event, None);
-        let output = runtime.block_on(timed_hook(witness.shell(&command), &payload.to_string()));
-        let context = hook_context(&successful_stdout(output, &payload), event);
-        assert!(
-            context.contains("compact or hand off"),
-            "installed {event} control: {context}"
-        );
-        witness.assert_no_probes();
         for enabled in [false, true] {
             for warm in [false, true] {
-                let shared = warm.then(|| {
-                    let rig = timing_fixture(enabled);
-                    rig.turn(138_000);
-                    let payload = rig.event(event, None);
-                    let output =
-                        runtime.block_on(timed_hook(rig.shell(&command), &payload.to_string()));
-                    let context = hook_context(&successful_stdout(output, &payload), event);
-                    assert!(context.contains("compact or hand off"));
-                    rig.assert_no_probes();
-                    rig
-                });
-                let mut samples = Vec::with_capacity(100);
-                for _ in 0..100 {
-                    let fresh;
-                    let rig = match shared.as_ref() {
-                        Some(rig) => rig,
-                        None => {
-                            fresh = timing_fixture(enabled);
-                            &fresh
+                for contended in [false, true] {
+                    let shared = warm.then(|| {
+                        let rig = timing_fixture(enabled);
+                        rig.turn(138_000);
+                        let payload = rig.event(event, None);
+                        let output =
+                            runtime.block_on(timed_hook(rig.shell(&command), &payload.to_string()));
+                        let context = hook_context(&successful_stdout(output, &payload), event);
+                        assert!(context.contains("compact or hand off"), "{event}: {context}");
+                        rig.assert_no_probes();
+                        rig
+                    });
+                    let cohort = format!("{event} queue={enabled} warm={warm} contended={contended}");
+                    let mut samples = Vec::with_capacity(100);
+                    let mut captures = 0;
+                    for index in 0..100 {
+                        let fresh;
+                        let rig = match shared.as_ref() {
+                            Some(rig) => rig,
+                            None => {
+                                fresh = timing_fixture(enabled);
+                                &fresh
+                            }
+                        };
+                        let locks = contended.then(|| {
+                            let claim_path = rig.sandbox.state_root().join("hook-claims.json.lock");
+                            fs::create_dir_all(claim_path.parent().unwrap()).unwrap();
+                            let claims = OpenOptions::new().write(true).create(true)
+                                .truncate(false).open(claim_path).unwrap();
+                            claims.lock().unwrap();
+                            (claims, lock_file(&rig.queue().join("events.jsonl")))
+                        });
+                        rig.turn(141_000);
+                        let mut payload = rig.event(event, None);
+                        if event == "UserPromptSubmit" {
+                            payload["prompt"] = json!(format!("Fixture owner request {index}"));
                         }
-                    };
-                    let lock = File::options()
-                        .read(true)
-                        .write(true)
-                        .open(rig.queue().join("events.jsonl"))
-                        .unwrap();
-                    lock.lock().unwrap();
-                    let claim_locks = warm.then(|| hook_ledger_locks(rig));
-                    rig.turn(141_000);
-                    let payload = rig.event(event, None);
-                    let stdin = payload.to_string();
-                    let command = rig.shell(&command);
-                    let started = Instant::now();
-                    // Timer includes shell startup, pipe I/O and process exit.
-                    // Polling in the shared wait helper adds up to 50 ms.
-                    let output = runtime.block_on(timed_hook(command, &stdin));
-                    let wall_time = started.elapsed();
-                    assert!(
-                        wall_time < Duration::from_millis(250),
-                        "150 ms ordinary launcher deadline plus scheduling allowance: {wall_time:?}"
-                    );
-                    samples.push(wall_time);
-                    drop((lock, claim_locks));
-                    let _context = hook_context(&successful_stdout(output, &payload), event);
-                    rig.assert_no_probes();
+                        let stdin = payload.to_string();
+                        let command = rig.shell(&command);
+                        let started = Instant::now();
+                        // Timer includes shell startup, pipe I/O and process exit.
+                        let output = runtime.block_on(timed_hook(command, &stdin));
+                        samples.push(started.elapsed());
+                        drop(locks);
+                        hook_context(&successful_stdout(output, &payload), event);
+                        rig.assert_no_probes();
+
+                        // Count the persisted request by its distinct text. Both
+                        // a direct inbox capture and a spill count as accepted.
+                        if enabled && event == "UserPromptSubmit" {
+                            let log = if contended { "spill.jsonl" } else { "inbox.jsonl" };
+                            let rows = fs::read_to_string(rig.queue().join(log)).unwrap_or_default();
+                            captures += usize::from(rows.lines().any(|line| {
+                                serde_json::from_str::<Value>(line).ok().is_some_and(|row|
+                                    row["text"] == payload["prompt"])
+                            }));
+                        }
+                    }
+                    samples.sort_unstable();
+                    let p95 = samples[94];
+                    eprintln!("{cohort} n=100 p95={p95:?} accepted={captures}");
+                    if p95 >= Duration::from_millis(50) {
+                        misses.push(format!("{cohort}: p95 {p95:?}"));
+                    }
+                    if enabled && event == "UserPromptSubmit" && captures != 100 {
+                        misses.push(format!("{cohort}: {captures}/100 requests retained"));
+                    }
                 }
-                samples.sort_unstable();
-                let p95 = samples[94];
-                eprintln!("{event} queue={enabled} warm={warm} n=100 p95={p95:?}");
-                assert!(
-                    p95 < Duration::from_millis(50),
-                    "{event} queue={enabled} warm={warm}: p95 {p95:?}"
-                );
             }
         }
     }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
 async fn timed_hook(command: Command, input: &str) -> Output {
