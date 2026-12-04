@@ -1,1 +1,1 @@
-Vigil hold list incomplete; run vigil hold list.
+Vigil hold list incomplete; run vigil list.

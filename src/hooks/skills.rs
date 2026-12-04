@@ -101,9 +101,6 @@ impl History {
             dirs,
             &mut edits,
         );
-        if event == Event::PreCompact {
-            return Vec::new();
-        }
 
         let restart = event == Event::Restart;
         let mut lines = if restart { self.rereads() } else { Vec::new() };

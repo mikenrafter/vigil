@@ -267,6 +267,10 @@ exit 97"#,
         if self.provider == CODEX {
             self.hook(&post);
         }
+        append(
+            &self.transcript,
+            json!({"type":"user", "isCompactSummary":true}),
+        );
         let context = hook_context(&self.hook(&restart), "SessionStart");
         if self.provider == CLAUDE {
             self.hook(&post);
@@ -1362,7 +1366,7 @@ fn lock_file(path: &Path) -> File {
 #[test]
 fn restart_recovers_after_precompact_claim_contention() {
     // why: the next compact boundary can arrive while a prompt owns the claims ledger.
-    // catches: M-1917 lose the PreCompact generation when the claims ledger is busy.
+    // catches: lose the next restart because PreCompact could not write claims.
     let rig = HookRig::new(CLAUDE);
     rig.hold(SESSION, "next-compaction-hold");
     assert!(rig.compact().contains("next-compaction-hold"));
@@ -1375,6 +1379,7 @@ fn restart_recovers_after_precompact_claim_contention() {
             .contains("Carry forward")
     );
     drop(lock);
+    append(&rig.transcript, json!({"type":"user", "isCompactSummary":true}));
     assert!(for_event(&rig, &restart).contains("next-compaction-hold"));
     assert_eq!(json_output(&rig.hook(&restart)), json!({}));
 }
@@ -1391,8 +1396,12 @@ fn confirmed_restarts_deliver_each_transcript_position_once() {
     assert_eq!(json_output(&rig.hook(&restart)), json!({}));
 
     let obsolete_lock = rig.sandbox.state_root().join("hook-compactions.json.lock");
-    OpenOptions::new().create(true).truncate(false).write(true)
-        .open(&obsolete_lock).unwrap();
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&obsolete_lock)
+        .unwrap();
     let _lock = lock_file(&obsolete_lock);
     assert!(rig.hook(&rig.event("PreCompact", None)).contains("Carry forward"));
     append(&rig.transcript, json!({"type":"user", "isCompactSummary":true}));
@@ -1410,7 +1419,7 @@ fn restart_keeps_independent_sections_when_claims_are_unavailable() {
     rig.hold(SESSION, "independent-hold");
     rig.usage("claude", 87, 0, 9600);
     let skill = rig.skill("build-loop");
-    rig.hook(&rig.event("PreCompact", None));
+    rig.hook(&rig.event("PostToolUse", None));
     let restart = rig.event("SessionStart", Some("compact"));
     let path = rig.sandbox.state_root().join("hook-claims.json.lock");
     let lock = lock_file(&path);

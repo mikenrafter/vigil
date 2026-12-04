@@ -1,6 +1,6 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
 
 pub const INPUT_LIMIT: u64 = 4 * 1024 * 1024;
 pub const OUTPUT_LIMIT: u64 = 128 * 1024;
@@ -42,6 +42,14 @@ impl Event {
     }
 }
 
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
+pub(super) struct RestartPosition {
+    device: u64,
+    inode: u64,
+    offset: u64,
+    modified: (i64, i64),
+}
+
 #[derive(Deserialize)]
 pub(super) struct Payload {
     pub hook_event_name: String,
@@ -66,6 +74,22 @@ impl Payload {
             ("PostToolUse", _) => Some(Event::Tool),
             _ => None,
         }
+    }
+
+    /// The native SessionStart payload names a transcript. Its file identity,
+    /// byte position and modification time also distinguish in-place rewrites.
+    /// An unavailable position leaves the restart eligible to deliver fresh state.
+    pub(super) fn restart_position(&self) -> Option<RestartPosition> {
+        let stat = fs::metadata(self.transcript_path.as_deref()?).ok()?;
+        stat.is_file().then(|| RestartPosition {
+            device: stat.dev(),
+            inode: stat.ino(),
+            // tq-mutant M-1928 wrong-constant assumes=A-1928 killed-by=confirmed_restarts_deliver_each_transcript_position_once
+            // | offset: 0,
+            // | modified: (0, 0),
+            offset: stat.len(),
+            modified: (stat.mtime(), stat.mtime_nsec()),
+        })
     }
 
     pub fn session(&self) -> Option<&str> {

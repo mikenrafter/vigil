@@ -825,19 +825,43 @@ impl Store {
             Ok(entries) => entries,
             Err(error) => return (Vec::new(), error.kind() == io::ErrorKind::NotFound),
         };
-        let mut watches: Vec<WatchFile> = entries.by_ref().take(256).filter_map(Result::ok)
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-            .filter_map(|entry| {
+        const MAX_WATCH_BYTES: u64 = 128 * 1024;
+        let mut watches: Vec<WatchFile> = Vec::new();
+        let mut complete = true;
+        for entry in entries.by_ref().take(256) {
+            let Ok(entry) = entry else {
+                complete = false;
+                continue;
+            };
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let read = || {
                 if !entry.file_type().ok()?.is_file() {
                     return None;
                 }
-                let mut file = File::open(entry.path()).ok()?.take(128 * 1024 + 1);
                 let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes).ok()?;
-                (bytes.len() <= 128 * 1024).then(|| serde_json::from_slice(&bytes).ok()).flatten()
-            }).collect();
+                File::open(path)
+                    .ok()?
+                    .take(MAX_WATCH_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                if bytes.len() as u64 > MAX_WATCH_BYTES {
+                    return None;
+                }
+                serde_json::from_slice(&bytes).ok()
+            };
+            if let Some(watch) = read() {
+                watches.push(watch);
+            } else {
+                // tq-mutant M-1930 wrong-constant assumes=A-1930 killed-by=oversized_owned_hold_marks_the_restart_scan_incomplete
+                // | complete = true;
+                complete = false;
+            }
+        }
         watches.sort_unstable_by(|a, b| a.spec.id.cmp(&b.spec.id));
-        (watches, entries.next().is_none())
+        (watches, complete && entries.next().is_none())
     }
 
     /// Open (creating on demand) a lock file, once, with no rescue. Opening an

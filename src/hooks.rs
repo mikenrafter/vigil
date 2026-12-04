@@ -7,7 +7,7 @@ mod workq;
 
 pub use launch::{Slot, launch};
 pub use protocol::Provider;
-use protocol::{Event, FALLBACK, INPUT_LIMIT, Payload, context_output};
+use protocol::{Event, FALLBACK, INPUT_LIMIT, Payload, RestartPosition, context_output};
 
 use crate::{
     Config, SystemClock, Vigil,
@@ -27,7 +27,6 @@ use std::{
 };
 
 const CLAIMS_FILE: &str = "hook-claims.json";
-const COMPACTIONS_FILE: &str = "hook-compactions.json";
 const SUMMARY: &str = include_str!("hooks/copy/summary.txt");
 const LEDGER_LIMIT: u64 = 2 * 1024 * 1024;
 const MAX_SESSIONS: usize = 128;
@@ -36,15 +35,9 @@ const RESUME_DAYS: i64 = 30;
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Claims {
     last_seen: i64,
-    delivered: Option<u64>,
+    restart_position: Option<RestartPosition>,
     bands: HookBands,
     skills: skills::History,
-}
-
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-struct Compaction {
-    last_seen: i64,
-    generation: u64,
 }
 
 enum Claim {
@@ -54,14 +47,13 @@ enum Claim {
     Unavailable,
 }
 
-fn session_entry<'a, T: Default>(
-    ledger: &'a mut BTreeMap<String, T>,
+fn session_entry<'a>(
+    ledger: &'a mut BTreeMap<String, Claims>,
     key: &str,
     now: i64,
-    last_seen: impl Fn(&T) -> i64,
-) -> Option<&'a mut T> {
+) -> Option<&'a mut Claims> {
     if !ledger.contains_key(key) && ledger.len() >= MAX_SESSIONS {
-        ledger.retain(|_, entry| now.saturating_sub(last_seen(entry)) < RESUME_DAYS * 86_400);
+        ledger.retain(|_, entry| now.saturating_sub(entry.last_seen) < RESUME_DAYS * 86_400);
         if ledger.len() >= MAX_SESSIONS {
             return None;
         }
@@ -69,9 +61,9 @@ fn session_entry<'a, T: Default>(
     Some(ledger.entry(key.into()).or_default())
 }
 
-fn read_entry<T: serde::de::DeserializeOwned>(root: &Path, ledger: &str, key: &str) -> Option<T> {
+fn read_claim(root: &Path, key: &str) -> Option<Claims> {
     // Store replaces the JSON atomically [store::tests::a_concurrent_reader_never_sees_a_partial_file].
-    let path = root.join(ledger);
+    let path = root.join(CLAIMS_FILE);
     if !std::fs::metadata(&path).ok()?.is_file() {
         return None;
     }
@@ -84,7 +76,7 @@ fn read_entry<T: serde::de::DeserializeOwned>(root: &Path, ledger: &str, key: &s
     if bytes.len() as u64 > LEDGER_LIMIT {
         return None;
     }
-    serde_json::from_slice::<BTreeMap<String, T>>(&bytes)
+    serde_json::from_slice::<BTreeMap<String, Claims>>(&bytes)
         .ok()?
         .remove(key)
 }
@@ -120,6 +112,15 @@ pub fn run(
     let Some(session) = payload.session() else {
         return if plain { String::new() } else { "{}".into() };
     };
+    if event == Event::PreCompact {
+        // tq-mutant M-1902 wrong-argument assumes=A-1902 replaces=5 killed-by=claude_replays_summary_restart_and_model_visible_postcompact_diagnostic
+        // | return if plain { context_output(Event::PreCompact, SUMMARY.trim_end()) } else { "{}".into() };
+        return if plain {
+            SUMMARY.trim_end().into()
+        } else {
+            "{}".into()
+        };
+    }
     let Some(root) = root.or_else(|| {
         state_root(
             lookup("XDG_STATE_HOME").as_deref(),
@@ -128,8 +129,6 @@ pub fn run(
     }) else {
         return if event == Event::Restart {
             context_output(event, FALLBACK.trim_end())
-        } else if plain {
-            String::new()
         } else {
             "{}".into()
         };
@@ -172,41 +171,26 @@ pub fn run(
     let now = vigil.clock.now().0.timestamp();
     let key = format!("{}:{session}", provider.name());
     let day = now.div_euclid(86_400) * 86_400;
-    // CLAIM(compaction-boundary): a busy advice ledger cannot consume a
-    // PreCompact boundary [restart_recovers_after_precompact_claim_contention].
-    // tq-mutant M-1917 skip-branch assumes=A-1917 killed-by=restart_recovers_after_precompact_claim_contention
-    // | if false {
-    if event == Event::PreCompact {
-        let _ = vigil.store.update_ledger(
-            COMPACTIONS_FILE,
-            LEDGER_LIMIT,
-            Duration::from_millis(5),
-            |ledger: &mut BTreeMap<String, Compaction>| {
-                if let Some(boundary) = session_entry(ledger, &key, now, |entry| entry.last_seen) {
-                    boundary.last_seen = day;
-                    let epoch = now.max(0) as u64;
-                    boundary.generation = boundary.generation.saturating_add(1).max(epoch);
-                }
-            },
-        );
-    }
     let outcome = vigil.store.update_ledger(
         CLAIMS_FILE,
         LEDGER_LIMIT,
         Duration::ZERO,
         |claims: &mut BTreeMap<String, Claims>| {
-            let Some(claim) = session_entry(claims, &key, now, |entry| entry.last_seen) else {
+            let Some(claim) = session_entry(claims, &key, now) else {
                 return Claim::Unavailable;
             };
             claim.last_seen = day;
-            if event == Event::Restart {
-                let generation =
-                    read_entry::<Compaction>(vigil.store.root(), COMPACTIONS_FILE, &key)
-                        .map_or(0, |boundary| boundary.generation);
-                if claim.delivered == Some(generation) {
+            // CLAIM(compaction-boundary): SessionStart(compact) confirms a
+            // restart. A position identifies duplicate deliveries for this session.
+            if event == Event::Restart
+                && let Some(position) = payload.restart_position()
+            {
+                // tq-mutant M-1929 condition assumes=A-1929 killed-by=confirmed_restarts_deliver_each_transcript_position_once
+                // | if false {
+                if claim.restart_position.as_ref() == Some(&position) {
                     return Claim::Duplicate;
                 }
-                claim.delivered = Some(generation);
+                claim.restart_position = Some(position);
             }
 
             // Read the transcript and skill files inside the ledger transaction
@@ -242,15 +226,6 @@ pub fn run(
         },
     );
 
-    if plain {
-        // tq-mutant M-1902 wrong-argument assumes=A-1902 killed-by=claude_replays_summary_restart_and_model_visible_postcompact_diagnostic
-        // | return context_output(Event::PreCompact, SUMMARY.trim_end());
-        return SUMMARY.trim_end().into();
-    }
-    if event == Event::PreCompact {
-        return "{}".into();
-    }
-
     let claim = match outcome {
         Ok(Some(claim)) => claim,
         Ok(None) => Claim::Busy,
@@ -262,7 +237,7 @@ pub fn run(
         Claim::Busy | Claim::Unavailable if event == Event::Restart => {
             let mut lines = vec![FALLBACK.trim_end().into()];
             if provider == Provider::ClaudeCode {
-                let mut history = read_entry::<Claims>(vigil.store.root(), CLAIMS_FILE, &key)
+                let mut history = read_claim(vigil.store.root(), &key)
                     .map_or_else(skills::History::default, |claims| claims.skills);
                 lines.extend(history.restart_rereads(&payload, &dirs));
             }
@@ -319,12 +294,13 @@ fn restart_lines(vigil: &Vigil, provider: Provider, owner: &str) -> Vec<String> 
         .map(|hold| hold.spec.id.as_str())
         .collect::<Vec<_>>()
         .join(", ");
+    // tq-mutant M-1931 wrong-constant assumes=A-1931 killed-by=bounded_hold_scan_reports_incompleteness
+    // | let incomplete = "Vigil hold list incomplete; run vigil hold list.";
+    let incomplete = include_str!("hooks/copy/incomplete-holds.txt").trim_end();
     // tq-mutant M-1920 condition assumes=A-1920 killed-by=bounded_hold_scan_reports_incompleteness
     // | let mut lines = vec![if ids.is_empty() && false {
     let mut lines = vec![if ids.is_empty() && !complete {
-        include_str!("hooks/copy/incomplete-holds.txt")
-            .trim_end()
-            .into()
+        incomplete.into()
     } else if ids.is_empty() {
         include_str!("hooks/copy/no-hold.txt").trim_end().into()
     } else {
@@ -333,11 +309,7 @@ fn restart_lines(vigil: &Vigil, provider: Provider, owner: &str) -> Vec<String> 
             .replace("{ids}", &ids)
     }];
     if !complete && !ids.is_empty() {
-        lines.push(
-            include_str!("hooks/copy/incomplete-holds.txt")
-                .trim_end()
-                .into(),
-        );
+        lines.push(incomplete.into());
     }
     let quota = match provider {
         Provider::ClaudeCode => QuotaProvider::Claude,
