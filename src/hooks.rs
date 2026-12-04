@@ -180,8 +180,10 @@ pub fn run(
                 return Claim::Unavailable;
             };
             claim.last_seen = day;
-            // CLAIM(compaction-boundary): SessionStart(compact) confirms a
-            // restart. A position identifies duplicate deliveries for this session.
+            // CLAIM(restart-position): A compact SessionStart can claim delivery without
+            // a PreCompact write. A replay with the same transcript stamp is quiet
+            // [confirmed_restarts_deliver_each_transcript_position_once].
+            // ↳ CLAIM(restart-position)
             if event == Event::Restart
                 && let Some(position) = payload.restart_position()
             {
