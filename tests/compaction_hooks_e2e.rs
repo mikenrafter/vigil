@@ -1380,6 +1380,29 @@ fn restart_recovers_after_precompact_claim_contention() {
 }
 
 #[test]
+fn confirmed_restarts_deliver_each_transcript_position_once() {
+    // why: an obsolete PreCompact lock must not suppress the next confirmed restart.
+    // catches: M-1928 collapse separate transcript positions into one claim.
+    // catches: M-1929 deliver the same restart twice.
+    let rig = HookRig::new(CLAUDE);
+    let restart = rig.event("SessionStart", Some("compact"));
+    rig.hold(SESSION, "first-restart-hold");
+    assert!(rig.compact().contains("first-restart-hold"));
+    assert_eq!(json_output(&rig.hook(&restart)), json!({}));
+
+    let obsolete_lock = rig.sandbox.state_root().join("hook-compactions.json.lock");
+    OpenOptions::new().create(true).truncate(false).write(true)
+        .open(&obsolete_lock).unwrap();
+    let _lock = lock_file(&obsolete_lock);
+    assert!(rig.hook(&rig.event("PreCompact", None)).contains("Carry forward"));
+    append(&rig.transcript, json!({"type":"user", "isCompactSummary":true}));
+    rig.hold(SESSION, "second-restart-hold");
+    let context = for_event(&rig, &restart);
+    assert_eq!(context.contains("second-restart-hold"), true, "{context}");
+    assert_eq!(json_output(&rig.hook(&restart)), json!({}));
+}
+
+#[test]
 fn restart_keeps_independent_sections_when_claims_are_unavailable() {
     // why: a lock or I/O failure should leave the fresh hold, quota and skill context readable.
     // catches: M-1918 return only the fallback when claims are unavailable.
@@ -1451,6 +1474,7 @@ fn compact_summary_is_not_skill_evidence() {
 fn bounded_hold_scan_reports_incompleteness() {
     // why: a bounded directory scan cannot infer that the owner has no holds.
     // catches: M-1920 treat a capped scan as complete.
+    // catches: M-1931 suggest a subcommand the CLI does not accept.
     let rig = HookRig::new(CLAUDE);
     assert!(rig.compact().contains("create a Vigil hold"));
     let watches = rig.sandbox.state_root().join("watches");
@@ -1460,11 +1484,33 @@ fn bounded_hold_scan_reports_incompleteness() {
     }
     let context = rig.compact();
     assert_eq!(
-        context.contains("hold list incomplete; run vigil hold list"),
-        true,
-        "{context}"
+        context.lines().next(),
+        Some("Vigil hold list incomplete; run vigil list.")
     );
     assert_eq!(!context.contains("create a Vigil hold"), true, "{context}");
+}
+
+#[test]
+fn oversized_owned_hold_marks_the_restart_scan_incomplete() {
+    // why: a live hold created by the CLI can exceed the hook's per-file limit.
+    // catches: M-1930 drop a bounded read failure without marking the scan incomplete.
+    let rig = HookRig::new(CLAUDE);
+    let hold = "large-owned-hold";
+    let a = format!("a={}", "a".repeat(70_000));
+    let b = format!("b={}", "b".repeat(70_000));
+    rig.cli(SESSION, &[
+        "hold", "--id", hold, "--orchestrator", "false",
+        "--for", "none", "--label", "active", "--meta", &a, "--meta", &b,
+    ]);
+    let path = rig.sandbox.state_root().join("watches").join(format!("{hold}.json"));
+    assert!(fs::metadata(path).unwrap().len() > 128 * 1024);
+    let listed = rig.cli(SESSION, &["list"]);
+    assert!(listed.to_string().contains(hold));
+    let context = rig.compact();
+    assert_eq!(
+        context.lines().next(),
+        Some("Vigil hold list incomplete; run vigil list.")
+    );
 }
 
 #[test]
