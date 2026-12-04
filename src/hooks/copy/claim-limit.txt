@@ -1,0 +1,1 @@
+Vigil skipped hook notices because the session ledger could not store the claims.

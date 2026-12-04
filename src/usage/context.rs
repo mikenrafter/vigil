@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use super::session_burn::{codex_transcripts, record_time};
 use crate::{
     advisory_eval::{Advice, AdviceKind},
-    cache::{MAX_TRANSCRIPT_LINE_BYTES, TRANSCRIPT_TAIL_BYTES, Ttl, claude_context, find_session_transcript, read_tail},
+    cache::{MAX_TRANSCRIPT_LINE_BYTES, TRANSCRIPT_TAIL_BYTES, Ttl, claude_context, claude_context_size, find_session_transcript, read_tail},
     clock::{Clock, Timestamp},
     config::ContextSources,
     engine::Vigil,
@@ -83,6 +83,85 @@ impl Harness {
             Harness::Antigravity => "antigravity",
         }
     }
+}
+
+/// A hook keeps its own high-water mark without consuming keepalive's claims.
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HookBands {
+    notice: Option<u64>,
+    advice: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    duplicate_sightings: BTreeMap<String, u64>,
+}
+
+impl Vigil {
+    pub(crate) fn hook_thresholds(
+        &self, provider: crate::hooks::Provider, session: &str, path: &Path, bands: &mut HookBands,
+    ) -> Vec<Advice> {
+        use crate::hooks::Provider;
+        let source = match provider {
+            Provider::ClaudeCode => Source::Claude { path: path.into(), sidechain: false },
+            Provider::Codex => Source::Codex(path.into()),
+            Provider::Cursor => return Vec::new(),
+        };
+        let Ok(measured) = measure_hook(&source) else { return Vec::new() };
+        let Ok(overrides) = self.context_reader().context_overrides() else { return Vec::new() };
+        let tiers = tiers_of(&measured, &overrides);
+        let reading = Reading {
+            session_id: session.into(), label: session.into(), own: true,
+            run_refs: BTreeSet::new(), result: Ok(measured.clone()),
+        };
+        let now = self.clock.now();
+        let active = active_tiers(tiers, measured.tokens);
+        let mut output = Vec::new();
+        if let Some((_, tier)) = active.iter().find(|(key, _)| *key == ADVISE) {
+            // tq-mutant M-1908 wrong-constant assumes=A-1908 killed-by=prompt_and_tool_claim_each_band_and_skill_revision_once_then_rearm
+            // | let tier = CLAUDE_ADVISE_TOKENS;
+            let tier = *tier;
+            let band = if provider == Provider::ClaudeCode { measured.tokens.saturating_sub(tier) / 100_000 } else { 0 };
+            // tq-mutant M-1909 condition assumes=A-1909 killed-by=prompt_and_tool_claim_each_band_and_skill_revision_once_then_rearm
+            // | if true {
+            if bands.advice.is_none_or(|(last_tier, high)| last_tier != tier || band > high) {
+                bands.advice = Some((tier, band));
+                output.push(threshold_advice(&reading, &measured, ADVISE, tier, &overrides, now));
+            }
+        } else {
+            // tq-mutant M-1910 drop-effect assumes=A-1910 killed-by=prompt_and_tool_claim_each_band_and_skill_revision_once_then_rearm
+            // | let _ = &bands.advice;
+            bands.advice = None;
+            if let Some((_, tier)) = active.iter().find(|(key, _)| *key == NOTICE)
+                && bands.notice != Some(*tier)
+            {
+                output.push(threshold_advice(&reading, &measured, NOTICE, *tier, &overrides, now));
+            }
+        }
+        bands.notice = active.iter().find(|(key, _)| *key == NOTICE).map(|(_, tier)| *tier);
+        if !output.is_empty() {
+            self.count_hook_duplicates(session, bands, &output);
+        }
+        output
+    }
+    /// Count hooks that encounter an already-claimed keepalive crossing.
+    /// Atomic ledger replacement makes this a bounded observer of the
+    /// keepalive ledger. Neither delivery path consumes the other's claims.
+    fn count_hook_duplicates(&self, session: &str, bands: &mut HookBands, advice: &[Advice]) {
+        let mut bytes = Vec::new();
+        let Ok(file) = std::fs::File::open(self.store.root().join(CROSSINGS_FILE)) else { return };
+        if file.take(MAX_CROSSINGS_BYTES + 1).read_to_end(&mut bytes).is_err()
+            || bytes.len() as u64 > MAX_CROSSINGS_BYTES
+        {
+            return;
+        }
+        let Ok(keepalive) = serde_json::from_slice::<BTreeMap<String, SessionState>>(&bytes) else { return };
+        let Some(previous) = keepalive.get(session) else { return };
+        for entry in advice {
+            if let Some((_, tier)) = entry.id.rsplit_once(':') && previous.above.contains(tier) {
+                let count = bands.duplicate_sightings.entry(tier.to_owned()).or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+
 }
 
 /// Where a session's context is read from.
@@ -743,6 +822,13 @@ fn config_advice(error: &str, now: Timestamp) -> Advice {
 }
 
 /// The context of one source, or `context unknown (<reason>)`.
+fn measure_hook(source: &Source) -> Result<Measured, String> {
+    let Source::Claude { path, sidechain } = source else { return measure(source) };
+    let tail = read_tail(path, TRANSCRIPT_TAIL_BYTES).map_err(|error| format!("context unknown ({error})"))?;
+    let context = claude_context_size(&tail, *sidechain).ok_or_else(|| UNRECOGNISED.to_owned())?;
+    Ok(Measured { harness: Harness::Claude, tokens: context.tokens, model: context.model, window: None, cache_ttl_s: None, written_at: None })
+}
+
 fn measure(source: &Source) -> Result<Measured, String> {
     let unreadable = |error: &dyn std::fmt::Display| format!("context unknown ({error})");
     match source {

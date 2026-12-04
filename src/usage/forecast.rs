@@ -610,6 +610,42 @@ impl Vigil {
         self.verdicts(&self.usage_snapshot(), &items, &candidates, now).into_iter().map(|call| call.advice).collect()
     }
 
+    /// Compact restart reports quota and owned dispatches from one stored read.
+    pub(crate) fn hook_usage_lines(
+        &self, provider: Provider, watches: &[WatchFile], owned: &[&WatchFile],
+    ) -> Vec<String> {
+        let now = self.clock.now();
+        let usage = self.usage_snapshot();
+        // tq-mutant M-1906 wrong-argument assumes=A-1906 replaces=2 killed-by=restart_reports_expired_usage_as_unknown_even_with_a_live_timed_run
+        // | let rows: Vec<_> = self.usage_rows_from(&usage, Timestamp(now.0 - chrono::TimeDelta::hours(2))).into_iter()
+        // |     .filter(|row| row.provider == Some(provider)).collect();
+        let rows: Vec<_> = self.usage_rows_from(&usage, now).into_iter()
+            .filter(|row| row.provider == Some(provider)).collect();
+        // tq-mutant M-1904 wrong-argument assumes=A-1904 replaces=1 killed-by=restart_reads_fresh_owned_holds_and_quota_before_skill_rereads
+        // | let mut rows = rows;
+        // | for row in &mut rows {
+        // |     if let (Some(id), Some(window)) = (&row.account, &row.window) {
+        // |         if let Some(sample) = usage.history(Account { provider, id }, window, 2).first() {
+        // |             row.reading = Reading::Known(*sample);
+        // |         }
+        // |     }
+        // | }
+        // | let mut lines = Self::quota_lines(&rows);
+        let mut lines = Self::quota_lines(&rows);
+        if lines.is_empty() {
+            lines.push(format!("{}: unknown", super::report::provider_name(Some(provider))));
+        }
+        let items = open_items(watches, now);
+        let candidates: Vec<_> = items.iter()
+            .filter(|item| owned.iter().any(|hold| hold.spec.id.as_str() == item.watch))
+            .collect();
+        // tq-mutant M-1907 drop-effect assumes=A-1907 replaces=2 killed-by=restart_reads_fresh_owned_holds_and_quota_before_skill_rereads
+        // | let _ = candidates;
+        lines.extend(self.verdicts(&usage, &items, &candidates, now).into_iter()
+            .map(|call| call.advice.message));
+        lines
+    }
+
     /// CLAIM(verdict-transition): keepalive announces a covered item's
     /// verdict on a window only when it differs from the verdict last
     /// announced for that item and window, across processes; a changed burn

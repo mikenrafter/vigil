@@ -1550,6 +1550,7 @@ dependencies = [
  "chrono-tz",
  "clap",
  "glob",
+ "memchr",
  "regex",
  "reqwest",
  "rmcp",

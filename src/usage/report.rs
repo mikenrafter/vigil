@@ -60,7 +60,7 @@ fn window_label(window: Option<&Window>) -> String {
     }
 }
 
-fn provider_name(provider: Option<Provider>) -> &'static str {
+pub(super) fn provider_name(provider: Option<Provider>) -> &'static str {
     match provider {
         Some(Provider::Claude) => "claude",
         Some(Provider::Codex) => "codex",
@@ -172,11 +172,15 @@ impl Vigil {
         report
     }
 
+    pub(super) fn quota_lines(rows: &[UsageRow]) -> Vec<String> {
+        rows.iter().map(|row| format!("{}: {}", subject(row), status(row))).collect()
+    }
+
     /// `vigil usage`: one `provider account window: status` line per row,
     /// then, while a hold is live, one `context <session>` line per session
     /// and one line per context advice.
     pub fn usage_lines(&self) -> Vec<String> {
-        let mut lines: Vec<String> = self.usage_rows().iter().map(|row| format!("{}: {}", subject(row), status(row))).collect();
+        let mut lines = Self::quota_lines(&self.usage_rows());
         if let Some((rows, advice)) = self.context_snapshot() {
             for row in rows {
                 let session = row["session_id"].as_str().unwrap_or_default();

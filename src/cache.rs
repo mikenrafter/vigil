@@ -351,6 +351,15 @@ pub struct ClaudeContext {
 /// `sidechain`: the tail is a subagent's own transcript. `None`: no assistant
 /// turn with usage, an unrecognised transcript.
 pub fn claude_context(tail: &[u8], sidechain: bool) -> Option<ClaudeContext> {
+    read_claude_context(tail, sidechain, true)
+}
+
+/// The hook needs the latest input size without searching for a cache write.
+pub(crate) fn claude_context_size(tail: &[u8], sidechain: bool) -> Option<ClaudeContext> {
+    read_claude_context(tail, sidechain, false)
+}
+
+fn read_claude_context(tail: &[u8], sidechain: bool, include_cache: bool) -> Option<ClaudeContext> {
     let mut latest: Option<ClaudeContext> = None;
     for record in records_newest_first(tail) {
         if latest.is_none() {
@@ -364,6 +373,9 @@ pub fn claude_context(tail: &[u8], sidechain: bool) -> Option<ClaudeContext> {
             let tokens = input.saturating_add(usage.cache_read_input_tokens);
             let tokens = tokens.saturating_add(usage.cache_creation_input_tokens);
             latest = Some(ClaudeContext { tokens, model: message.model.clone(), cache_write: None });
+            if !include_cache {
+                break;
+            }
         }
         let Some(found) = latest.as_mut() else { continue };
         // ↳ CLAIM(context-claude-input)

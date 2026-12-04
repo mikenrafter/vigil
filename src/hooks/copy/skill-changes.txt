@@ -1,0 +1,1 @@
+Skills you loaded earlier changed on disk. Reread the changed files before relying on them. Changes marked as awaiting installation apply once installed, or sooner if the owner requested the new behavior.

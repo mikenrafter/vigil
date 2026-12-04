@@ -1,0 +1,1 @@
+Carry forward the current goal, exact next action, unresolved decisions and blockers. Include paths to the plan and work records, open run or hold IDs, and the skills and references in use. Treat IDs as pointers to check on resume. Leave quota, forecasts, cache and context totals, countdowns, and liveness for Vigil to read after compaction.

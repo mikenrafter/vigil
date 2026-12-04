@@ -1,0 +1,2 @@
+Live holds for this session: {ids}
+If work is in flight, run `vigil keepalive --session` in the background this turn and restart it on each return while work remains. If the hold has ended and work remains, create a new hold this turn.

@@ -1,0 +1,1 @@
+Choose the next phase boundary for compaction. Record decisions and open questions in the plan or ledger first. Running subagents and peers can keep working during compaction.

@@ -33,6 +33,7 @@ pub mod inputs;
 pub mod items;
 pub mod log;
 mod item_ledger;
+pub mod hooks;
 pub mod judge;
 pub mod meter;
 pub mod orchestrator;

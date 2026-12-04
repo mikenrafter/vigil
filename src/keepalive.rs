@@ -875,11 +875,24 @@ impl crate::engine::Vigil {
     fn session_hold_ids(&self) -> Result<Vec<WatchId>, VigilError> {
         let session = self.session_key.as_deref().filter(|key| !key.trim().is_empty())
             .ok_or_else(|| VigilError::WaitScope("session wait needs a session identity (CLAUDE_CODE_SESSION_ID, CODEX_SESSION_ID or T3CODE_THREAD_ID); otherwise pass a hold id".into()))?;
-        let ids: Vec<_> = self.store.list()?.into_iter()
-            .filter(|watch| matches!(watch.spec.fire, FireRule::Hold) && watch.owner_session.as_deref() == Some(session))
-            .filter(|watch| !watch.status.is_finished() || !watch.session_returned)
-            .map(|watch| watch.spec.id).collect();
-        Ok(ids)
+        Ok(self.session_holds(session, self.store.list()?.iter(), false)
+            .map(|watch| watch.spec.id.clone()).collect())
+    }
+
+    /// Hook restarts share the session ownership check, with a live-only view.
+    pub(crate) fn session_holds<'a>(
+        &self, session: &'a str, watches: impl Iterator<Item = &'a WatchFile>, live_only: bool,
+    ) -> impl Iterator<Item = &'a WatchFile> {
+        let now = self.clock.now();
+        watches.filter(move |watch| {
+            matches!(watch.spec.fire, FireRule::Hold)
+                && watch.owner_session.as_deref() == Some(session)
+                && if live_only {
+                    !watch.status.is_finished() && watch.deadline_at > now
+                } else {
+                    !watch.status.is_finished() || !watch.session_returned
+                }
+        })
     }
 
     /// The watches a call covers. With an id: that watch (`NotFound` if it

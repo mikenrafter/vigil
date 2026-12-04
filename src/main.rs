@@ -30,6 +30,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Process one client hook payload using local session state.
+    Hook {
+        #[arg(long)]
+        provider: vigil::hooks::Provider,
+    },
     /// Project reminders, delivered only inside vigil calls.
     Remind { #[command(subcommand)] command: RemindCommand },
     /// One-time announcements delivered once per session.
@@ -324,6 +329,14 @@ fn main() {
         return;
     }
     let cli = Cli::parse();
+    if let Command::Hook { provider } = cli.command {
+        use std::io::Write as _;
+        let text = vigil::hooks::run(
+            provider, cli.root, std::io::stdin().lock(), |name| std::env::var(name).ok(),
+        );
+        let _ = std::io::stdout().write_all(text.as_bytes());
+        return;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("cannot start the async runtime");
     let code = runtime.block_on(async_main(cli));
     // C9: shutting the runtime down drops every task that is still running,
@@ -445,6 +458,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         let _ = vigil.prune_async().await;
     }
     match cli.command {
+        Command::Hook { .. } => unreachable!("hook runs before the async runtime"),
         Command::Create { json } => {
             let raw = match json {
                 Some(raw) => raw,

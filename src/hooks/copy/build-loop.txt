@@ -1,0 +1,1 @@
+REREAD build-loop §2 and §10 in {path}, the reference for your current phase, and the vigil skill before continuing. Use `vigil keepalive --session --orchestrator` in the background for the orchestrator session. Add each delegated run as a hold item and mark it done when its completion arrives.

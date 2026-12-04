@@ -1,0 +1,1 @@
+Vigil could not reload session state. Run vigil usage, check your live holds, and reread the skills you still need before continuing.

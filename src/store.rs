@@ -818,6 +818,25 @@ impl Store {
         Ok(watches)
     }
 
+    /// Bound both enumeration and file reads for a synchronous hook.
+    pub(crate) fn hook_watches(&self) -> Vec<WatchFile> {
+        use std::io::Read as _;
+        let Ok(entries) = std::fs::read_dir(self.watches_dir()) else { return Vec::new() };
+        let mut watches: Vec<WatchFile> = entries.take(256).filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .filter_map(|entry| {
+                if !entry.file_type().ok()?.is_file() {
+                    return None;
+                }
+                let mut file = File::open(entry.path()).ok()?.take(128 * 1024 + 1);
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).ok()?;
+                (bytes.len() <= 128 * 1024).then(|| serde_json::from_slice(&bytes).ok()).flatten()
+            }).collect();
+        watches.sort_unstable_by(|a, b| a.spec.id.cmp(&b.spec.id));
+        watches
+    }
+
     /// Open (creating on demand) a lock file, once, with no rescue. Opening an
     /// existing file needs no disk space and is not a write attempt for the
     /// seam; creating one is (`WriteKind::Lock`).

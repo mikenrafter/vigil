@@ -1,0 +1,1 @@
+If work is still in flight, create a Vigil hold and run keepalive in the background this turn. Use the manual-keepalive skill if Vigil is unavailable.
