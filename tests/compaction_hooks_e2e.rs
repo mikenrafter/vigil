@@ -1419,6 +1419,7 @@ fn unrelated_transcript_append_does_not_reopen_a_restart_claim() {
     // why: a normal turn may be written before the same compact hook is replayed.
     // proves: CLAIM(restart-position)
     // catches: M-1934 use the current transcript length as the compact record offset.
+    // catches: M-1929 skip restart deduplication.
     let rig = HookRig::new(CLAUDE);
     rig.hold(SESSION, "one-compaction-hold");
     assert!(rig.compact().contains("one-compaction-hold"));
@@ -1431,6 +1432,7 @@ fn unrelated_transcript_append_does_not_reopen_a_restart_claim() {
 #[test]
 fn restart_without_a_compact_record_delivers_current_context_on_replay() {
     // why: a compact SessionStart can arrive before its transcript record is available.
+    // catches: M-1935 claim the current transcript length when evidence is missing.
     let rig = HookRig::new(CLAUDE);
     rig.turn(12_000);
     let restart = rig.event("SessionStart", Some("compact"));
@@ -1710,6 +1712,7 @@ fn opted_out_workq_prompt_does_not_start_the_helper() {
 #[test]
 fn staged_claude_hooks_leave_workq_to_the_legacy_hook() {
     // why: both staged registrations run the legacy Workq hook alongside Vigil.
+    // catches: M-1936 ignore the staging flag and call the Workq helper.
     let rig = HookRig::new(CLAUDE);
     ready_queue(&rig, true);
     let helper = rig.binaries.join("workq");

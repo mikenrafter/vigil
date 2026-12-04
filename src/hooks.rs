@@ -187,7 +187,7 @@ pub fn run(
             if event == Event::Restart
                 && let Some(record) = payload.restart_record(provider)
             {
-                // tq-mutant M-1929 condition assumes=A-1929 killed-by=confirmed_restarts_deliver_each_transcript_position_once
+                // tq-mutant M-1929 condition assumes=A-1929 killed-by=confirmed_restarts_deliver_each_transcript_position_once,unrelated_transcript_append_does_not_reopen_a_restart_claim
                 // | if false {
                 if claim.restart_record.as_ref() == Some(&record) {
                     return Claim::Duplicate;
@@ -255,6 +255,8 @@ pub fn run(
         restart.append(&mut lines);
         lines = restart;
     }
+    // tq-mutant M-1936 condition assumes=A-1936 killed-by=staged_claude_hooks_leave_workq_to_the_legacy_hook
+    // | if provider == Provider::ClaudeCode {
     if provider == Provider::ClaudeCode && lookup("VIGIL_HOOK_WORKQ").as_deref() != Some("0") {
         lines.extend(workq::context(&payload, event, thread.as_deref(), &env));
     }

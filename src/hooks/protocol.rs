@@ -90,7 +90,7 @@ impl Payload {
         let stat = file.metadata().ok()?;
         let tail = read_tail_from(&mut file, TRANSCRIPT_TAIL_BYTES).ok()?;
         let mut end = file.stream_position().ok()?;
-        let offset = tail.rsplit(|&byte| byte == b'\n').find_map(|line| {
+        let record_offset = tail.rsplit(|&byte| byte == b'\n').find_map(|line| {
             let start = end - line.len() as u64;
             end = start.saturating_sub(1);
             let row: Value = serde_json::from_slice(line).ok()?;
@@ -102,7 +102,10 @@ impl Payload {
             // tq-mutant M-1934 wrong-argument assumes=A-1934 killed-by=unrelated_transcript_append_does_not_reopen_a_restart_claim
             // | compact.then_some(stat.len())
             compact.then_some(start)
-        })?;
+        });
+        // tq-mutant M-1935 wrong-fallback assumes=A-1935 killed-by=restart_without_a_compact_record_delivers_current_context_on_replay
+        // | let offset = record_offset.unwrap_or(stat.len());
+        let offset = record_offset?;
         Some(RestartRecord {
             device: stat.dev(),
             inode: stat.ino(),
