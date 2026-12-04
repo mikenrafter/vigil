@@ -106,8 +106,6 @@ pub fn run(
     let Ok(payload) = serde_json::from_slice::<Payload>(&bytes) else {
         return "{}".into();
     };
-    // tq-mutant M-1900 wrong-argument assumes=A-1900 killed-by=claude_replays_summary_restart_and_model_visible_postcompact_diagnostic
-    // | let event = if payload.hook_event_name == "PostCompact" { Some(Event::Restart) } else { payload.event().filter(|event| *event != Event::Restart) };
     // tq-mutant M-1925 wrong-argument assumes=A-1925 killed-by=codex_replays_postcompact_before_restart_and_has_no_plain_summary_carrier
     // | let event = if provider == Provider::Codex && payload.hook_event_name == "PostCompact" { Some(Event::Restart) } else { payload.event() };
     let event = payload.event();
@@ -146,7 +144,7 @@ pub fn run(
     let home = lookup("HOME").map(PathBuf::from);
     let thread = lookup("T3CODE_THREAD_ID").filter(|id| !id.is_empty());
     let owner = session_owner(provider, session, &lookup);
-    // tq-mutant M-1912 wrong-fallback assumes=A-1912 replaces=1 killed-by=eligible_prompt_tool_and_restart_never_probe_even_during_setup
+    // tq-mutant M-1912 wrong-fallback assumes=A-1912 replaces=1 killed-by=eligible_prompt_tool_and_restart_never_probe_even_during_setup,installed_prompt_and_tool_launcher_p95_is_under_fifty_ms
     // | let _ = std::process::Command::new("claude").output();
     // | let config = Config::from_lookup(&lookup);
     let config = Config::from_lookup(&lookup);

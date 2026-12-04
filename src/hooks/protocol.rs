@@ -59,6 +59,8 @@ impl Payload {
     pub fn event(&self) -> Option<Event> {
         match (self.hook_event_name.as_str(), self.source.as_deref()) {
             ("PreCompact", _) => Some(Event::PreCompact),
+            // tq-mutant M-1900 wrong-argument assumes=A-1900 killed-by=claude_replays_summary_restart_and_model_visible_postcompact_diagnostic
+            // | ("PostCompact", _) => Some(Event::Restart),
             ("SessionStart", Some("compact")) => Some(Event::Restart),
             ("UserPromptSubmit", _) => Some(Event::Prompt),
             ("PostToolUse", _) => Some(Event::Tool),

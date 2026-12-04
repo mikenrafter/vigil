@@ -1034,7 +1034,7 @@ fn workq_owner_capture_preserves_existing_order_and_utf8_compact_budget() {
 fn installed_prompt_and_tool_launcher_p95_is_under_fifty_ms() {
     // why: every turn and tool call pays the full launcher cost, including lock contention.
     // proves: CLAIM(hook-latency-budget)
-    // catches: bypass the work measured by the enabled and contended prompt cohorts.
+    // catches: M-1912 attempt a provider probe in the full launcher path.
     // reaches: when the fixture loads eight skills and both queue states run with free and held locks, then each 100-call p95 stays below 50 ms.
     let control = HookRig::new(CLAUDE);
     for_event(&control, &control.event("UserPromptSubmit", None));

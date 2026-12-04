@@ -100,7 +100,7 @@ pub(super) fn context(
     {
         return None;
     }
-    // tq-mutant M-1923 skip-branch assumes=A-1923 killed-by=contended_workq_capture_is_drained_before_the_next_prompt
+    // tq-mutant M-1923 skip-branch assumes=A-1923 replaces=1 killed-by=contended_workq_capture_is_drained_before_the_next_prompt
     // | if has_queue && std::fs::File::open(&events).ok()?.try_lock_shared().is_err() { return None; }
     // | let request = match operation {
     let request = match operation {
