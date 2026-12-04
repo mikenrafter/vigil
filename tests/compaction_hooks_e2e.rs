@@ -1267,3 +1267,170 @@ fn cursor_native_precompact_fails_open_without_claiming_restart_context() {
         json!({"hook_event_name": "preCompact", "conversation_id": SESSION, "trigger": "manual"});
     assert_eq!(json_output(&rig.hook(&native)), json!({}));
 }
+
+fn lock_file(path: &Path) -> File {
+    let file = File::options().read(true).write(true).open(path).unwrap();
+    file.lock().unwrap();
+    file
+}
+
+#[test]
+fn restart_recovers_after_precompact_claim_contention() {
+    // why: the next compact boundary can arrive while a prompt owns the claims ledger.
+    // catches: M-1917 lose the PreCompact generation when the claims ledger is busy.
+    let rig = HookRig::new(CLAUDE);
+    rig.hold(SESSION, "next-compaction-hold");
+    assert!(rig.compact().contains("next-compaction-hold"));
+    let restart = rig.event("SessionStart", Some("compact"));
+    assert_eq!(json_output(&rig.hook(&restart)), json!({}));
+
+    let lock = lock_file(&rig.sandbox.state_root().join("hook-claims.json.lock"));
+    assert!(rig.hook(&rig.event("PreCompact", None)).contains("Carry forward"));
+    drop(lock);
+    assert!(for_event(&rig, &restart).contains("next-compaction-hold"));
+    assert_eq!(json_output(&rig.hook(&restart)), json!({}));
+}
+
+#[test]
+fn restart_keeps_independent_sections_when_claims_are_unavailable() {
+    // why: a lock or I/O failure should leave the fresh hold, quota and skill context readable.
+    // catches: M-1918 return only the fallback when claims are unavailable.
+    let rig = HookRig::new(CLAUDE);
+    rig.hold(SESSION, "independent-hold");
+    rig.usage("claude", 87, 0, 9600);
+    let skill = rig.skill("build-loop");
+    rig.hook(&rig.event("PreCompact", None));
+    let restart = rig.event("SessionStart", Some("compact"));
+    let path = rig.sandbox.state_root().join("hook-claims.json.lock");
+    let lock = lock_file(&path);
+    let busy = for_event(&rig, &restart);
+    drop(lock);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let broken = for_event(&rig, &restart);
+    for context in [busy, broken] {
+        ordered(&context, &["independent-hold", "13% left", skill.to_str().unwrap()]);
+    }
+}
+
+#[test]
+fn compact_summary_is_not_skill_evidence() {
+    // why: summary prose can mention directories without a corresponding load.
+    // catches: M-1919 scan a compact summary as though it were a normal skill load.
+    let rig = HookRig::new(CLAUDE);
+    let real = rig.skill("read-fixture");
+    let skill_dir = real.parent().unwrap().parent().unwrap();
+    write(&skill_dir.join("build-loop/SKILL.md"), "# Mentioned only");
+    write(&skill_dir.join("skill-fixture/SKILL.md"), "# Loaded by Skill");
+    write(&skill_dir.join("bash-fixture/SKILL.md"), "# Loaded by Bash");
+    append(&rig.transcript, json!({"type":"user","message":{"content":
+        format!("Base directory for this skill: {}", skill_dir.join("skill-fixture").display())}}));
+    append(&rig.transcript, json!({"type":"assistant","message":{"content":[{
+        "type":"tool_use","name":"Bash","input":{"command":
+            format!("cat {}", skill_dir.join("bash-fixture/SKILL.md").display())}
+    }]}}));
+    rig.hook(&rig.event("PreCompact", None));
+    append(&rig.transcript, json!({"type":"user","isCompactSummary":true,"message":{"content":
+        format!("Base directory for this skill: {}", skill_dir.join("build-loop").display())}}));
+    let context = for_event(&rig, &rig.event("SessionStart", Some("compact")));
+    ordered(&context, &["bash-fixture/SKILL.md", "read-fixture/SKILL.md", "skill-fixture/SKILL.md"]);
+    assert!(!context.contains("build-loop/SKILL.md"), "{context}");
+}
+
+#[test]
+fn bounded_hold_scan_reports_incompleteness() {
+    // why: a bounded directory scan cannot infer that the owner has no holds.
+    // catches: M-1920 treat a capped scan as complete.
+    let rig = HookRig::new(CLAUDE);
+    assert!(rig.compact().contains("create a Vigil hold"));
+    let watches = rig.sandbox.state_root().join("watches");
+    fs::create_dir_all(&watches).unwrap();
+    for index in 0..257 {
+        File::create(watches.join(format!("{index}.tmp"))).unwrap();
+    }
+    let context = rig.compact();
+    assert!(context.contains("hold list incomplete; run vigil hold list"), "{context}");
+    assert!(!context.contains("create a Vigil hold"), "{context}");
+}
+
+#[test]
+fn unknown_codex_window_preserves_advice_claim() {
+    // why: a missing context window does not establish a measured threshold drop.
+    // catches: M-1921 clear advice claims on an unknown window.
+    let rig = HookRig::new(CODEX);
+    let measure = |window, tokens| {
+        let mut info = json!({"last_token_usage":{"total_tokens":tokens}});
+        if let Some(window) = window {
+            info["model_context_window"] = json!(window);
+        }
+        write(&rig.transcript, &format!("{}\n", json!({"type":"event_msg","payload":{
+            "type":"token_count","info":info
+        }})));
+        for_event(&rig, &rig.event("UserPromptSubmit", None))
+    };
+    assert!(measure(Some(100_000), 90_000).contains("compact or hand off"));
+    assert_eq!(measure(None::<u64>, 90_000), "");
+    assert_eq!(measure(Some(100_000), 90_000), "");
+    assert_eq!(measure(Some(100_000), 50_000), "");
+    assert!(measure(Some(100_000), 90_000).contains("compact or hand off"));
+}
+
+#[test]
+fn cursor_precompact_launcher_uses_user_message_on_child_failure() {
+    // why: Cursor has a documented user_message carrier on this slot.
+    // catches: M-1922 omit the fallback when the configured executable is absent.
+    let payload = json!({"hook_event_name":"preCompact","conversation_id":SESSION,"trigger":"manual"});
+    let rig = HookRig::new(CLAUDE);
+    let launch = |program: &Path| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vigil-hook-launcher"));
+        rig.configure(&mut command, SESSION);
+        command.args(["--provider", "cursor", "--slot", "pre-compact", "--vigil"]);
+        command.arg(program);
+        let output = common::finish_within(start(command, &payload.to_string()), HOOK_TEST_TIMEOUT);
+        json_output(&successful_stdout(output, &payload))
+    };
+    assert_eq!(launch(&rig.binaries.join("vigil")), json!({}));
+    assert_eq!(launch(&rig.binaries.join("missing")), json!({"user_message": FALLBACK}));
+}
+
+#[test]
+#[ignore = "requires the installed Workq data command"]
+fn contended_workq_capture_is_drained_before_the_next_prompt() {
+    // why: the CLI and hook share the allocator even when the first prompt must wait.
+    // catches: M-1923 skip the helper on lock contention.
+    let rig = HookRig::new(CLAUDE);
+    ready_queue(&rig, true);
+    let lock = lock_file(&rig.queue().join("events.jsonl"));
+    let mut prompt = rig.event("UserPromptSubmit", None);
+    prompt["prompt"] = json!("First owner request during contention");
+    rig.hook(&prompt);
+    drop(lock);
+    prompt["prompt"] = json!("Second owner request after contention");
+    rig.hook(&prompt);
+    let rows: Vec<Value> = fs::read_to_string(rig.queue().join("inbox.jsonl"))
+        .unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let captures: Vec<_> = rows.iter().map(|row| (row["m"].as_str().unwrap(), row["text"].as_str().unwrap())).collect();
+    assert_eq!(captures, [("m1", "First owner request during contention"),
+                          ("m2", "Second owner request after contention")]);
+}
+
+#[test]
+#[ignore = "requires the installed Workq data command"]
+fn workq_refuses_a_capture_that_would_cross_the_cap() {
+    // why: the input is valid and the existing queue is still within its 2 MiB read cap.
+    // catches: M-1924 silently discard the cap notice.
+    let rig = HookRig::new(CLAUDE);
+    ready_queue(&rig, true);
+    let inbox = rig.queue().join("inbox.jsonl");
+    let mut prompt = rig.event("UserPromptSubmit", None);
+    prompt["prompt"] = json!("Warm control");
+    assert!(for_event(&rig, &prompt).contains("m1"));
+    let limit = 2 * 1024 * 1024;
+    let remaining = limit - fs::metadata(rig.queue().join("events.jsonl")).unwrap().len();
+    let prefix = r#"{"m":"m1","t":0,"text":""#;
+    fs::write(&inbox, format!("{prefix}{}\"}}\n", "x".repeat(remaining as usize - prefix.len() - 32))).unwrap();
+    let before = fs::metadata(&inbox).unwrap().len();
+    prompt["prompt"] = json!("would exceed the queue cap ".repeat(8));
+    assert_eq!(for_event(&rig, &prompt), "Workq capture is off until the queue shrinks.");
+    assert_eq!(fs::metadata(inbox).unwrap().len(), before);
+}
