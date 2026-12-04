@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::MetadataExt, path::PathBuf};
+use crate::{
+    cache::{TRANSCRIPT_TAIL_BYTES, read_tail_from},
+    meter::MeteredFile,
+};
+use std::{fs, io::Seek, os::unix::fs::MetadataExt, path::PathBuf};
 
 pub const INPUT_LIMIT: u64 = 4 * 1024 * 1024;
 pub const OUTPUT_LIMIT: u64 = 128 * 1024;
@@ -43,11 +47,10 @@ impl Event {
 }
 
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
-pub(super) struct RestartPosition {
+pub(super) struct RestartRecord {
     device: u64,
     inode: u64,
     offset: u64,
-    modified: (i64, i64),
 }
 
 #[derive(Deserialize)]
@@ -76,19 +79,36 @@ impl Payload {
         }
     }
 
-    /// The native SessionStart payload names a transcript. Its file identity,
-    /// byte position and modification time also distinguish in-place rewrites.
-    /// An unavailable position leaves the restart eligible to deliver fresh state.
-    pub(super) fn restart_position(&self) -> Option<RestartPosition> {
-        let stat = fs::metadata(self.transcript_path.as_deref()?).ok()?;
-        stat.is_file().then(|| RestartPosition {
+    /// Locate the latest compact record in the bounded transcript tail.
+    /// Missing evidence leaves the restart eligible to deliver fresh state.
+    pub(super) fn restart_record(&self, provider: Provider) -> Option<RestartRecord> {
+        let path = self.transcript_path.as_deref()?;
+        if !fs::metadata(path).ok()?.is_file() {
+            return None;
+        }
+        let mut file = MeteredFile::open(path).ok()?;
+        let stat = file.metadata().ok()?;
+        let tail = read_tail_from(&mut file, TRANSCRIPT_TAIL_BYTES).ok()?;
+        let mut end = file.stream_position().ok()?;
+        let offset = tail.rsplit(|&byte| byte == b'\n').find_map(|line| {
+            let start = end - line.len() as u64;
+            end = start.saturating_sub(1);
+            let row: Value = serde_json::from_slice(line).ok()?;
+            let compact = match provider {
+                Provider::ClaudeCode => row["isCompactSummary"] == true,
+                Provider::Codex => row["type"] == "compacted",
+                Provider::Cursor => false,
+            };
+            // tq-mutant M-1934 wrong-argument assumes=A-1934 killed-by=unrelated_transcript_append_does_not_reopen_a_restart_claim
+            // | compact.then_some(stat.len())
+            compact.then_some(start)
+        })?;
+        Some(RestartRecord {
             device: stat.dev(),
             inode: stat.ino(),
             // tq-mutant M-1928 wrong-constant assumes=A-1928 killed-by=confirmed_restarts_deliver_each_transcript_position_once,restart_recovers_after_precompact_claim_contention
             // | offset: 0,
-            // | modified: (0, 0),
-            offset: stat.len(),
-            modified: (stat.mtime(), stat.mtime_nsec()),
+            offset,
         })
     }
 

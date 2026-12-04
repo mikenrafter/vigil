@@ -7,7 +7,7 @@ mod workq;
 
 pub use launch::{Slot, launch};
 pub use protocol::Provider;
-use protocol::{Event, FALLBACK, INPUT_LIMIT, Payload, RestartPosition, context_output};
+use protocol::{Event, FALLBACK, INPUT_LIMIT, Payload, RestartRecord, context_output};
 
 use crate::{
     Config, SystemClock, Vigil,
@@ -35,7 +35,7 @@ const RESUME_DAYS: i64 = 30;
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Claims {
     last_seen: i64,
-    restart_position: Option<RestartPosition>,
+    restart_record: Option<RestartRecord>,
     bands: HookBands,
     skills: skills::History,
 }
@@ -181,18 +181,18 @@ pub fn run(
             };
             claim.last_seen = day;
             // CLAIM(restart-position): A compact SessionStart can claim delivery without
-            // a PreCompact write. A replay with the same transcript stamp is quiet
-            // [confirmed_restarts_deliver_each_transcript_position_once].
+            // a PreCompact write. Replaying the latest compact record is quiet after
+            // ordinary turns [unrelated_transcript_append_does_not_reopen_a_restart_claim].
             // ↳ CLAIM(restart-position)
             if event == Event::Restart
-                && let Some(position) = payload.restart_position()
+                && let Some(record) = payload.restart_record(provider)
             {
                 // tq-mutant M-1929 condition assumes=A-1929 killed-by=confirmed_restarts_deliver_each_transcript_position_once
                 // | if false {
-                if claim.restart_position.as_ref() == Some(&position) {
+                if claim.restart_record.as_ref() == Some(&record) {
                     return Claim::Duplicate;
                 }
-                claim.restart_position = Some(position);
+                claim.restart_record = Some(record);
             }
 
             // Read the transcript and skill files inside the ledger transaction
@@ -255,7 +255,7 @@ pub fn run(
         restart.append(&mut lines);
         lines = restart;
     }
-    if provider == Provider::ClaudeCode {
+    if provider == Provider::ClaudeCode && lookup("VIGIL_HOOK_WORKQ").as_deref() != Some("0") {
         lines.extend(workq::context(&payload, event, thread.as_deref(), &env));
     }
     context_output(event, &lines.join("\n"))

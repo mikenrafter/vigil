@@ -493,12 +493,14 @@ fn codex_replays_postcompact_before_restart_and_has_no_plain_summary_carrier() {
     );
     assert!(!rows.to_string().contains("S8-SENTINEL-15"));
 
+    append(&rig.transcript, json!({"type":"compacted", "payload":{}}));
     let outputs: Vec<_> = trace.iter().map(|row| rig.hook(row)).collect();
     assert_eq!(json_output(&outputs[3]), json!({}));
     assert_eq!(json_output(&outputs[4]), json!({}));
     let restart = hook_context(&outputs[5], "SessionStart");
     assert_eq!(restart.contains("codex-live"), true, "{restart}");
     assert!(!hook_context(&outputs[0], "SessionStart").contains("codex-live"));
+    assert_eq!(json_output(&rig.hook(&trace[5])), json!({}));
 }
 
 #[test]
@@ -518,6 +520,7 @@ fn hook_claims_use_native_identity_and_reject_missing_identity() {
     assert_eq!(json_output(&rig.hook(&missing)), json!({}));
     assert_eq!(common::list_files(&rig.sandbox.state_root()), before);
     rig.hook(&pre);
+    append(&rig.transcript, json!({"type":"user", "isCompactSummary":true}));
     let first = hook_context(&rig.hook(&restart), "SessionStart");
     assert_eq!(
         first.contains("hold-native-one") && !first.contains("hold-native-two"),

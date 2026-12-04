@@ -135,6 +135,10 @@ impl MeteredFile {
         note_open(path);
         Ok(MeteredFile { file, path: path.to_path_buf(), position: 0 })
     }
+
+    pub(crate) fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        self.file.metadata()
+    }
 }
 
 impl Read for MeteredFile {
