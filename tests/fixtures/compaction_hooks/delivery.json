@@ -1,0 +1,137 @@
+{
+  "claude": {
+    "version": "2.1.330",
+    "mode": "print stream-json",
+    "model": "claude-haiku-5-5",
+    "compact_summary_markers": [
+      "S8-SENTINEL-1",
+      "S8-SENTINEL-3",
+      "S8-SENTINEL-4",
+      "S8-SENTINEL-5",
+      "S8-SENTINEL-7"
+    ],
+    "persisted_request_message_markers": [
+      {
+        "phase": "before_compact",
+        "role": "system",
+        "markers": [
+          "S8-SENTINEL-1",
+          "S8-SENTINEL-3"
+        ]
+      },
+      {
+        "phase": "before_compact",
+        "role": "system",
+        "markers": [
+          "S8-SENTINEL-4"
+        ]
+      },
+      {
+        "phase": "after_compact",
+        "role": "user",
+        "markers": [
+          "S8-SENTINEL-1",
+          "S8-SENTINEL-3",
+          "S8-SENTINEL-5",
+          "S8-SENTINEL-7"
+        ]
+      },
+      {
+        "phase": "after_compact",
+        "role": "assistant",
+        "markers": [
+          "S8-SENTINEL-1",
+          "S8-SENTINEL-3",
+          "S8-SENTINEL-4"
+        ]
+      },
+      {
+        "phase": "after_compact",
+        "role": "user",
+        "markers": [
+          "S8-SENTINEL-5",
+          "S8-SENTINEL-6",
+          "S8-SENTINEL-7"
+        ]
+      },
+      {
+        "phase": "after_compact",
+        "role": "system",
+        "markers": [
+          "S8-SENTINEL-2",
+          "S8-SENTINEL-3"
+        ]
+      }
+    ]
+  },
+  "codex": {
+    "version": "0.170.0",
+    "mode": "direct interactive CLI",
+    "model": "gpt-5.6-luna",
+    "plaintext_compaction_record_markers": [
+      "S8-SENTINEL-11",
+      "S8-SENTINEL-13",
+      "S8-SENTINEL-14"
+    ],
+    "compaction_contains_encrypted_content": true,
+    "rollout_message_markers": [
+      {
+        "phase": "before_compact",
+        "role": "developer",
+        "markers": [
+          "S8-SENTINEL-11"
+        ]
+      },
+      {
+        "phase": "before_compact",
+        "role": "developer",
+        "markers": [
+          "S8-SENTINEL-13"
+        ]
+      },
+      {
+        "phase": "before_compact",
+        "role": "developer",
+        "markers": [
+          "S8-SENTINEL-14"
+        ]
+      },
+      {
+        "phase": "before_compact",
+        "role": "assistant",
+        "markers": [
+          "S8-SENTINEL-11",
+          "S8-SENTINEL-13",
+          "S8-SENTINEL-14"
+        ]
+      },
+      {
+        "phase": "after_compact",
+        "role": "developer",
+        "markers": [
+          "S8-SENTINEL-12"
+        ]
+      },
+      {
+        "phase": "after_compact",
+        "role": "developer",
+        "markers": [
+          "S8-SENTINEL-13"
+        ]
+      },
+      {
+        "phase": "after_compact",
+        "role": "assistant",
+        "markers": [
+          "S8-SENTINEL-11",
+          "S8-SENTINEL-12",
+          "S8-SENTINEL-13",
+          "S8-SENTINEL-14"
+        ]
+      }
+    ],
+    "ui_hook_notice_markers": [
+      "S8-SENTINEL-16"
+    ]
+  }
+}

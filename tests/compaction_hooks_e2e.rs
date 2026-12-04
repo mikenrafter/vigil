@@ -1,0 +1,1272 @@
+//! Replay redacted client stdin through the shipped hook command.
+mod common;
+
+use chrono::{SecondsFormat, TimeDelta, Utc};
+use common::{Sandbox, output_within, sandbox_path, stdout_json};
+use serde_json::{Value, json};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    sync::Barrier,
+    time::{Duration, Instant},
+};
+use vigil::testing::write_script;
+
+const SESSION: &str = "00000000-0000-4000-8000-000000000001";
+const FOREIGN: &str = "00000000-0000-4000-8000-000000000099";
+const CLAUDE: &str = "claude-code";
+const CODEX: &str = "codex";
+const MODEL: &str = "claude-haiku-5-5";
+const FALLBACK: &str = "Vigil could not reload session state. Run vigil usage, check your live holds, and reread the skills you still need before continuing.";
+const LEGACY_WARNING: &str = "Usagewindow near-limit status [queued before upgrade]";
+const HOOK_TEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct HookRig {
+    sandbox: Sandbox,
+    binaries: PathBuf,
+    transcript: PathBuf,
+    probes: PathBuf,
+    network: TcpListener,
+    legacy: TcpListener,
+    provider: &'static str,
+    owner: &'static str,
+}
+
+impl HookRig {
+    fn new(provider: &'static str) -> Self {
+        let sandbox = Sandbox::new();
+        let binaries = sandbox.dir.path().join("bin");
+        let transcript = sandbox
+            .home()
+            .join(format!(".claude/projects/fixture/{SESSION}.jsonl"));
+        let probes = sandbox.input("probe-attempts");
+        fs::create_dir_all(&binaries).unwrap();
+        let vigil =
+            std::env::var_os("VIGIL_TEST_HOOK_BIN").unwrap_or_else(|| common::vigil_bin().into());
+        std::os::unix::fs::symlink(vigil, binaries.join("vigil")).unwrap();
+        fs::write(&probes, "").unwrap();
+        write(
+            &sandbox.home().join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"fixture-no-network"}}"#,
+        );
+        for name in [
+            "claude",
+            "codex",
+            "agy",
+            "cursor",
+            "cursor-agent",
+            "gemini",
+            "curl",
+            "wget",
+        ] {
+            write_script(
+                &binaries.join(name),
+                r#"printf '%s\n' "${0##*/}" >> "$PROBE_ATTEMPTS"
+exit 97"#,
+            );
+        }
+        if let Some(workq) = std::env::var_os("VIGIL_TEST_WORKQ") {
+            std::os::unix::fs::symlink(workq, binaries.join("workq")).unwrap();
+        }
+        write(&transcript, "");
+        let network = TcpListener::bind("127.0.0.1:0").unwrap();
+        let legacy = TcpListener::bind("127.0.0.1:0").unwrap();
+        network.set_nonblocking(true).unwrap();
+        legacy.set_nonblocking(true).unwrap();
+        Self {
+            sandbox,
+            binaries,
+            transcript,
+            probes,
+            network,
+            legacy,
+            provider,
+            owner: SESSION,
+        }
+    }
+
+    fn configure(&self, command: &mut Command, owner: &str) {
+        self.sandbox.configure(command);
+        command
+            .env(
+                "PATH",
+                format!("{}:{}", self.binaries.display(), sandbox_path()),
+            )
+            .env("PROBE_ATTEMPTS", &self.probes)
+            .env(
+                "VIGIL_CLAUDE_USAGE_URL",
+                format!(
+                    "http://{}/api/oauth/usage",
+                    self.network.local_addr().unwrap()
+                ),
+            )
+            .env(
+                "VIGIL_JUDGE_URL",
+                format!("http://{}", self.network.local_addr().unwrap()),
+            )
+            .env(
+                "UW_DAEMON_URL",
+                format!("http://{}", self.legacy.local_addr().unwrap()),
+            )
+            .env("UW_HOOK_PROVIDER", self.provider)
+            .env(
+                if self.provider == CODEX {
+                    "CODEX_SESSION_ID"
+                } else {
+                    "CLAUDE_CODE_SESSION_ID"
+                },
+                owner,
+            );
+    }
+
+    fn command(&self, owner: &str) -> Command {
+        let mut command = Command::new(self.binaries.join("vigil"));
+        self.configure(&mut command, owner);
+        command
+    }
+
+    fn cli(&self, owner: &str, args: &[&str]) -> Value {
+        let mut command = self.command(owner);
+        command.args(args);
+        let output = output_within(command, Duration::from_secs(10));
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        self.assert_no_probes();
+        stdout_json(&output)
+    }
+
+    fn hold(&self, owner: &str, id: &str) {
+        self.cli(owner, &["hold", "--id", id, "--orchestrator", "false"]);
+    }
+
+    fn event(&self, event: &str, source: Option<&str>) -> Value {
+        self.trace()
+            .into_iter()
+            .find(|payload| {
+                payload["hook_event_name"] == event && payload["source"].as_str() == source
+            })
+            .unwrap_or_else(|| panic!("capture lacks {event} {source:?}"))
+    }
+
+    fn trace(&self) -> Vec<Value> {
+        let capture = match self.provider {
+            CLAUDE => include_str!("fixtures/compaction_hooks/claude.jsonl"),
+            CODEX => include_str!("fixtures/compaction_hooks/codex.jsonl"),
+            _ => unreachable!(),
+        };
+        capture
+            .lines()
+            .map(|line| {
+                let mut row: Value = serde_json::from_str(line).unwrap();
+                let mut payload = row["payload"].take();
+                payload["transcript_path"] = json!(self.transcript);
+                payload["cwd"] = json!(self.sandbox.cwd());
+                payload
+            })
+            .collect()
+    }
+
+    fn hook(&self, payload: &Value) -> String {
+        self.complete_hook(self.spawn_hook(payload), payload)
+    }
+
+    fn spawn_hook(&self, payload: &Value) -> Child {
+        let mut command = self.command(self.owner);
+        command.args(["hook", "--provider", self.provider]);
+        start(command, &payload.to_string())
+    }
+
+    fn complete_hook(&self, child: Child, payload: &Value) -> String {
+        let output = common::finish_within(child, HOOK_TEST_TIMEOUT);
+        self.assert_no_probes();
+        successful_stdout(output, payload)
+    }
+
+    fn assert_no_probes(&self) {
+        assert_eq!(
+            fs::read_to_string(&self.probes).unwrap(),
+            "",
+            "hook or setup attempted a live provider call"
+        );
+        assert!(
+            matches!(self.network.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "hook or setup opened a provider transport"
+        );
+    }
+
+    fn usage(&self, provider: &str, used: u32, age: i64, reset: i64) -> String {
+        let now = Utc::now();
+        let stamp =
+            |offset| (now + TimeDelta::seconds(offset)).to_rfc3339_opts(SecondsFormat::Secs, true);
+        let reset = stamp(reset);
+        // Two points across 240 s = 30 points per hour. 13 points left lasts 1560 s.
+        write(
+            &self.sandbox.state_root().join("usage-state.json"),
+            &json!({"accounts": [{
+                "provider": provider, "id": "default", "polled_at": stamp(-age),
+                "windows": [{"window": {"rolling": 300}, "samples": [
+                    {"at": stamp(-age - 240), "used_pct": used - 2, "resets_at": reset},
+                    {"at": stamp(-age), "used_pct": used, "resets_at": reset}
+                ]}]
+            }]})
+            .to_string(),
+        );
+        reset
+    }
+
+    fn turn(&self, tokens: u64) {
+        append(
+            &self.transcript,
+            json!({
+                "type": "assistant", "timestamp": Utc::now().to_rfc3339(),
+                "message": {"role": "assistant", "model": MODEL, "usage": {
+                    "input_tokens": 3000, "cache_read_input_tokens": tokens - 3000,
+                    "cache_creation_input_tokens": 0, "output_tokens": 37
+                }}
+            }),
+        );
+    }
+
+    fn skill(&self, name: &str) -> PathBuf {
+        let path = self
+            .sandbox
+            .home()
+            .join(".claude/skills")
+            .join(name)
+            .join("SKILL.md");
+        write(&path, "# Loaded fixture skill\n");
+        append(
+            &self.transcript,
+            json!({
+                "type": "assistant", "timestamp": Utc::now().to_rfc3339(),
+                "message": {"role": "assistant", "model": MODEL, "content": [
+                    {"type": "tool_use", "name": "Read", "input": {"file_path": path}}
+                ]}
+            }),
+        );
+        path
+    }
+
+    fn compact(&self) -> String {
+        let pre = self.event("PreCompact", None);
+        let post = self.event("PostCompact", None);
+        let restart = self.event("SessionStart", Some("compact"));
+        self.hook(&pre);
+        if self.provider == CODEX {
+            self.hook(&post);
+        }
+        let context = hook_context(&self.hook(&restart), "SessionStart");
+        if self.provider == CLAUDE {
+            self.hook(&post);
+        }
+        context
+    }
+
+    fn queue(&self) -> PathBuf {
+        self.sandbox.state_home().join("workq").join(SESSION)
+    }
+
+    fn shell(&self, script: &str) -> Command {
+        let mut command = Command::new(Path::new(sandbox_path()).join("sh"));
+        self.configure(&mut command, self.owner);
+        command.args(["-c", script]);
+        command
+    }
+}
+
+fn start(mut command: Command, input: &str) -> Child {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("could not start {command:?}: {error}"));
+    let result = child.stdin.take().unwrap().write_all(input.as_bytes());
+    // A missing subcommand can exit before consuming stdin. Its exit status carries the reason.
+    if let Err(error) = result {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+    child
+}
+
+fn successful_stdout(output: Output, payload: &Value) -> String {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}: {:?}",
+        payload["hook_event_name"],
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn json_output(stdout: &str) -> Value {
+    let value: Value = serde_json::from_str(stdout)
+        .unwrap_or_else(|error| panic!("expected one hook JSON object, got {error}: {stdout:?}"));
+    assert!(value.is_object(), "{value}");
+    value
+}
+
+fn hook_context(stdout: &str, event: &str) -> String {
+    let response = json_output(stdout);
+    if response == json!({}) {
+        return String::new();
+    }
+    assert_eq!(
+        response["hookSpecificOutput"]["hookEventName"], event,
+        "{response}"
+    );
+    response["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing model context in {response}"))
+        .to_owned()
+}
+
+fn write(path: &Path, contents: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+}
+
+fn append(path: &Path, row: Value) {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(file, "{row}").unwrap();
+}
+
+fn ordered(text: &str, parts: &[&str]) {
+    let mut rest = text;
+    for part in parts {
+        rest = rest
+            .split_once(part)
+            .unwrap_or_else(|| {
+                panic!("missing or out of order {part:?} in {text:?}");
+            })
+            .1;
+    }
+}
+
+fn delivery() -> Value {
+    serde_json::from_str(include_str!("fixtures/compaction_hooks/delivery.json")).unwrap()
+}
+
+fn captured_marker(rows: &Value, role: &str, marker: &str) -> bool {
+    rows.as_array().unwrap().iter().any(|row| {
+        row["phase"] == "after_compact"
+            && row["role"] == role
+            && row["markers"].as_array().unwrap().contains(&json!(marker))
+    })
+}
+
+#[test]
+fn claude_replays_summary_restart_and_model_visible_postcompact_diagnostic() {
+    // why: Claude includes PreCompact stdout in the summary and can expose PostCompact stdout in a diagnostic.
+    // proves: CLAIM(claude-compact-delivery)
+    // catches: M-1900 move restart delivery to PostCompact or fire it at startup.
+    // catches: M-1902 wrap summary instructions in JSON or use the wrong restart envelope.
+    // reaches: when the captured Claude sequence reaches compact SessionStart then PostCompact, then restart data appears once on the system carrier.
+    let rig = HookRig::new(CLAUDE);
+    rig.hold(SESSION, "claude-live");
+    let trace = rig.trace();
+    assert_eq!(
+        trace
+            .iter()
+            .map(|row| row["hook_event_name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "SessionStart",
+            "UserPromptSubmit",
+            "PostToolUse",
+            "PreCompact",
+            "PreCompact",
+            "SessionStart",
+            "PostCompact",
+            "UserPromptSubmit"
+        ]
+    );
+    let evidence = delivery();
+    assert!(
+        evidence["claude"]["compact_summary_markers"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("S8-SENTINEL-5"))
+    );
+    let requests = &evidence["claude"]["persisted_request_message_markers"];
+    assert!(captured_marker(requests, "system", "S8-SENTINEL-2"));
+    assert!(captured_marker(requests, "user", "S8-SENTINEL-6"));
+
+    let outputs: Vec<_> = trace.iter().map(|row| rig.hook(row)).collect();
+    let instructions = outputs[3].to_lowercase();
+    assert!(
+        serde_json::from_str::<Value>(&outputs[3]).is_err(),
+        "{instructions}"
+    );
+    for word in [
+        "goal",
+        "next action",
+        "decision",
+        "blocker",
+        "plan",
+        "hold",
+        "skill",
+    ] {
+        assert!(
+            instructions.contains(word),
+            "missing {word:?} in {instructions:?}"
+        );
+    }
+    let restart = hook_context(&outputs[5], "SessionStart");
+    assert!(restart.contains("claude-live"), "{restart}");
+    let other_outputs = [
+        &outputs[0],
+        &outputs[1],
+        &outputs[2],
+        &outputs[3],
+        &outputs[4],
+        &outputs[6],
+        &outputs[7],
+    ];
+    assert!(
+        other_outputs
+            .iter()
+            .all(|output| !output.contains("claude-live")),
+        "{outputs:?}"
+    );
+    assert_eq!(
+        json_output(&outputs[6]),
+        json!({}),
+        "PostCompact stdout is model-visible"
+    );
+}
+
+#[test]
+fn codex_replays_postcompact_before_restart_and_has_no_plain_summary_carrier() {
+    // why: Codex PreCompact stdout has no observed model carrier and PostCompact precedes the restart.
+    // proves: CLAIM(codex-compact-delivery)
+    // catches: M-1900 dispatch restart text on PostCompact or require Claude event order.
+    // catches: M-1902 emit plain pre-summary advice or use the wrong JSON envelope.
+    // reaches: when Codex emits PostCompact first, then context reaches only the later compact SessionStart.
+    let rig = HookRig::new(CODEX);
+    rig.hold(SESSION, "codex-live");
+    let trace = rig.trace();
+    assert_eq!(
+        trace
+            .iter()
+            .map(|row| row["hook_event_name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "SessionStart",
+            "UserPromptSubmit",
+            "PostToolUse",
+            "PreCompact",
+            "PostCompact",
+            "SessionStart",
+            "UserPromptSubmit"
+        ]
+    );
+    let evidence = delivery();
+    let rows = &evidence["codex"]["rollout_message_markers"];
+    assert!(captured_marker(rows, "developer", "S8-SENTINEL-12"));
+    assert!(captured_marker(rows, "assistant", "S8-SENTINEL-12"));
+    assert!(
+        evidence["codex"]["ui_hook_notice_markers"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("S8-SENTINEL-16"))
+    );
+    assert!(!rows.to_string().contains("S8-SENTINEL-15"));
+
+    let outputs: Vec<_> = trace.iter().map(|row| rig.hook(row)).collect();
+    assert_eq!(json_output(&outputs[3]), json!({}));
+    assert_eq!(json_output(&outputs[4]), json!({}));
+    let restart = hook_context(&outputs[5], "SessionStart");
+    assert!(restart.contains("codex-live"), "{restart}");
+    assert!(!hook_context(&outputs[0], "SessionStart").contains("codex-live"));
+}
+
+#[test]
+fn hook_claims_use_native_identity_and_reject_missing_identity() {
+    // why: session payload identity is required even when a T3 environment could own a hold.
+    // proves: CLAIM(hook-native-identity)
+    // catches: M-1901 use the prompt ID, drop the native ID requirement, or merge two native sessions' claims.
+    // reaches: when two native sessions receive the same compact prompt ID, then each sees its own hold once.
+    let mut rig = HookRig::new(CLAUDE);
+    rig.hold(SESSION, "hold-native-one");
+    rig.hold(FOREIGN, "hold-native-two");
+    let mut restart = rig.event("SessionStart", Some("compact"));
+    let mut pre = rig.event("PreCompact", None);
+    let mut missing = restart.clone();
+    missing.as_object_mut().unwrap().remove("session_id");
+    let before = common::list_files(&rig.sandbox.state_root());
+    assert_eq!(json_output(&rig.hook(&missing)), json!({}));
+    assert_eq!(common::list_files(&rig.sandbox.state_root()), before);
+    rig.hook(&pre);
+    let first = hook_context(&rig.hook(&restart), "SessionStart");
+    assert!(
+        first.contains("hold-native-one") && !first.contains("hold-native-two"),
+        "{first}"
+    );
+    assert!(!hook_context(&rig.hook(&restart), "SessionStart").contains("hold-native-one"));
+
+    rig.owner = FOREIGN;
+    restart["session_id"] = json!(FOREIGN);
+    pre["session_id"] = json!(FOREIGN);
+    rig.hook(&pre);
+    let second = hook_context(&rig.hook(&restart), "SessionStart");
+    assert!(
+        second.contains("hold-native-two") && !second.contains("hold-native-one"),
+        "{second}"
+    );
+}
+
+#[test]
+#[ignore = "requires generated compact-only launchers with a fault-injected Vigil"]
+fn packaged_compact_launcher_recovers_from_missing_partial_and_hanging_vigil() {
+    // why: the deadline and full-response validation must survive failure outside the Vigil process.
+    // proves: CLAIM(compact-launcher-fail-open)
+    // catches: M-1903 exit nonzero, forward partial bytes or omit the exact fallback.
+    // reaches: when the compact-only registered command loses its executable, then restart still receives one valid model envelope.
+    for (provider, artifact) in [
+        (CLAUDE, "VIGIL_TEST_CLAUDE_FAILURE_COMMAND"),
+        (CODEX, "VIGIL_TEST_CODEX_FAILURE_COMMAND"),
+    ] {
+        let rig = HookRig::new(provider);
+        let restart = rig.event("SessionStart", Some("compact"));
+        rig.hold(SESSION, "normal-live");
+        assert!(
+            rig.compact().contains("normal-live"),
+            "healthy restart control"
+        );
+        // The package test adapter generates the compact-only launcher with this binary path.
+        let executable = rig.sandbox.input("faulted-vigil");
+        let touched = rig.sandbox.input("fault-command-ran");
+        let launch = artifact_input(artifact);
+        for body in [
+            None,
+            Some(r#"printf '%s' '{"partial":'; exit 73"#),
+            Some(r#"printf '%s' '{"partial":'; sleep 30"#),
+            Some(r#"printf '%s' '{"partial":'; exit 0"#),
+        ] {
+            if let Some(body) = body {
+                write_script(&executable, &format!(": > \"$FAULT_COMMAND_RAN\"\n{body}"));
+            }
+            let mut command = rig.shell(&launch);
+            command
+                .env("VIGIL_TEST_FAILURE_BIN", &executable)
+                .env("FAULT_COMMAND_RAN", &touched);
+            let began = Instant::now();
+            let output =
+                common::finish_within(start(command, &restart.to_string()), Duration::from_secs(1));
+            assert!(
+                began.elapsed() < Duration::from_millis(500),
+                "compact fallback missed the 250 ms deadline plus scheduling allowance"
+            );
+            assert_eq!(
+                json_output(&successful_stdout(output, &restart)),
+                json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": FALLBACK}}),
+            );
+            assert_eq!(
+                touched.exists(),
+                body.is_some(),
+                "fault injection must reach the packaged launcher"
+            );
+            if body.is_some() {
+                fs::remove_file(&touched).unwrap();
+            }
+        }
+        rig.assert_no_probes();
+    }
+}
+
+fn artifact_input(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("provide packaged hook test artifact in {name}"))
+}
+
+#[test]
+fn restart_reads_fresh_owned_holds_and_quota_before_skill_rereads() {
+    // why: a restart must fetch current local state after compaction and observe the same account inputs as the forecast.
+    // proves: CLAIM(compact-fresh-state), CLAIM(one-usage-snapshot)
+    // catches: M-1904 reuse the pre-compaction snapshot; M-1905 include another owner's hold or a terminal hold.
+    // catches: M-1907 omit the below-reserve dispatch forecast.
+    // reaches: when a hold ends and quota changes during compaction, then the restart includes the newly live owned work and forecast.
+    let rig = HookRig::new(CLAUDE);
+    let skill = rig.skill("build-loop");
+    let skill = skill.to_str().unwrap();
+    let pre = rig.event("PreCompact", None);
+    let restart = rig.event("SessionStart", Some("compact"));
+    let mut post = rig.event("PostCompact", None);
+    rig.hold(SESSION, "outgoing-hold");
+    rig.hold(FOREIGN, "unrelated-hold");
+    let old_reset = rig.usage("claude", 78, 0, 4500);
+    rig.turn(184_000);
+    rig.hook(&rig.event("PostToolUse", None));
+    let instructions = rig.hook(&pre);
+    assert!(
+        !instructions.contains(&old_reset) && !instructions.contains("22% left"),
+        "{instructions}"
+    );
+
+    rig.cli(SESSION, &["cancel", "outgoing-hold"]);
+    rig.hold(SESSION, "new-live-hold");
+    let reset = rig.usage("claude", 87, 0, 9600);
+    let dispatched = rig.cli(
+        SESSION,
+        &[
+            "hold",
+            "add",
+            "new-live-hold",
+            "--for",
+            "none",
+            "--label",
+            "dispatch-slice",
+            "--meta",
+            "p50=2400",
+            "--meta",
+            "p80=3500",
+            "--meta",
+            "model=claude-haiku-5-5",
+        ],
+    );
+    assert!(
+        dispatched["advice"].to_string().contains("does not fit"),
+        "setup forecast: {dispatched}"
+    );
+    post["compact_summary"] = json!(format!(
+        "Cached notes: outgoing-hold had 22% left, reset at {old_reset}. Forecast 17h and context 184k."
+    ));
+    append(
+        &rig.transcript,
+        json!({"type": "user", "isCompactSummary": true,
+        "message": {"role": "user", "content": post["compact_summary"]}}),
+    );
+    let context = hook_context(&rig.hook(&restart), "SessionStart");
+    ordered(
+        &context,
+        &["new-live-hold", "13% left", "does not fit", skill],
+    );
+    let hold_section = context.split("13% left").next().unwrap();
+    assert!(
+        hold_section.contains("keepalive") && hold_section.to_lowercase().contains("background"),
+        "{context}"
+    );
+    assert!(context.contains(&reset), "missing current reset: {context}");
+    for stale in [
+        "outgoing-hold",
+        "unrelated-hold",
+        "22% left",
+        &old_reset,
+        "17h",
+        "184k",
+    ] {
+        assert!(
+            !context.contains(stale),
+            "stale or foreign {stale:?} in {context:?}"
+        );
+    }
+    assert_eq!(json_output(&rig.hook(&post)), json!({}));
+    assert!(!hook_context(&rig.hook(&restart), "SessionStart").contains("new-live-hold"));
+}
+
+#[test]
+fn restart_reports_expired_usage_as_unknown_even_with_a_live_timed_run() {
+    // why: old burn history can still compute a forecast after its reading ceased to be usable.
+    // proves: CLAIM(forecast-availability)
+    // catches: M-1906 accept expired samples for a quota row or forecast.
+    // reaches: when compact ends after sample expiry, then the live work survives and its quota becomes unknown with no forecast.
+    let rig = HookRig::new(CODEX);
+    rig.hold(SESSION, "expiry-live-hold");
+    rig.usage("codex", 87, 0, 9600);
+    let dispatched = rig.cli(
+        SESSION,
+        &[
+            "hold",
+            "add",
+            "expiry-live-hold",
+            "--for",
+            "none",
+            "--label",
+            "expiry-dispatch",
+            "--meta",
+            "p50=2400",
+            "--meta",
+            "p80=3500",
+            "--meta",
+            "model=gpt-6-sol",
+        ],
+    );
+    assert!(
+        dispatched["advice"].to_string().contains("does not fit"),
+        "fresh control: {dispatched}"
+    );
+    rig.hook(&rig.event("PreCompact", None));
+    let expired_reset = rig.usage("codex", 87, 7200, 3600);
+    assert!(rig.cli(SESSION, &["usage", "--json"])["windows"][0]["remaining_pct"].is_null());
+    rig.hook(&rig.event("PostCompact", None));
+    let context = hook_context(
+        &rig.hook(&rig.event("SessionStart", Some("compact"))),
+        "SessionStart",
+    );
+    ordered(&context, &["expiry-live-hold", "unknown"]);
+    for stale in ["13% left", "does not fit", "run fits", &expired_reset] {
+        assert!(!context.contains(stale), "expired {stale:?} in {context:?}");
+    }
+}
+
+fn set_threshold(rig: &HookRig, tokens: u64) {
+    write(
+        &rig.sandbox.dir.path().join("config/vigil/context.toml"),
+        &format!("[claude.\"{MODEL}\"]\nnotice_tokens = {tokens}\nadvise_tokens = {tokens}\n"),
+    );
+}
+
+fn for_event(rig: &HookRig, event: &Value) -> String {
+    hook_context(&rig.hook(event), event["hook_event_name"].as_str().unwrap())
+}
+
+#[test]
+fn prompt_and_tool_claim_each_band_and_skill_revision_once_then_rearm() {
+    // why: racing hook processes must share claims without consuming the next band, revision or post-compact reread.
+    // proves: CLAIM(hook-claim-once), CLAIM(hook-band-rearm)
+    // catches: M-1908 use the hard-coded Claude threshold; M-1909 repeat the same band.
+    // catches: M-1910 forget to rearm below the tier; M-1911 discard or repeat a changed skill revision.
+    // reaches: when independent prompt and tool processes see one revision and a new band, then their combined output contains one of each.
+    let rig = HookRig::new(CLAUDE);
+    let rules = rig
+        .sandbox
+        .home()
+        .join(".claude/skills/build-loop/race-rules.md");
+    write(&rules, "before\n");
+    let skill = rig.skill("build-loop");
+    set_threshold(&rig, 137_000);
+    let prompt = rig.event("UserPromptSubmit", None);
+    let tool = rig.event("PostToolUse", None);
+    rig.turn(136_000);
+    let baseline = for_event(&rig, &prompt);
+    assert!(
+        !baseline.contains("compact or hand off") && !baseline.contains("race-rules.md"),
+        "{baseline}"
+    );
+    rig.turn(138_000);
+    write(&rules, "revision one has different content\n");
+
+    let barrier = Barrier::new(2);
+    let (prompt_text, tool_text) = std::thread::scope(|scope| {
+        let prompt_call = scope.spawn(|| {
+            barrier.wait();
+            for_event(&rig, &prompt)
+        });
+        barrier.wait();
+        let tool_text = for_event(&rig, &tool);
+        (prompt_call.join().unwrap(), tool_text)
+    });
+    let both = format!("{prompt_text}\n{tool_text}");
+    assert_eq!(both.matches("compact or hand off").count(), 1, "{both}");
+    assert_eq!(both.matches("race-rules.md").count(), 1, "{both}");
+
+    rig.turn(223_000);
+    assert!(
+        !for_event(&rig, &tool).contains("compact or hand off"),
+        "next band starts at 237k"
+    );
+    rig.turn(238_000);
+    assert!(
+        for_event(&rig, &prompt).contains("compact or hand off"),
+        "237k band was never delivered"
+    );
+    rig.turn(150_000);
+    assert!(
+        !for_event(&rig, &tool).contains("compact or hand off"),
+        "retreat inside the tier cannot lower the high-water mark"
+    );
+    rig.turn(239_000);
+    assert!(
+        !for_event(&rig, &tool).contains("compact or hand off"),
+        "same high-water band was replayed"
+    );
+    assert!(
+        !for_event(&rig, &prompt).contains("race-rules.md"),
+        "claimed skill edit repeated"
+    );
+
+    write(&rules, "revision two has different content\n");
+    let locks = hook_ledger_locks(&rig);
+    assert!(
+        !for_event(&rig, &tool).contains("race-rules.md"),
+        "busy claim escaped before commit"
+    );
+    drop(locks);
+    assert_eq!(for_event(&rig, &tool).matches("race-rules.md").count(), 1);
+    let restart = rig.compact();
+    assert_eq!(
+        restart.matches(skill.to_str().unwrap()).count(),
+        1,
+        "{restart}"
+    );
+    assert!(
+        !restart.contains("race-rules.md"),
+        "already delivered revision: {restart}"
+    );
+    rig.turn(136_000);
+    assert!(!for_event(&rig, &prompt).contains("compact or hand off"));
+    rig.turn(139_000);
+    assert!(
+        for_event(&rig, &tool).contains("compact or hand off"),
+        "new crossing after drop was lost"
+    );
+}
+
+fn hook_ledger_locks(rig: &HookRig) -> Vec<File> {
+    // With no hold, Workq or advisory, only the hook claims need Store locks.
+    let locks: Vec<_> = common::list_files(&rig.sandbox.state_root())
+        .into_iter()
+        .map(|(path, _)| path)
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "lock")
+        })
+        .map(|path| {
+            let lock = File::options().read(true).write(true).open(path).unwrap();
+            lock.lock().unwrap();
+            lock
+        })
+        .collect();
+    assert!(
+        !locks.is_empty(),
+        "no Store lock created by a claimed hook event"
+    );
+    locks
+}
+
+#[test]
+fn eligible_prompt_tool_and_restart_never_probe_even_during_setup() {
+    // why: a probe can return quickly or fail silently, so latency cannot establish zero provider calls.
+    // proves: CLAIM(hook-zero-probes)
+    // catches: M-1912 call any provider executable or start the existing curl transport.
+    // reaches: when probe-ready credentials and active holds make live advice eligible, then the hook still uses stored usage exclusively.
+    let rig = HookRig::new(CLAUDE);
+    let mut control = rig.shell("claude");
+    let control = control.output().unwrap();
+    assert_eq!(control.status.code(), Some(97));
+    assert_eq!(fs::read_to_string(&rig.probes).unwrap(), "claude\n");
+    fs::write(&rig.probes, "").unwrap();
+
+    rig.hold(SESSION, "local-only-hold");
+    rig.usage("claude", 87, 0, 9600);
+    rig.turn(549_000);
+    let prompt = for_event(&rig, &rig.event("UserPromptSubmit", None));
+    assert!(prompt.contains("compact or hand off"), "{prompt}");
+    rig.turn(649_000);
+    let tool = for_event(&rig, &rig.event("PostToolUse", None));
+    assert!(tool.contains("compact or hand off"), "{tool}");
+    let restart = rig.compact();
+    assert!(restart.contains("13% left"), "{restart}");
+    rig.assert_no_probes();
+}
+
+fn installed_commands(path: &str, event: &str, discriminator: &str) -> Vec<String> {
+    let contents = fs::read_to_string(path).unwrap();
+    let settings = json_output(&contents);
+    settings["hooks"][event]
+        .as_array()
+        .unwrap_or_else(|| panic!("{path}: missing {event} registration"))
+        .iter()
+        .filter(|group| {
+            let matcher = group["matcher"].as_str().unwrap_or("");
+            matcher.is_empty()
+                || regex::Regex::new(&format!("^(?:{matcher})$"))
+                    .unwrap()
+                    .is_match(discriminator)
+        })
+        .flat_map(|group| group["hooks"].as_array().unwrap())
+        .map(|hook| hook["command"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn ready_queue(rig: &HookRig, enabled: bool) {
+    let events = rig.queue().join("events.jsonl");
+    fs::create_dir_all(events.parent().unwrap()).unwrap();
+    let time = Utc::now().timestamp();
+    append(&events, json!({"t": time, "op": "on"}));
+    append(
+        &events,
+        json!({"t": time, "op": "add", "n": 2, "text": "Verify release checklist"}),
+    );
+    append(
+        &events,
+        json!({"t": time, "op": "add", "n": 9, "text": "Read signed acceptance"}),
+    );
+    append(
+        &events,
+        json!({"t": time, "op": "move", "n": 9, "after": 0}),
+    );
+    if !enabled {
+        append(&events, json!({"t": time, "op": "off"}));
+    }
+}
+
+#[test]
+#[ignore = "requires the installed Workq data command"]
+fn workq_owner_capture_preserves_existing_order_and_utf8_compact_budget() {
+    // why: upgrading an existing queue must keep numbering, filtering and the queue's own bounds.
+    // proves: CLAIM(owner-only), CLAIM(bounded)
+    // catches: M-1913 capture a machine prompt; M-1914 ignore opted-in state or reset numbering/order.
+    // catches: M-1915 count characters instead of UTF-8 bytes, drop truncation or cut a codepoint.
+    // reaches: when an opted-in session receives human and machine prompts, then only two identical owner requests take new inbox numbers.
+    let rig = HookRig::new(CLAUDE);
+    ready_queue(&rig, true);
+    let inbox = rig.queue().join("inbox.jsonl");
+    append(
+        &inbox,
+        json!({
+            "m": "m7", "t": Utc::now().timestamp(), "text": "Unfiled before the switch", "chars": 25
+        }),
+    );
+    let mut prompt = rig.event("UserPromptSubmit", None);
+    let long_text = format!(
+        "Owner request begins. {} END-OF-OWNER-REQUEST",
+        "猫".repeat(2300)
+    );
+    prompt["prompt"] = json!(long_text);
+    let owner = for_event(&rig, &prompt);
+    ordered(
+        &owner,
+        &["m8", "Read signed acceptance", "Verify release checklist"],
+    );
+    assert!(
+        owner.lines().count() <= 6 && owner.chars().count() <= 600,
+        "{owner}"
+    );
+    let mut machine = prompt.clone();
+    machine["prompt"] =
+        json!("<task-notification>Machine prompt must stay silent</task-notification>");
+    let machine_response = for_event(&rig, &machine);
+    assert!(!machine_response.contains("captured"), "{machine_response}");
+    prompt["prompt_id"] = json!("00000000-0000-4000-8000-000000000098");
+    assert!(for_event(&rig, &prompt).contains("m9"));
+    let rows: Vec<Value> = fs::read_to_string(&inbox)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["m"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["m7", "m8", "m9"]
+    );
+    assert_eq!(rows[1]["text"], long_text);
+    assert_eq!(rows[2]["text"], long_text);
+    let restart = rig.compact();
+    let queue = restart
+        .split_once("workq:")
+        .unwrap_or_else(|| panic!("missing Workq section: {restart}"))
+        .1;
+    ordered(
+        queue,
+        &[
+            "Read signed acceptance",
+            "Verify release checklist",
+            "Owner inbox m9",
+            "Owner request begins.",
+            "[truncated",
+        ],
+    );
+    assert!(
+        queue.len() + "workq:".len() <= 6000,
+        "{} bytes in Workq",
+        queue.len() + "workq:".len()
+    );
+    assert!(
+        !queue.contains('�') && !queue.contains("END-OF-OWNER-REQUEST"),
+        "{queue}"
+    );
+}
+
+#[test]
+#[ignore = "requires the installed Claude launcher and Workq data command"]
+fn installed_prompt_and_tool_launcher_p95_is_under_fifty_ms() {
+    // why: every turn and tool call pays the full launcher cost, including lock contention.
+    // proves: CLAIM(hook-latency-budget)
+    // catches: M-1912 replace the local usage read with an executable probe.
+    // reaches: when each event runs with queue off or on and its lock held, then each 100-call p95 stays below 50 ms in cold and warm state.
+    let control = HookRig::new(CLAUDE);
+    for_event(&control, &control.event("UserPromptSubmit", None));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (event, command_var) in [
+        ("UserPromptSubmit", "VIGIL_TEST_CLAUDE_PROMPT_COMMAND"),
+        ("PostToolUse", "VIGIL_TEST_CLAUDE_TOOL_COMMAND"),
+    ] {
+        let command = artifact_input(command_var);
+        let witness = timing_fixture(true);
+        witness.turn(138_000);
+        let payload = witness.event(event, None);
+        let output = runtime.block_on(timed_hook(witness.shell(&command), &payload.to_string()));
+        let context = hook_context(&successful_stdout(output, &payload), event);
+        assert!(
+            context.contains("compact or hand off"),
+            "installed {event} control: {context}"
+        );
+        witness.assert_no_probes();
+        for enabled in [false, true] {
+            for warm in [false, true] {
+                let shared = warm.then(|| {
+                    let rig = timing_fixture(enabled);
+                    rig.turn(138_000);
+                    let payload = rig.event(event, None);
+                    let output =
+                        runtime.block_on(timed_hook(rig.shell(&command), &payload.to_string()));
+                    let context = hook_context(&successful_stdout(output, &payload), event);
+                    assert!(context.contains("compact or hand off"));
+                    rig.assert_no_probes();
+                    rig
+                });
+                let mut samples = Vec::with_capacity(100);
+                for _ in 0..100 {
+                    let fresh;
+                    let rig = match shared.as_ref() {
+                        Some(rig) => rig,
+                        None => {
+                            fresh = timing_fixture(enabled);
+                            &fresh
+                        }
+                    };
+                    let lock = File::options()
+                        .read(true)
+                        .write(true)
+                        .open(rig.queue().join("events.jsonl"))
+                        .unwrap();
+                    lock.lock().unwrap();
+                    let claim_locks = warm.then(|| hook_ledger_locks(rig));
+                    rig.turn(141_000);
+                    let payload = rig.event(event, None);
+                    let stdin = payload.to_string();
+                    let command = rig.shell(&command);
+                    let started = Instant::now();
+                    // Timer includes shell startup, pipe I/O and process exit.
+                    // Polling in the shared wait helper adds up to 50 ms.
+                    let output = runtime.block_on(timed_hook(command, &stdin));
+                    let wall_time = started.elapsed();
+                    assert!(
+                        wall_time < Duration::from_millis(250),
+                        "150 ms ordinary launcher deadline plus scheduling allowance: {wall_time:?}"
+                    );
+                    samples.push(wall_time);
+                    drop((lock, claim_locks));
+                    let _context = hook_context(&successful_stdout(output, &payload), event);
+                    rig.assert_no_probes();
+                }
+                samples.sort_unstable();
+                let p95 = samples[94];
+                eprintln!("{event} queue={enabled} warm={warm} n=100 p95={p95:?}");
+                assert!(
+                    p95 < Duration::from_millis(50),
+                    "{event} queue={enabled} warm={warm}: p95 {p95:?}"
+                );
+            }
+        }
+    }
+}
+
+async fn timed_hook(command: Command, input: &str) -> Output {
+    use tokio::io::AsyncWriteExt;
+    let mut command = tokio::process::Command::from(command);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .await
+            .unwrap();
+        child.wait_with_output().await.unwrap()
+    })
+    .await
+    .expect("installed launcher failed to return during lock contention")
+}
+
+fn timing_fixture(enabled: bool) -> HookRig {
+    let rig = HookRig::new(CLAUDE);
+    ready_queue(&rig, enabled);
+    set_threshold(&rig, 137_000);
+    // A large complete JSONL prefix makes a full rescan measurable. A warm
+    // invocation has the same relevant skill set plus a single new turn.
+    let row = format!(
+        "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{}\"}}}}\n",
+        "x".repeat(192)
+    );
+    fs::write(&rig.transcript, row.repeat(8192)).unwrap();
+    for skill in [
+        "build-loop",
+        "vigil",
+        "test-quality",
+        "technical-excellence",
+        "boat",
+        "qex",
+        "handling-ambiguous-work",
+        "agentpace",
+    ] {
+        rig.skill(skill);
+    }
+    rig
+}
+
+#[test]
+#[ignore = "requires generated Claude settings and the legacy Usagewindow hook"]
+fn switched_claude_registrations_deliver_queue_and_snapshot_once_without_legacy_warning() {
+    // why: a legacy Usagewindow registration can re-inject stale quota after Vigil has acquired the restart slot.
+    // proves: CLAIM(compact-single-owner)
+    // catches: M-1916 deliver an old queued Usagewindow SessionStart warning.
+    // reaches: when generated settings replay a compact trace with either Usagewindow state, then the old pending status stays out of model context.
+    let control = HookRig::new(CLAUDE);
+    control.hold(SESSION, "switch-control-live");
+    assert!(control.compact().contains("switch-control-live"));
+
+    for settings in [
+        "VIGIL_TEST_CLAUDE_SETTINGS_UW_ON",
+        "VIGIL_TEST_CLAUDE_SETTINGS_UW_OFF",
+    ] {
+        let rig = HookRig::new(CLAUDE);
+        let config = artifact_input(settings);
+        ready_queue(&rig, true);
+        let skill = rig.skill("build-loop");
+        rig.usage("claude", 81, 0, 9600);
+        let restart = rig.event("SessionStart", Some("compact"));
+        assert_legacy_warning_is_pending(&rig, &restart);
+
+        let mut prompt = rig.event("UserPromptSubmit", None);
+        prompt["prompt"] = json!("Switched config owner request");
+        let context = registered_context(&rig, &config, &prompt);
+        assert!(context.contains("m1"), "{context}");
+        registered_context(&rig, &config, &rig.event("PreCompact", None));
+        let context = registered_context(&rig, &config, &restart);
+        ordered(
+            &context,
+            &[
+                "19% left",
+                skill.to_str().unwrap(),
+                "Read signed acceptance",
+                "Verify release checklist",
+                "Switched config owner request",
+            ],
+        );
+        for needle in [
+            "19% left",
+            "Read signed acceptance",
+            skill.to_str().unwrap(),
+        ] {
+            assert_eq!(context.matches(needle).count(), 1, "{context}");
+        }
+        assert!(!context.contains(LEGACY_WARNING), "{context}");
+        // The retired transport never claimed the queued message.
+        assert!(
+            matches!(rig.legacy.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+}
+
+fn registered_context(rig: &HookRig, settings: &str, event: &Value) -> String {
+    let name = event["hook_event_name"].as_str().unwrap();
+    let discriminator = ["source", "trigger", "tool_name"]
+        .into_iter()
+        .find_map(|key| event[key].as_str())
+        .unwrap_or("");
+    let commands = installed_commands(settings, name, discriminator);
+    assert!(
+        !commands.is_empty(),
+        "no installed hooks matched {name}({discriminator})"
+    );
+    let mut context = String::new();
+    for script in commands {
+        assert!(
+            !script.contains("UW_DAEMON_URL="),
+            "generate test settings without an embedded Usagewindow daemon address"
+        );
+        let output = common::finish_within(
+            start(rig.shell(&script), &event.to_string()),
+            HOOK_TEST_TIMEOUT,
+        );
+        let stdout = successful_stdout(output, event);
+        if name != "PreCompact" && !stdout.trim().is_empty() {
+            let value = json_output(&stdout);
+            if let Some(addition) = value["hookSpecificOutput"]["additionalContext"].as_str() {
+                assert_eq!(value["hookSpecificOutput"]["hookEventName"], name);
+                context.push_str(addition);
+                context.push('\n');
+            }
+        }
+    }
+    rig.assert_no_probes();
+    context.trim_end().to_owned()
+}
+
+fn assert_legacy_warning_is_pending(rig: &HookRig, restart: &Value) {
+    use std::io::Read;
+
+    // The old binary POSTs hook stdin to /api/hooks. A local fixture returns
+    // exactly what uw-web returned for a pending SessionStart row.
+    let response = json!({"hookSpecificOutput": {
+        "hookEventName": "SessionStart", "additionalContext": LEGACY_WARNING
+    }})
+    .to_string();
+    let old_binary = artifact_input("VIGIL_TEST_LEGACY_UW_HOOK");
+    let mut old_hook = Command::new(old_binary);
+    rig.configure(&mut old_hook, SESSION);
+    let child = start(old_hook, &restart.to_string());
+    let mut stream = None;
+    assert!(
+        common::wait_until(Duration::from_secs(1), || {
+            stream = rig.legacy.accept().ok().map(|(stream, _)| stream);
+            stream.is_some()
+        }),
+        "the old hook must reach the queued status endpoint"
+    );
+    let mut stream = stream.unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut request = [0; 8192];
+    let count = stream.read(&mut request).unwrap();
+    assert!(
+        request[..count].starts_with(b"POST /api/hooks"),
+        "{:?}",
+        String::from_utf8_lossy(&request[..count])
+    );
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+    let output = common::finish_within(child, HOOK_TEST_TIMEOUT);
+    assert_eq!(
+        hook_context(&successful_stdout(output, restart), "SessionStart"),
+        LEGACY_WARNING
+    );
+    // Keep the same endpoint live. A switched invocation that still POSTs
+    // will leave a connection for the test to detect after replay.
+}
+
+#[test]
+fn cursor_native_precompact_fails_open_without_claiming_restart_context() {
+    // why: Cursor is fail-open only in this slice until a real capture establishes its lifecycle.
+    // proves: CLAIM(cursor-capability-gate)
+    // catches: M-1900 treat Cursor's native preCompact as a confirmed restart.
+    // reaches: when a synthetic Cursor-native payload reaches dispatch, then it exits successfully with an empty object.
+    let rig = HookRig::new("cursor");
+    let native =
+        json!({"hook_event_name": "preCompact", "conversation_id": SESSION, "trigger": "manual"});
+    assert_eq!(json_output(&rig.hook(&native)), json!({}));
+}
