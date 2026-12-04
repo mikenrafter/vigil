@@ -7,7 +7,15 @@ use super::{
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::json;
-use std::{collections::BTreeMap, path::PathBuf, sync::LazyLock, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Read,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+    time::Duration,
+};
 
 #[derive(Deserialize)]
 struct QueueData {
@@ -76,11 +84,20 @@ pub(super) fn context(
             env.get("HOME")
                 .map(|home| PathBuf::from(home).join(".local/state"))
         })?;
-    let events = root.join("workq").join(session).join("events.jsonl");
+    let queue = root.join("workq").join(session);
+    let events = queue.join("events.jsonl");
     // tq-mutant M-1914 condition assumes=A-1914 killed-by=workq_owner_capture_preserves_existing_order_and_utf8_compact_budget
-    // | let has_queue = false;
-    let has_queue = events.is_file();
+    // | let event_log: Option<fs::Metadata> = None;
+    let event_log = fs::metadata(&events).ok().filter(fs::Metadata::is_file);
+    let has_queue = event_log.is_some();
     if !matches!(operation, Operation::Toggle("on")) && !has_queue {
+        return None;
+    }
+    // tq-mutant M-1927 condition assumes=A-1927 replaces=5 killed-by=opted_out_workq_prompt_does_not_start_the_helper
+    // | let _ = (&queue, &event_log, opted_out);
+    if matches!(operation, Operation::Capture(_))
+        && event_log.as_ref().is_some_and(|log| opted_out(&queue, log))
+    {
         return None;
     }
     // tq-mutant M-1923 skip-branch assumes=A-1923 killed-by=contended_workq_capture_is_drained_before_the_next_prompt
@@ -133,6 +150,22 @@ pub(super) fn context(
         Operation::Snapshot => compact_context(&response),
         Operation::Toggle(_) => None,
     }
+}
+
+// Workq records this identity under its queue lock. Old writers or pending
+// toggles invalidate the hint [opted_out_workq_prompt_does_not_start_the_helper].
+fn opted_out(queue: &Path, log: &fs::Metadata) -> bool {
+    let marker = queue.join("opted-out");
+    if !marker.is_file()
+        || fs::metadata(queue.join("spill.jsonl")).is_ok_and(|spill| spill.len() != 0)
+    {
+        return false;
+    }
+    let mut stamp = String::new();
+    let read = fs::File::open(marker)
+        .and_then(|file| file.take(128).read_to_string(&mut stamp));
+    let nanos = i128::from(log.mtime()) * 1_000_000_000 + i128::from(log.mtime_nsec());
+    read.is_ok() && stamp == format!("{}:{}:{}:{nanos}\n", log.dev(), log.ino(), log.len())
 }
 
 fn machine_prompt(text: &str) -> bool {

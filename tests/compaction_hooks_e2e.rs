@@ -1124,7 +1124,11 @@ async fn timed_hook(command: Command, input: &str) -> Output {
 
 fn timing_fixture(enabled: bool) -> HookRig {
     let rig = HookRig::new(CLAUDE);
-    ready_queue(&rig, enabled);
+    ready_queue(&rig, true);
+    if !enabled {
+        let off = output_within(rig.shell("workq off"), HOOK_TEST_TIMEOUT);
+        assert!(off.status.success(), "{}", String::from_utf8_lossy(&off.stderr));
+    }
     set_threshold(&rig, 137_000);
     // A large complete JSONL prefix makes a full rescan measurable. A warm
     // invocation has the same relevant skill set plus a single new turn.
