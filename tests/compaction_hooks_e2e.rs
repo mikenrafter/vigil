@@ -345,12 +345,9 @@ fn append(path: &Path, row: Value) {
 fn ordered(text: &str, parts: &[&str]) {
     let mut rest = text;
     for part in parts {
-        rest = rest
-            .split_once(part)
-            .unwrap_or_else(|| {
-                panic!("missing or out of order {part:?} in {text:?}");
-            })
-            .1;
+        let found = rest.split_once(part);
+        assert!(found.is_some(), "missing or out of order {part:?} in {text:?}");
+        rest = found.unwrap().1;
     }
 }
 
