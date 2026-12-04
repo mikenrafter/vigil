@@ -84,7 +84,7 @@ impl Payload {
         stat.is_file().then(|| RestartPosition {
             device: stat.dev(),
             inode: stat.ino(),
-            // tq-mutant M-1928 wrong-constant assumes=A-1928 killed-by=confirmed_restarts_deliver_each_transcript_position_once
+            // tq-mutant M-1928 wrong-constant assumes=A-1928 killed-by=confirmed_restarts_deliver_each_transcript_position_once,restart_recovers_after_precompact_claim_contention
             // | offset: 0,
             // | modified: (0, 0),
             offset: stat.len(),

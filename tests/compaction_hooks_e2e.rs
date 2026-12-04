@@ -1366,7 +1366,7 @@ fn lock_file(path: &Path) -> File {
 #[test]
 fn restart_recovers_after_precompact_claim_contention() {
     // why: the next compact boundary can arrive while a prompt owns the claims ledger.
-    // catches: lose the next restart because PreCompact could not write claims.
+    // catches: M-1928 collapse distinct restart positions after a busy PreCompact.
     let rig = HookRig::new(CLAUDE);
     rig.hold(SESSION, "next-compaction-hold");
     assert!(rig.compact().contains("next-compaction-hold"));
