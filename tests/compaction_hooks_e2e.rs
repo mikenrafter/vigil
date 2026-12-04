@@ -1,4 +1,8 @@
 //! Replay redacted client stdin through the shipped hook command.
+#![allow(
+    clippy::bool_assert_comparison,
+    reason = "classify custom assertion diagnostics in Test Quest"
+)]
 mod common;
 
 use chrono::{SecondsFormat, TimeDelta, Utc};
@@ -132,8 +136,9 @@ exit 97"#,
         let mut command = self.command(owner);
         command.args(args);
         let output = output_within(command, Duration::from_secs(10));
-        assert!(
+        assert_eq!(
             output.status.success(),
+            true,
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -194,8 +199,9 @@ exit 97"#,
             "",
             "hook or setup attempted a live provider call"
         );
-        assert!(
+        assert_eq!(
             matches!(self.network.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            true,
             "hook or setup opened a provider transport"
         );
     }
@@ -309,7 +315,7 @@ fn successful_stdout(output: Output, payload: &Value) -> String {
 fn json_output(stdout: &str) -> Value {
     let value: Value = serde_json::from_str(stdout)
         .unwrap_or_else(|error| panic!("expected one hook JSON object, got {error}: {stdout:?}"));
-    assert!(value.is_object(), "{value}");
+    assert_eq!(value.is_object(), true, "{value}");
     value
 }
 
@@ -346,10 +352,7 @@ fn ordered(text: &str, parts: &[&str]) {
     let mut rest = text;
     for part in parts {
         let found = rest.split_once(part);
-        assert!(
-            found.is_some(),
-            "missing or out of order {part:?} in {text:?}"
-        );
+        assert_ne!(found, None, "missing or out of order {part:?} in {text:?}");
         rest = found.unwrap().1;
     }
 }
@@ -405,8 +408,9 @@ fn claude_replays_summary_restart_and_model_visible_postcompact_diagnostic() {
 
     let outputs: Vec<_> = trace.iter().map(|row| rig.hook(row)).collect();
     let instructions = outputs[3].to_lowercase();
-    assert!(
+    assert_eq!(
         serde_json::from_str::<Value>(&outputs[3]).is_err(),
+        true,
         "{instructions}"
     );
     for word in [
@@ -418,13 +422,14 @@ fn claude_replays_summary_restart_and_model_visible_postcompact_diagnostic() {
         "hold",
         "skill",
     ] {
-        assert!(
+        assert_eq!(
             instructions.contains(word),
+            true,
             "missing {word:?} in {instructions:?}"
         );
     }
     let restart = hook_context(&outputs[5], "SessionStart");
-    assert!(restart.contains("claude-live"), "{restart}");
+    assert_eq!(restart.contains("claude-live"), true, "{restart}");
     let other_outputs = [
         &outputs[0],
         &outputs[1],
@@ -434,10 +439,11 @@ fn claude_replays_summary_restart_and_model_visible_postcompact_diagnostic() {
         &outputs[6],
         &outputs[7],
     ];
-    assert!(
+    assert_eq!(
         other_outputs
             .iter()
             .all(|output| !output.contains("claude-live")),
+        true,
         "{outputs:?}"
     );
     assert_eq!(
@@ -487,7 +493,7 @@ fn codex_replays_postcompact_before_restart_and_has_no_plain_summary_carrier() {
     assert_eq!(json_output(&outputs[3]), json!({}));
     assert_eq!(json_output(&outputs[4]), json!({}));
     let restart = hook_context(&outputs[5], "SessionStart");
-    assert!(restart.contains("codex-live"), "{restart}");
+    assert_eq!(restart.contains("codex-live"), true, "{restart}");
     assert!(!hook_context(&outputs[0], "SessionStart").contains("codex-live"));
 }
 
@@ -509,8 +515,9 @@ fn hook_claims_use_native_identity_and_reject_missing_identity() {
     assert_eq!(common::list_files(&rig.sandbox.state_root()), before);
     rig.hook(&pre);
     let first = hook_context(&rig.hook(&restart), "SessionStart");
-    assert!(
+    assert_eq!(
         first.contains("hold-native-one") && !first.contains("hold-native-two"),
+        true,
         "{first}"
     );
     assert!(!hook_context(&rig.hook(&restart), "SessionStart").contains("hold-native-one"));
@@ -520,8 +527,9 @@ fn hook_claims_use_native_identity_and_reject_missing_identity() {
     pre["session_id"] = json!(FOREIGN);
     rig.hook(&pre);
     let second = hook_context(&rig.hook(&restart), "SessionStart");
-    assert!(
+    assert_eq!(
         second.contains("hold-native-two") && !second.contains("hold-native-one"),
+        true,
         "{second}"
     );
 }
@@ -540,8 +548,9 @@ fn packaged_compact_launcher_recovers_from_missing_partial_and_hanging_vigil() {
         let rig = HookRig::new(provider);
         let restart = rig.event("SessionStart", Some("compact"));
         rig.hold(SESSION, "normal-live");
-        assert!(
+        assert_eq!(
             rig.compact().contains("normal-live"),
+            true,
             "healthy restart control"
         );
         // The package test adapter generates the compact-only launcher with this binary path.
@@ -564,8 +573,9 @@ fn packaged_compact_launcher_recovers_from_missing_partial_and_hanging_vigil() {
             let began = Instant::now();
             let output =
                 common::finish_within(start(command, &restart.to_string()), Duration::from_secs(1));
-            assert!(
+            assert_eq!(
                 began.elapsed() < Duration::from_millis(500),
+                true,
                 "compact fallback missed the 250 ms deadline plus scheduling allowance"
             );
             assert_eq!(
@@ -608,8 +618,9 @@ fn restart_reads_fresh_owned_holds_and_quota_before_skill_rereads() {
     rig.turn(184_000);
     rig.hook(&rig.event("PostToolUse", None));
     let instructions = rig.hook(&pre);
-    assert!(
+    assert_eq!(
         !instructions.contains(&old_reset) && !instructions.contains("22% left"),
+        true,
         "{instructions}"
     );
 
@@ -634,8 +645,9 @@ fn restart_reads_fresh_owned_holds_and_quota_before_skill_rereads() {
             "model=claude-haiku-5-5",
         ],
     );
-    assert!(
+    assert_eq!(
         dispatched["advice"].to_string().contains("does not fit"),
+        true,
         "setup forecast: {dispatched}"
     );
     post["compact_summary"] = json!(format!(
@@ -652,11 +664,16 @@ fn restart_reads_fresh_owned_holds_and_quota_before_skill_rereads() {
         &["new-live-hold", "13% left", "does not fit", skill],
     );
     let hold_section = context.split("13% left").next().unwrap();
-    assert!(
+    assert_eq!(
         hold_section.contains("keepalive") && hold_section.to_lowercase().contains("background"),
+        true,
         "{context}"
     );
-    assert!(context.contains(&reset), "missing current reset: {context}");
+    assert_eq!(
+        context.contains(&reset),
+        true,
+        "missing current reset: {context}"
+    );
     for stale in [
         "outgoing-hold",
         "unrelated-hold",
@@ -665,8 +682,9 @@ fn restart_reads_fresh_owned_holds_and_quota_before_skill_rereads() {
         "17h",
         "184k",
     ] {
-        assert!(
+        assert_eq!(
             !context.contains(stale),
+            true,
             "stale or foreign {stale:?} in {context:?}"
         );
     }
@@ -701,8 +719,9 @@ fn restart_reports_expired_usage_as_unknown_even_with_a_live_timed_run() {
             "model=gpt-6-sol",
         ],
     );
-    assert!(
+    assert_eq!(
         dispatched["advice"].to_string().contains("does not fit"),
+        true,
         "fresh control: {dispatched}"
     );
     rig.hook(&rig.event("PreCompact", None));
@@ -715,7 +734,11 @@ fn restart_reports_expired_usage_as_unknown_even_with_a_live_timed_run() {
     );
     ordered(&context, &["expiry-live-hold", "unknown"]);
     for stale in ["13% left", "does not fit", "run fits", &expired_reset] {
-        assert!(!context.contains(stale), "expired {stale:?} in {context:?}");
+        assert_eq!(
+            !context.contains(stale),
+            true,
+            "expired {stale:?} in {context:?}"
+        );
     }
 }
 
@@ -749,8 +772,9 @@ fn prompt_and_tool_claim_each_band_and_skill_revision_once_then_rearm() {
     let tool = rig.event("PostToolUse", None);
     rig.turn(136_000);
     let baseline = for_event(&rig, &prompt);
-    assert!(
+    assert_eq!(
         !baseline.contains("compact or hand off") && !baseline.contains("race-rules.md"),
+        true,
         "{baseline}"
     );
     rig.turn(138_000);
@@ -771,34 +795,40 @@ fn prompt_and_tool_claim_each_band_and_skill_revision_once_then_rearm() {
     assert_eq!(both.matches("race-rules.md").count(), 1, "{both}");
 
     rig.turn(223_000);
-    assert!(
+    assert_eq!(
         !for_event(&rig, &tool).contains("compact or hand off"),
+        true,
         "next band starts at 237k"
     );
     rig.turn(238_000);
-    assert!(
+    assert_eq!(
         for_event(&rig, &prompt).contains("compact or hand off"),
+        true,
         "237k band was never delivered"
     );
     rig.turn(150_000);
-    assert!(
+    assert_eq!(
         !for_event(&rig, &tool).contains("compact or hand off"),
+        true,
         "retreat inside the tier cannot lower the high-water mark"
     );
     rig.turn(239_000);
-    assert!(
+    assert_eq!(
         !for_event(&rig, &tool).contains("compact or hand off"),
+        true,
         "same high-water band was replayed"
     );
-    assert!(
+    assert_eq!(
         !for_event(&rig, &prompt).contains("race-rules.md"),
+        true,
         "claimed skill edit repeated"
     );
 
     write(&rules, "revision two has different content\n");
     let locks = hook_ledger_locks(&rig);
-    assert!(
+    assert_eq!(
         !for_event(&rig, &tool).contains("race-rules.md"),
+        true,
         "busy claim escaped before commit"
     );
     drop(locks);
@@ -809,15 +839,17 @@ fn prompt_and_tool_claim_each_band_and_skill_revision_once_then_rearm() {
         1,
         "{restart}"
     );
-    assert!(
+    assert_eq!(
         !restart.contains("race-rules.md"),
+        true,
         "already delivered revision: {restart}"
     );
     rig.turn(136_000);
     assert!(!for_event(&rig, &prompt).contains("compact or hand off"));
     rig.turn(139_000);
-    assert!(
+    assert_eq!(
         for_event(&rig, &tool).contains("compact or hand off"),
+        true,
         "new crossing after drop was lost"
     );
 }
@@ -837,8 +869,9 @@ fn hook_ledger_locks(rig: &HookRig) -> Vec<File> {
             lock
         })
         .collect();
-    assert!(
+    assert_eq!(
         !locks.is_empty(),
+        true,
         "no Store lock created by a claimed hook event"
     );
     locks
@@ -861,12 +894,12 @@ fn eligible_prompt_tool_and_restart_never_probe_even_during_setup() {
     rig.usage("claude", 87, 0, 9600);
     rig.turn(549_000);
     let prompt = for_event(&rig, &rig.event("UserPromptSubmit", None));
-    assert!(prompt.contains("compact or hand off"), "{prompt}");
+    assert_eq!(prompt.contains("compact or hand off"), true, "{prompt}");
     rig.turn(649_000);
     let tool = for_event(&rig, &rig.event("PostToolUse", None));
-    assert!(tool.contains("compact or hand off"), "{tool}");
+    assert_eq!(tool.contains("compact or hand off"), true, "{tool}");
     let restart = rig.compact();
-    assert!(restart.contains("13% left"), "{restart}");
+    assert_eq!(restart.contains("13% left"), true, "{restart}");
     rig.assert_no_probes();
 }
 
@@ -939,15 +972,20 @@ fn workq_owner_capture_preserves_existing_order_and_utf8_compact_budget() {
         &owner,
         &["m8", "Read signed acceptance", "Verify release checklist"],
     );
-    assert!(
+    assert_eq!(
         owner.lines().count() <= 6 && owner.chars().count() <= 600,
+        true,
         "{owner}"
     );
     let mut machine = prompt.clone();
     machine["prompt"] =
         json!("<task-notification>Machine prompt must stay silent</task-notification>");
     let machine_response = for_event(&rig, &machine);
-    assert!(!machine_response.contains("captured"), "{machine_response}");
+    assert_eq!(
+        !machine_response.contains("captured"),
+        true,
+        "{machine_response}"
+    );
     prompt["prompt_id"] = json!("00000000-0000-4000-8000-000000000098");
     assert!(for_event(&rig, &prompt).contains("m9"));
     let rows: Vec<Value> = fs::read_to_string(&inbox)
@@ -978,13 +1016,15 @@ fn workq_owner_capture_preserves_existing_order_and_utf8_compact_budget() {
             "[truncated",
         ],
     );
-    assert!(
+    assert_eq!(
         queue.len() + "workq:".len() <= 6000,
+        true,
         "{} bytes in Workq",
         queue.len() + "workq:".len()
     );
-    assert!(
+    assert_eq!(
         !queue.contains('�') && !queue.contains("END-OF-OWNER-REQUEST"),
+        true,
         "{queue}"
     );
 }
@@ -1019,8 +1059,9 @@ fn installed_prompt_and_tool_launcher_p95_is_under_fifty_ms() {
                         let output =
                             runtime.block_on(timed_hook(rig.shell(&command), &payload.to_string()));
                         let context = hook_context(&successful_stdout(output, &payload), event);
-                        assert!(
+                        assert_eq!(
                             context.contains("compact or hand off"),
+                            true,
                             "{event}: {context}"
                         );
                         rig.assert_no_probes();
@@ -1092,8 +1133,15 @@ fn installed_prompt_and_tool_launcher_p95_is_under_fifty_ms() {
             }
         }
     }
-    assert_eq!(accepted_captures, 400, "four enabled prompt cohorts must retain 100 each");
-    assert!(slowest_p95 < Duration::from_millis(50), "slowest p95: {slowest_p95:?}");
+    assert_eq!(
+        accepted_captures, 400,
+        "four enabled prompt cohorts must retain 100 each"
+    );
+    assert_eq!(
+        slowest_p95 < Duration::from_millis(50),
+        true,
+        "slowest p95: {slowest_p95:?}"
+    );
 }
 
 async fn timed_hook(command: Command, input: &str) -> Output {
@@ -1125,7 +1173,12 @@ fn timing_fixture(enabled: bool) -> HookRig {
     ready_queue(&rig, true);
     if !enabled {
         let off = output_within(rig.shell("workq off"), HOOK_TEST_TIMEOUT);
-        assert!(off.status.success(), "{}", String::from_utf8_lossy(&off.stderr));
+        assert_eq!(
+            off.status.success(),
+            true,
+            "{}",
+            String::from_utf8_lossy(&off.stderr)
+        );
     }
     set_threshold(&rig, 137_000);
     // A large complete JSONL prefix makes a full rescan measurable. A warm
@@ -1176,7 +1229,7 @@ fn switched_claude_registrations_deliver_queue_and_snapshot_once_without_legacy_
         let mut prompt = rig.event("UserPromptSubmit", None);
         prompt["prompt"] = json!("Switched config owner request");
         let context = registered_context(&rig, &config, &prompt);
-        assert!(context.contains("m1"), "{context}");
+        assert_eq!(context.contains("m1"), true, "{context}");
         registered_context(&rig, &config, &rig.event("PreCompact", None));
         let context = registered_context(&rig, &config, &restart);
         ordered(
@@ -1196,7 +1249,7 @@ fn switched_claude_registrations_deliver_queue_and_snapshot_once_without_legacy_
         ] {
             assert_eq!(context.matches(needle).count(), 1, "{context}");
         }
-        assert!(!context.contains(LEGACY_WARNING), "{context}");
+        assert_eq!(!context.contains(LEGACY_WARNING), true, "{context}");
         // The retired transport never claimed the queued message.
         assert!(
             matches!(rig.legacy.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
@@ -1211,14 +1264,16 @@ fn registered_context(rig: &HookRig, settings: &str, event: &Value) -> String {
         .find_map(|key| event[key].as_str())
         .unwrap_or("");
     let commands = installed_commands(settings, name, discriminator);
-    assert!(
+    assert_eq!(
         !commands.is_empty(),
+        true,
         "no installed hooks matched {name}({discriminator})"
     );
     let mut context = String::new();
     for script in commands {
-        assert!(
+        assert_eq!(
             !script.contains("UW_DAEMON_URL="),
+            true,
             "generate test settings without an embedded Usagewindow daemon address"
         );
         let output = common::finish_within(
@@ -1253,11 +1308,12 @@ fn assert_legacy_warning_is_pending(rig: &HookRig, restart: &Value) {
     rig.configure(&mut old_hook, SESSION);
     let child = start(old_hook, &restart.to_string());
     let mut stream = None;
-    assert!(
+    assert_eq!(
         common::wait_until(Duration::from_secs(1), || {
             stream = rig.legacy.accept().ok().map(|(stream, _)| stream);
             stream.is_some()
         }),
+        true,
         "the old hook must reach the queued status endpoint"
     );
     let mut stream = stream.unwrap();
@@ -1266,8 +1322,9 @@ fn assert_legacy_warning_is_pending(rig: &HookRig, restart: &Value) {
         .unwrap();
     let mut request = [0; 8192];
     let count = stream.read(&mut request).unwrap();
-    assert!(
+    assert_eq!(
         request[..count].starts_with(b"POST /api/hooks"),
+        true,
         "{:?}",
         String::from_utf8_lossy(&request[..count])
     );
@@ -1387,7 +1444,7 @@ fn compact_summary_is_not_skill_evidence() {
             "skill-fixture/SKILL.md",
         ],
     );
-    assert!(!context.contains("build-loop/SKILL.md"), "{context}");
+    assert_eq!(!context.contains("build-loop/SKILL.md"), true, "{context}");
 }
 
 #[test]
@@ -1402,11 +1459,12 @@ fn bounded_hold_scan_reports_incompleteness() {
         File::create(watches.join(format!("{index}.tmp"))).unwrap();
     }
     let context = rig.compact();
-    assert!(
+    assert_eq!(
         context.contains("hold list incomplete; run vigil hold list"),
+        true,
         "{context}"
     );
-    assert!(!context.contains("create a Vigil hold"), "{context}");
+    assert_eq!(!context.contains("create a Vigil hold"), true, "{context}");
 }
 
 #[test]
@@ -1541,7 +1599,10 @@ fn opted_out_workq_prompt_does_not_start_the_helper() {
     let touched = rig.sandbox.input("workq-started");
     write_script(
         &helper,
-        &format!("touch '{}'\nprintf '%s' '{{\"version\":1,\"enabled\":false}}'", touched.display()),
+        &format!(
+            "touch '{}'\nprintf '%s' '{{\"version\":1,\"enabled\":false}}'",
+            touched.display()
+        ),
     );
     prompt["prompt"] = json!("A regular owner prompt while opted out");
     rig.hook(&prompt);
@@ -1550,6 +1611,13 @@ fn opted_out_workq_prompt_does_not_start_the_helper() {
     // An older writer can opt back in by appending to the queue log.
     append(&rig.queue().join("events.jsonl"), json!({"op":"on","t":0}));
     rig.hook(&prompt);
-    assert!(touched.exists(), "a stale opt-out marker must allow the helper");
-    assert!(!launched_while_off, "a current opt-out marker must avoid startup");
+    assert_eq!(
+        touched.exists(),
+        true,
+        "a stale opt-out marker must allow the helper"
+    );
+    assert_eq!(
+        !launched_while_off, true,
+        "a current opt-out marker must avoid startup"
+    );
 }
