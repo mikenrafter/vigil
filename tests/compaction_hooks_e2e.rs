@@ -1412,6 +1412,33 @@ fn confirmed_restarts_deliver_each_transcript_position_once() {
 }
 
 #[test]
+fn unrelated_transcript_append_does_not_reopen_a_restart_claim() {
+    // why: a normal turn may be written before the same compact hook is replayed.
+    // proves: CLAIM(restart-position)
+    // catches: M-1934 use the current transcript length as the compact record offset.
+    let rig = HookRig::new(CLAUDE);
+    rig.hold(SESSION, "one-compaction-hold");
+    assert!(rig.compact().contains("one-compaction-hold"));
+    let restart = rig.event("SessionStart", Some("compact"));
+    assert_eq!(json_output(&rig.hook(&restart)), json!({}));
+    rig.turn(12_000);
+    assert_eq!(json_output(&rig.hook(&restart)), json!({}));
+}
+
+#[test]
+fn restart_without_a_compact_record_delivers_current_context_on_replay() {
+    // why: a compact SessionStart can arrive before its transcript record is available.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(12_000);
+    let restart = rig.event("SessionStart", Some("compact"));
+    rig.hold(SESSION, "first-live-hold");
+    assert!(for_event(&rig, &restart).contains("first-live-hold"));
+    rig.hold(SESSION, "new-live-hold");
+    let context = for_event(&rig, &restart);
+    assert_eq!(context.contains("new-live-hold"), true, "{context}");
+}
+
+#[test]
 fn restart_keeps_independent_sections_when_claims_are_unavailable() {
     // why: a lock or I/O failure should leave the fresh hold, quota and skill context readable.
     // catches: M-1918 return only the fallback when claims are unavailable.
@@ -1675,4 +1702,56 @@ fn opted_out_workq_prompt_does_not_start_the_helper() {
         !launched_while_off, true,
         "a current opt-out marker must avoid startup"
     );
+}
+
+#[test]
+fn staged_claude_hooks_leave_workq_to_the_legacy_hook() {
+    // why: both staged registrations run the legacy Workq hook alongside Vigil.
+    let rig = HookRig::new(CLAUDE);
+    ready_queue(&rig, true);
+    let helper = rig.binaries.join("workq");
+    if helper.is_symlink() {
+        fs::remove_file(&helper).unwrap();
+    }
+    let calls = rig.sandbox.input("workq-calls");
+    write_script(
+        &helper,
+        &format!(
+            "cat >> '{}'\nprintf '\\n' >> '{}'\nprintf '%s' '{{\"version\":1,\"enabled\":true}}'",
+            calls.display(),
+            calls.display()
+        ),
+    );
+    fs::write(&calls, "").unwrap();
+
+    let mut prompt = rig.event("UserPromptSubmit", None);
+    prompt["prompt"] = json!("An ordinary owner request");
+    let restart = rig.event("SessionStart", Some("compact"));
+    let deliver = |slot: &str, event: &Value, workq: &str| {
+        let mut launcher = Command::new(env!("CARGO_BIN_EXE_vigil-hook-launcher"));
+        rig.configure(&mut launcher, SESSION);
+        launcher
+            .args(["--provider", CLAUDE, "--slot", slot, "--vigil"])
+            .arg(rig.binaries.join("vigil"))
+            .env("VIGIL_HOOK_WORKQ", workq);
+        successful_stdout(
+            common::finish_within(start(launcher, &event.to_string()), HOOK_TEST_TIMEOUT),
+            event,
+        );
+    };
+
+    deliver("prompt", &prompt, "1");
+    deliver("compact", &restart, "1");
+    let actions: Vec<_> = fs::read_to_string(&calls)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["action"].clone())
+        .collect();
+    assert_eq!(actions, [json!("capture"), json!("snapshot")]);
+
+    fs::write(&calls, "").unwrap();
+    append(&rig.transcript, json!({"type":"user", "isCompactSummary":true}));
+    deliver("prompt", &prompt, "0");
+    deliver("compact", &restart, "0");
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "");
 }
