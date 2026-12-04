@@ -1522,3 +1522,32 @@ fn workq_refuses_a_capture_that_would_cross_the_cap() {
     );
     assert_eq!(fs::metadata(inbox).unwrap().len(), before);
 }
+
+#[test]
+#[ignore = "requires the installed Workq data command"]
+fn opted_out_workq_prompt_does_not_start_the_helper() {
+    // why: the normal opted-out prompt path pays no process startup after the CLI records off.
+    // catches: M-1927 launch the helper even when the opt-out marker still matches the queue.
+    let rig = HookRig::new(CLAUDE);
+    ready_queue(&rig, true);
+    let mut prompt = rig.event("UserPromptSubmit", None);
+    prompt["prompt"] = json!("workq off");
+    rig.hook(&prompt);
+
+    let helper = rig.binaries.join("workq");
+    fs::remove_file(&helper).unwrap();
+    let touched = rig.sandbox.input("workq-started");
+    write_script(
+        &helper,
+        &format!("touch '{}'\nprintf '%s' '{{\"version\":1,\"enabled\":false}}'", touched.display()),
+    );
+    prompt["prompt"] = json!("A regular owner prompt while opted out");
+    rig.hook(&prompt);
+    let launched_while_off = touched.exists();
+
+    // An older writer can opt back in by appending to the queue log.
+    append(&rig.queue().join("events.jsonl"), json!({"op":"on","t":0}));
+    rig.hook(&prompt);
+    assert!(touched.exists(), "a stale opt-out marker must allow the helper");
+    assert!(!launched_while_off, "a current opt-out marker must avoid startup");
+}
