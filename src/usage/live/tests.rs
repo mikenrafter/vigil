@@ -2,7 +2,7 @@ use super::*;
 use crate::testing::{Behavior, FakeHttpServer, spec_instant, write_file, write_script};
 use crate::usage::polling::Window;
 
-const TOKEN: &str = "sk-ant-oat01-fixture-token";
+const TOKEN: &str = "fixture-bearer-token";
 
 /// A home with Claude credentials holding [`TOKEN`].
 fn home_with_credentials() -> tempfile::TempDir {
