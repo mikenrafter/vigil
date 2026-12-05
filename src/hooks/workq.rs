@@ -89,8 +89,7 @@ pub(super) fn context(
     // tq-mutant M-1914 condition assumes=A-1914 killed-by=workq_owner_capture_preserves_existing_order_and_utf8_compact_budget
     // | let event_log: Option<fs::Metadata> = None;
     let event_log = fs::metadata(&events).ok().filter(fs::Metadata::is_file);
-    let has_queue = event_log.is_some();
-    if !matches!(operation, Operation::Toggle("on")) && !has_queue {
+    if matches!(operation, Operation::Snapshot) && event_log.is_none() {
         return None;
     }
     // tq-mutant M-1927 condition assumes=A-1927 replaces=5 killed-by=opted_out_workq_prompt_does_not_start_the_helper
@@ -101,7 +100,7 @@ pub(super) fn context(
         return None;
     }
     // tq-mutant M-1923 skip-branch assumes=A-1923 replaces=1 killed-by=contended_workq_capture_is_drained_before_the_next_prompt
-    // | if has_queue && std::fs::File::open(&events).ok()?.try_lock_shared().is_err() { return None; }
+    // | if event_log.is_some() && std::fs::File::open(&events).ok()?.try_lock_shared().is_err() { return None; }
     // | let request = match operation {
     let request = match operation {
         Operation::Toggle(action) => json!({"version": 1, "session": session, "action": action}),

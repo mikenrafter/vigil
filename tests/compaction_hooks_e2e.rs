@@ -1671,6 +1671,32 @@ fn workq_refuses_a_capture_that_would_cross_the_cap() {
 }
 
 #[test]
+fn fresh_workq_owner_prompt_reaches_the_helper_without_opt_in() {
+    // why: a missing event log is the normal first prompt, not an opt-out.
+    // catches: the old fast path discarded that prompt before calling WorkQ.
+    let rig = HookRig::new(CLAUDE);
+    assert!(!rig.queue().exists());
+    let helper = rig.binaries.join("workq");
+    if helper.is_symlink() {
+        fs::remove_file(&helper).unwrap();
+    }
+    let calls = rig.sandbox.input("first-workq-request");
+    write_script(
+        &helper,
+        &format!(
+            "cat > '{}'\nprintf '%s' '{{\"version\":1,\"enabled\":true}}'",
+            calls.display()
+        ),
+    );
+    let mut prompt = rig.event("UserPromptSubmit", None);
+    prompt["prompt"] = json!("Start a first owner work item");
+    rig.hook(&prompt);
+    let request: Value = serde_json::from_str(&fs::read_to_string(&calls).unwrap()).unwrap();
+    assert_eq!(request["action"], "capture");
+    assert_eq!(request["prompt"], "Start a first owner work item");
+}
+
+#[test]
 #[ignore = "requires the installed Workq data command"]
 fn opted_out_workq_prompt_does_not_start_the_helper() {
     // why: the normal opted-out prompt path pays no process startup after the CLI records off.
