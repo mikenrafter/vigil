@@ -300,32 +300,12 @@ fn claude_latest_input_crosses_notice_and_advice_on_both_agent_surfaces() {
 }
 
 #[test]
-fn codex_uses_last_token_count_and_each_recorded_context_window() {
-    // why: lifetime totals and a global window warn on otherwise small turns.
+fn codex_advises_at_200k_and_reports_each_recorded_window() {
     // proves: CLAIM(context-codex-window)
-    // catches: M-222 use cumulative tokens, treat cached input as additional, or use one hard-coded window.
+    // catches: M-222 use a different default threshold.
     // catches: M-232 reset remaining cache life to the full TTL on every read.
-    // reaches: when the recorded window is 125k or 625k, then the first crossing is near 100k or 500k respectively.
-    for (window, cases) in [
-        (
-            125_000,
-            [
-                (99_000, false),
-                (101_000, true),
-                (499_000, false),
-                (501_000, false),
-            ],
-        ),
-        (
-            625_000,
-            [
-                (99_000, false),
-                (101_000, false),
-                (499_000, false),
-                (501_000, true),
-            ],
-        ),
-    ] {
+    for window in [258_000, 625_000] {
+        let cases = [(199_999, false), (200_000, true), (201_000, false)];
         let rig = ContextRig::new(("CODEX_THREAD_ID", CODEX));
         rig.hold();
         let advice = format!("{CODEX}:advise");
@@ -347,10 +327,11 @@ fn codex_uses_last_token_count_and_each_recorded_context_window() {
                 (
                     thresholds(&envelope),
                     &codex["context_tokens"],
+                    &codex["context_window"],
                     &codex["cache_ttl_s"],
                     remaining_from_turn
                 ),
-                (expected, &count, &json!(300), true),
+                (expected, &count, &json!(window), &json!(300), true),
                 "{tokens}/{window}: {snapshot} / {envelope}"
             );
         }
@@ -950,20 +931,20 @@ fn codex_missing_window_reuses_same_model_window_without_rearming() {
     };
     rig.hold();
     model("first");
-    rig.codex_turn(101_000, 125_000);
+    rig.codex_turn(201_000, 258_000);
     let first = rig.tick("known-first", "5");
-    rig.codex_count(CODEX, 102_000, None);
+    rig.codex_count(CODEX, 202_000, None);
     let intermediate = rig.tick("missing-window", "5");
     let snapshot = rig.usage();
     model("second");
-    rig.codex_count(CODEX, 99_000, None);
+    rig.codex_count(CODEX, 202_500, None);
     let switched = rig.tick("switched", "5");
     let switched_snapshot = rig.usage();
-    rig.codex_turn(103_000, 125_000);
+    rig.codex_turn(203_000, 258_000);
     let known_again = rig.tick("known-again", "5");
-    rig.codex_turn(99_000, 125_000);
+    rig.codex_turn(199_000, 258_000);
     let dropped = rig.tick("dropped", "5");
-    rig.codex_turn(104_000, 125_000);
+    rig.codex_count(CODEX, 204_000, None);
     let crossed = rig.tick("crossed-again", "5");
 
     let advise = format!("{CODEX}:advise");
@@ -979,13 +960,13 @@ fn codex_missing_window_reuses_same_model_window_without_rearming() {
             &reading(&switched_snapshot, CODEX)["context_window"],
         ),
         (
-            vec![(advise.as_str(), Some(101_000.0))],
+            vec![(advise.as_str(), Some(201_000.0))],
             vec![],
             vec![],
             vec![],
             vec![],
-            vec![(advise.as_str(), Some(104_000.0))],
-            &json!(125_000),
+            vec![(advise.as_str(), Some(204_000.0))],
+            &json!(258_000),
             &Value::Null,
         )
     );
@@ -1093,7 +1074,6 @@ fn antigravity_advice_identifies_the_session_count_and_threshold_on_both_surface
 
 #[test]
 fn codex_override_advice_names_the_effective_threshold_on_both_surfaces() {
-    // catches: M-269 claim a token override is 80% of the recorded window.
     // reaches: when a configured 100k tier triggers in a 250k window, then both surfaces report the effective threshold.
     let rig = ContextRig::new(("CODEX_THREAD_ID", CODEX));
     rig.hold();

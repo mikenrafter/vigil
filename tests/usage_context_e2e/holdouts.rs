@@ -152,7 +152,7 @@ with sqlite3.connect(path) as db:
     let active = rig.usage();
     let active_return = rig.tick("active-return", "30");
 
-    // 80% of 625k is 500k. Only the bound 511k rollout is both held and above it.
+    // Only the bound 511k rollout is both held and above the 200k default.
     assert_eq!(
         (
             &reading(&bound, CODEX)["context_tokens"],

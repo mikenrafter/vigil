@@ -53,7 +53,7 @@ const MAX_GEN_METADATA_ROWS: usize = 256;
 const CLAUDE_NOTICE_TOKENS: u64 = 400_000;
 const CLAUDE_ADVISE_TOKENS: u64 = 500_000;
 /// Codex: advise at this share of the recorded model window.
-const CODEX_ADVISE_PERCENT: u64 = 80;
+const CODEX_ADVISE_TOKENS: u64 = 200_000;
 /// Antigravity (any model, ruling 1): advise a fresh agent.
 // ↳ CLAIM(context-antigravity-harness)
 // tq-mutant M-223 wrong-constant assumes=A-123 killed-by=neon_uses_latest_db_context_and_names_the_fresh_agent_rule
@@ -123,7 +123,7 @@ impl Vigil {
             // | if true {
             if bands.advice.is_none_or(|(last_tier, high)| last_tier != tier || band > high) {
                 bands.advice = Some((tier, band));
-                output.push(threshold_advice(&reading, &measured, ADVISE, tier, &overrides, now));
+                output.push(threshold_advice(&reading, &measured, ADVISE, tier, now));
             }
         } else {
             // tq-mutant M-1921 condition assumes=A-1921 killed-by=unknown_codex_window_preserves_advice_claim
@@ -136,7 +136,7 @@ impl Vigil {
             if let Some((_, tier)) = active.iter().find(|(key, _)| *key == NOTICE)
                 && bands.notice != Some(*tier)
             {
-                output.push(threshold_advice(&reading, &measured, NOTICE, *tier, &overrides, now));
+                output.push(threshold_advice(&reading, &measured, NOTICE, *tier, now));
             }
         }
         bands.notice = active.iter().find(|(key, _)| *key == NOTICE).map(|(_, tier)| *tier);
@@ -213,9 +213,9 @@ impl Measured {
     fn expires_in_s(&self, now: Timestamp) -> Option<u64> {
         let ttl = self.cache_ttl_s?;
         let age = now.secs_since(self.written_at?).max(0);
-        // CLAIM(context-cache-expiry): remaining cache life counts from the last write, never from the read [slice 7 contract "Cache line"; usage_context_e2e codex_uses_last_token_count_and_each_recorded_context_window, neon_uses_latest_db_context_and_names_the_fresh_agent_rule]
+        // CLAIM(context-cache-expiry): remaining cache life counts from the last write, never from the read [slice 7 contract "Cache line"; usage_context_e2e codex_advises_at_200k_and_reports_each_recorded_window, neon_uses_latest_db_context_and_names_the_fresh_agent_rule]
         // ↳ CLAIM(context-cache-expiry)
-        // tq-mutant M-232 wrong-argument assumes=A-132 killed-by=codex_uses_last_token_count_and_each_recorded_context_window,neon_uses_latest_db_context_and_names_the_fresh_agent_rule
+        // tq-mutant M-232 wrong-argument assumes=A-132 killed-by=codex_advises_at_200k_and_reports_each_recorded_window,neon_uses_latest_db_context_and_names_the_fresh_agent_rule
         // | Some(ttl.saturating_sub(0 * age as u64))
         Some(ttl.saturating_sub(age as u64))
     }
@@ -606,7 +606,7 @@ impl ContextReader {
                     // tq-mutant M-226 constant-result assumes=A-126 replaces=1 killed-by=threshold_rearms_after_a_drop_and_keeps_notice_and_advice_separate,concurrent_keepalive_returns_deliver_one_crossing_between_them
                     // | if true {
                     if !state.above.contains(tier) {
-                        advice.push(threshold_advice(reading, measured, tier, threshold, &overrides, now));
+                        advice.push(threshold_advice(reading, measured, tier, threshold, now));
                         state.above.insert(tier.to_owned());
                     }
                 }
@@ -669,7 +669,7 @@ impl ContextReader {
                     // | let active: Vec<(&'static str, u64)> = active_tiers(tiers_of(measured, &overrides), measured.tokens).into_iter().filter(|(tier, _)| *tier == ADVISE).collect();
                     let active = active_tiers(tiers_of(measured, &overrides), measured.tokens);
                     for (tier, threshold) in active {
-                        advice.push(threshold_advice(reading, measured, tier, threshold, &overrides, now));
+                        advice.push(threshold_advice(reading, measured, tier, threshold, now));
                     }
                     rows.push(json!({
                         "session_id": reading.session_id,
@@ -711,11 +711,11 @@ fn tiers_of(measured: &Measured, overrides: &Overrides) -> Tiers {
         // tq-mutant M-281 condition assumes=A-181 killed-by=real_claude_model_name_gets_the_default_tiers
         // | Harness::Claude => Tiers::default(),
         Harness::Claude => Tiers { notice: Some(CLAUDE_NOTICE_TOKENS), advise: Some(CLAUDE_ADVISE_TOKENS) },
-        // CLAIM(context-codex-window): Codex advises at 80% of the session's recorded model window, with no tier when no window is recorded [slice 7 contract "Thresholds"; usage_context_e2e codex_uses_last_token_count_and_each_recorded_context_window]
+        // CLAIM(context-codex-window): Codex advises at 200,000 tokens by default even when the transcript omits the model window [owner ruling 2026-12-04; usage_context_e2e codex_advises_at_200k_and_reports_each_recorded_window]
         // ↳ CLAIM(context-codex-window)
-        // tq-mutant M-222 wrong-constant assumes=A-122 replaces=1 killed-by=codex_uses_last_token_count_and_each_recorded_context_window
-        // | Harness::Codex => Tiers { notice: None, advise: Some(258_000 * CODEX_ADVISE_PERCENT / 100) },
-        Harness::Codex => Tiers { notice: None, advise: measured.window.map(|window| window * CODEX_ADVISE_PERCENT / 100) },
+        // tq-mutant M-222 wrong-constant assumes=A-122 replaces=1 killed-by=codex_advises_at_200k_and_reports_each_recorded_window
+        // | Harness::Codex => Tiers { notice: None, advise: Some(258_000) },
+        Harness::Codex => Tiers { notice: None, advise: Some(CODEX_ADVISE_TOKENS) },
         // ↳ CLAIM(context-antigravity-harness)
         // tq-mutant M-233 condition assumes=A-133 killed-by=a_claude_model_on_antigravity_gets_the_fresh_agent_rule_not_the_claude_tiers,antigravity_claude_uses_its_harness_config_and_default
         // | Harness::Antigravity => if measured.model.as_deref().is_some_and(|model| model.starts_with("claude")) { Tiers { notice: Some(CLAUDE_NOTICE_TOKENS), advise: Some(CLAUDE_ADVISE_TOKENS) } } else { Tiers { notice: None, advise: Some(ANTIGRAVITY_ADVISE_TOKENS) } },
@@ -755,20 +755,16 @@ fn thousands(tokens: u64) -> String {
 const FRESH_AGENT_RULE: &str = "Start a fresh agent. Its cache lasts about 4–5 min, so a long context re-reads uncached each turn.";
 
 /// Threshold advice names the session, count, effective threshold and action.
-fn threshold_advice(reading: &Reading, measured: &Measured, tier: &str, threshold: u64, overrides: &Overrides, now: Timestamp) -> Advice {
+fn threshold_advice(reading: &Reading, measured: &Measured, tier: &str, threshold: u64, now: Timestamp) -> Advice {
     let label = &reading.label;
     let harness = if measured.harness == Harness::Antigravity { " (Antigravity)" } else { "" };
     let head = format!("context: {label}{harness} at {} ≥ {}", thousands(measured.tokens), thousands(threshold));
-    // tq-mutant M-269 wrong-argument assumes=A-169 killed-by=codex_override_advice_names_the_effective_threshold_on_both_surfaces
-    // | let default_window = measured.window;
-    let default_window = measured.window.filter(|_| tier_override(measured, overrides).and_then(|tiers| tiers.advise).is_none());
-    let message = match (measured.harness, tier, default_window) {
+    let message = match (measured.harness, tier) {
         // tq-mutant M-268 wrong-argument assumes=A-168 killed-by=antigravity_advice_identifies_the_session_count_and_threshold_on_both_surfaces
-        // | (Harness::Antigravity, ADVISE, _) => format!("Neon crossed {} context tokens. {FRESH_AGENT_RULE}", thousands(threshold)),
-        (Harness::Antigravity, ADVISE, _) => format!("{head} — {FRESH_AGENT_RULE}"),
-        (Harness::Antigravity, _, _) => format!("{head} — plan a fresh agent soon"),
-        (Harness::Codex, ADVISE, Some(window)) => format!("{head} ({CODEX_ADVISE_PERCENT}% of the {} window) — compact or hand off", thousands(window)),
-        (_, ADVISE, _) => format!("{head} — compact or hand off"),
+        // | (Harness::Antigravity, ADVISE) => format!("Neon crossed {} context tokens. {FRESH_AGENT_RULE}", thousands(threshold)),
+        (Harness::Antigravity, ADVISE) => format!("{head} — {FRESH_AGENT_RULE}"),
+        (Harness::Antigravity, _) => format!("{head} — plan a fresh agent soon"),
+        (_, ADVISE) => format!("{head} — compact or hand off"),
         _ => format!("{head} — plan to compact or hand off soon"),
     };
     Advice {
