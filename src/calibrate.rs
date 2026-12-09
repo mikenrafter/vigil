@@ -27,12 +27,38 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cache::CacheNote;
+use crate::cache::{read_tail, CacheNote, Ttl, TtlSource, CODEX_MAX_WINDOW_S, DEFAULT_WINDOW_S, MAX_TRANSCRIPT_LINE_BYTES, MIN_WINDOW_S};
 use crate::clock::Timestamp;
 use crate::store::Store;
+use crate::usage::session_burn::{codex_transcripts, record_time};
 
 /// The shared ledger, under the state root.
 pub const LEDGER_FILE: &str = "cache-calibration.json";
+const MAX_LEDGER_BYTES: u64 = 256 * 1024;
+const LEDGER_WAIT: Duration = Duration::from_secs(1);
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+/// How much of a rollout's end is read: enough to hold the `turn_context`
+/// of a long autonomous turn and the requests around the last wait.
+pub const ROLLOUT_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+/// Below the provider's prompt-cache minimum nothing is cached.
+const MIN_PROMPT_TOKENS: u64 = 1024;
+/// A miss counts against the window only after a wait this close to it.
+const MISS_SLACK_S: u64 = 60;
+/// The request that issued the call may finish this long after it started.
+const BUSY_SLACK_S: i64 = 60;
+/// Time outside vigil's wait (the two requests) a gap may include.
+const OUTSIDE_WAIT_S: i64 = 120;
+/// Wall and monotonic time may differ this much without a suspend.
+const AWAKE_TOLERANCE_S: i64 = 10;
+/// A wake whose next request never comes is dropped after this.
+const PENDING_EXPIRY_S: i64 = 7200;
+/// A thread not seen for this long is forgotten.
+const THREAD_EXPIRY_S: i64 = 86_400;
+/// vigil's call can run this long past its window (advice tail and file work);
+/// 330 s - 270 s in the README's original Codex config.
+const CODEX_TIMEOUT_MARGIN_S: u64 = 60;
+/// Backfill: how long the next request is assumed to have run.
+const BACKFILL_REQUEST_S: u64 = 60;
 
 /// One provider's calibration rule. Bounds live in [`RULES`] so another
 /// provider is one row.
@@ -58,7 +84,7 @@ pub struct Rule {
 pub const RULES: &[(&str, Rule)] = &[("codex", Rule { start_s: 330, step_s: 20, shrink_percent: 60, min_s: 180, max_s: 900, incident_s: 3600, pause_s: 3600 })];
 
 pub fn rule(provider: &str) -> Option<Rule> {
-    todo!()
+    RULES.iter().find(|(name, _)| *name == provider).map(|(_, rule)| *rule)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,17 +107,45 @@ pub struct ModelState {
 
 impl ModelState {
     pub fn new(rule: &Rule) -> ModelState {
-        todo!()
+        ModelState { window_s: rule.start_s, hits: 0, misses: 0, last_miss_at: None, paused_until: None }
     }
 
     pub fn paused(&self, at: Timestamp) -> bool {
-        todo!()
+        self.paused_until.is_some_and(|until| at < until)
     }
 
     /// Apply one classified wake that blocked for `probe_s`, observed at
-    /// `at`. Returns whether it counted.
+    /// `at`. Every outcome is counted in `hits`/`misses`; the return says
+    /// whether it was evidence about the current window (and so could move it).
     pub fn apply(&mut self, rule: &Rule, outcome: Outcome, probe_s: u64, at: Timestamp) -> bool {
-        todo!()
+        // ↳ CLAIM(calibrate-rule)
+        match outcome {
+            Outcome::Hit => {
+                self.hits += 1;
+                // CLAIM(calibrate-hit-probe): a hit only climbs when the wake blocked for at least the current window; a shorter wait is no evidence for it [brief "never grow on a wrong classification"; calibrate_tests::a_hit_at_a_shorter_wait_than_the_window_is_no_evidence_and_does_not_climb]
+                if probe_s < self.window_s {
+                    return false;
+                }
+                if !self.paused(at) {
+                    self.window_s = (self.window_s + rule.step_s).min(rule.max_s);
+                }
+                true
+            }
+            Outcome::Miss => {
+                self.misses += 1;
+                // A miss after a much longer wait says nothing about this window.
+                if probe_s > self.window_s + MISS_SLACK_S {
+                    return false;
+                }
+                self.window_s = (self.window_s * rule.shrink_percent / 100).clamp(rule.min_s, rule.max_s);
+                let recent = self.last_miss_at.map(|last| at.secs_since(last)).is_some_and(|since| (0..=rule.incident_s as i64).contains(&since));
+                if recent {
+                    self.paused_until = Some(at.plus_secs(rule.pause_s));
+                }
+                self.last_miss_at = Some(at);
+                true
+            }
+        }
     }
 }
 
@@ -111,12 +165,12 @@ pub struct Usage {
 
 /// The `token_count` usages of rollout bytes, oldest first.
 pub fn rollout_usages(bytes: &[u8]) -> Vec<Usage> {
-    todo!()
+    scan(bytes).0
 }
 
 /// The model of the newest `turn_context` in rollout bytes.
 pub fn rollout_model(bytes: &[u8]) -> Option<String> {
-    todo!()
+    scan(bytes).1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,7 +182,30 @@ pub enum Verdict {
 
 /// Hit, miss or ignored, for the request `next` that followed `prev`.
 pub fn classify(prev: &Usage, next: &Usage) -> Verdict {
-    todo!()
+    if prev.input < MIN_PROMPT_TOKENS {
+        return Verdict::Ignored("prompt too small");
+    }
+    if next.restarts != prev.restarts {
+        return Verdict::Ignored("session restarted");
+    }
+    // Compaction rewrites the prompt: its reuse says nothing about the cache.
+    if next.compactions != prev.compactions || u128::from(next.input) * 10 < u128::from(prev.input) * 9 {
+        return Verdict::Ignored("prompt shrank");
+    }
+    match (&prev.model, &next.model) {
+        (Some(before), Some(after)) if before != after => return Verdict::Ignored("model changed"),
+        (Some(_), Some(_)) => {}
+        _ => return Verdict::Ignored("model unknown"),
+    }
+    // ↳ CLAIM(calibrate-classify): reuse = cached(next) / input(prev); >= 0.8 hit, < 0.2 miss, else ignored
+    let (cached, previous) = (u128::from(next.cached) * 10, u128::from(prev.input));
+    if cached >= previous * 8 {
+        Verdict::Hit
+    } else if cached < previous * 2 {
+        Verdict::Miss
+    } else {
+        Verdict::Ignored("partial reuse")
+    }
 }
 
 /// A full, quiet keepalive wait, kept until the next request shows whether
@@ -147,7 +224,9 @@ pub struct Wake {
 /// Whether a wait of `monotonic` from `started_at` to `ended_at` (wall) ran
 /// with the host awake.
 pub fn awake(started_at: Timestamp, ended_at: Timestamp, monotonic: Duration) -> bool {
-    todo!()
+    let wall = ended_at.secs_since(started_at);
+    let monotonic = i64::try_from(monotonic.as_secs()).unwrap_or(i64::MAX);
+    (wall - monotonic).abs() <= AWAKE_TOLERANCE_S
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,7 +238,29 @@ pub enum Resolution {
 
 /// Judge `wake` against the rollout `usages` read at `now`.
 pub fn resolve(wake: &Wake, usages: &[Usage], now: Timestamp) -> Resolution {
-    todo!()
+    if !wake.awake {
+        return Resolution::Ignored("host suspended");
+    }
+    let Some(next) = usages.iter().find(|usage| usage.at > wake.ended_at) else {
+        return if now.secs_since(wake.ended_at) > PENDING_EXPIRY_S { Resolution::Ignored("no request after the wait") } else { Resolution::NotYet };
+    };
+    let Some(prev) = usages.iter().rev().find(|usage| usage.at <= wake.ended_at) else {
+        return Resolution::Ignored("no request before the wait");
+    };
+    // The request that issued the call may finish just after the call starts.
+    if prev.at.secs_since(wake.started_at) > BUSY_SLACK_S {
+        return Resolution::Ignored("session was busy during the wait");
+    }
+    if next.at.secs_since(prev.at) > wake.ended_at.secs_since(wake.started_at) + OUTSIDE_WAIT_S {
+        return Resolution::Ignored("gap longer than the wait");
+    }
+    let outcome = match classify(prev, next) {
+        Verdict::Hit => Outcome::Hit,
+        Verdict::Miss => Outcome::Miss,
+        Verdict::Ignored(reason) => return Resolution::Ignored(reason),
+    };
+    let model = next.model.clone().expect("classify needs a model");
+    Resolution::Counted { model, outcome, probe_s: wake.interval_s, at: next.at }
 }
 
 /// The ledger file.
@@ -193,7 +294,22 @@ pub enum CalibrationNote {
 /// The window ceiling Codex's own tool timeout allows, from the text of its
 /// `config.toml`.
 pub fn codex_tool_ceiling(config_text: Option<&str>) -> u64 {
-    todo!()
+    let timeout = config_text.and_then(|text| text.parse::<toml_edit::DocumentMut>().ok()).and_then(|document| {
+        let servers = document.get("mcp_servers")?.as_table_like()?;
+        servers
+            .iter()
+            .filter_map(|(name, server)| {
+                let server = server.as_table_like()?;
+                let command = server.get("command").and_then(|item| item.as_str()).unwrap_or_default();
+                let is_vigil = name == "vigil" || Path::new(command).file_name().is_some_and(|file| file == "vigil");
+                let timeout = server.get("tool_timeout_sec")?;
+                let secs = timeout.as_integer().and_then(|secs| u64::try_from(secs).ok()).or_else(|| timeout.as_float().filter(|secs| *secs >= 0.0).map(|secs| secs as u64))?;
+                is_vigil.then_some(secs)
+            })
+            .min()
+    });
+    // ↳ CLAIM(calibrate-ceiling): the window plus vigil's 60 s tail stays inside Codex's tool timeout; unknown keeps 270 s
+    timeout.map_or(CODEX_MAX_WINDOW_S, |secs| secs.saturating_sub(CODEX_TIMEOUT_MARGIN_S))
 }
 
 /// What a call needs to record its wake.
@@ -206,23 +322,92 @@ pub struct Probe {
 /// The window of a Codex orchestrator call, and the probe that records its
 /// wake (`None` on a fallback).
 pub fn plan_codex(store: &Store, thread: Option<&str>, sessions_dir: Option<&Path>, now: Timestamp) -> (CacheNote, Option<Probe>) {
-    todo!()
+    let rule = rule("codex").expect("codex has a rule");
+    let fallback = |reason: &str| {
+        let note = CacheNote {
+            ttl: Ttl::FiveMinutes,
+            source: TtlSource::CodexDefault,
+            interval_s: DEFAULT_WINDOW_S,
+            credit_check: None,
+            calibration: Some(CalibrationNote::Fallback { fallback: reason.to_owned() }),
+        };
+        (note, None)
+    };
+    let Some(thread) = thread else { return fallback("no CODEX_THREAD_ID") };
+    let Some(sessions_dir) = sessions_dir else { return fallback("no Codex sessions directory") };
+    let Some(rollout) = find_rollout(sessions_dir, thread) else { return fallback("no Codex rollout for this session") };
+    let Ok(tail) = read_tail(&rollout, ROLLOUT_TAIL_BYTES) else { return fallback("the Codex rollout is unreadable") };
+    let (usages, tail_model) = scan(&tail);
+    let learn = |ledger: &mut Ledger| {
+        ledger.threads.retain(|_, entry| now.secs_since(entry.seen_at) <= THREAD_EXPIRY_S);
+        let entry = ledger.threads.entry(thread.to_owned()).or_insert(ThreadState { seen_at: now, model: None, pending: None });
+        entry.seen_at = now;
+        if tail_model.is_some() {
+            entry.model.clone_from(&tail_model);
+        }
+        let pending = entry.pending.take();
+        let model = entry.model.clone();
+        if let Some(wake) = pending {
+            // A rollout other than the one the wait was recorded against is a restarted session.
+            let resolution = if wake.rollout == rollout { resolve(&wake, &usages, now) } else { Resolution::Ignored("session restarted") };
+            match resolution {
+                Resolution::NotYet => ledger.threads.get_mut(thread).expect("entry inserted above").pending = Some(wake),
+                Resolution::Ignored(_) => {}
+                Resolution::Counted { model, outcome, probe_s, at } => {
+                    ledger.models.entry(model_key("codex", &model)).or_insert_with(|| ModelState::new(&rule)).apply(&rule, outcome, probe_s, at);
+                }
+            }
+        }
+        model.map(|model| {
+            let state = ledger.models.get(&model_key("codex", &model)).cloned().unwrap_or_else(|| ModelState::new(&rule));
+            (model, state)
+        })
+    };
+    let learned = match store.update_ledger(LEDGER_FILE, MAX_LEDGER_BYTES, LEDGER_WAIT, learn) {
+        Ok(Some(learned)) => learned,
+        // Busy or unwritable: use what is there without learning this time.
+        _ => {
+            let ledger = read_ledger(store);
+            tail_model.or_else(|| ledger.threads.get(thread).and_then(|entry| entry.model.clone())).map(|model| {
+                let state = ledger.models.get(&model_key("codex", &model)).cloned().unwrap_or_else(|| ModelState::new(&rule));
+                (model, state)
+            })
+        }
+    };
+    let Some((model, state)) = learned else { return fallback("no model in the Codex rollout") };
+    let config = sessions_dir.parent().map(|home| home.join("config.toml"));
+    let config_text = config.and_then(|path| read_bounded(&path, MAX_CONFIG_BYTES)).and_then(|bytes| String::from_utf8(bytes).ok());
+    let ceiling_s = codex_tool_ceiling(config_text.as_deref()).min(rule.max_s);
+    // CLAIM(calibrate-never-longer): the call never blocks longer than the calibrated window, nor past Codex's tool timeout [brief "Fallbacks"; calibrate_tests::a_model_with_no_state_starts_at_330_s_within_codex_s_tool_timeout]
+    let interval_s = state.window_s.clamp(rule.min_s, rule.max_s).min(ceiling_s).max(MIN_WINDOW_S);
+    let calibration = CalibrationNote::Learned { model, window_s: state.window_s, hits: state.hits, misses: state.misses, paused: state.paused(now), ceiling_s };
+    let note = CacheNote { ttl: Ttl::Unknown, source: TtlSource::Calibrated, interval_s, credit_check: None, calibration: Some(calibration) };
+    (note, Some(Probe { thread: thread.to_owned(), rollout }))
 }
 
 /// Remember a full, quiet wait of the probe's session (best effort).
 pub fn record_wake(store: &Store, probe: &Probe, wake: Wake, now: Timestamp) {
-    todo!()
+    let _ = store.update_ledger(LEDGER_FILE, MAX_LEDGER_BYTES, LEDGER_WAIT, |ledger: &mut Ledger| {
+        let entry = ledger.threads.entry(probe.thread.clone()).or_insert(ThreadState { seen_at: now, model: None, pending: None });
+        entry.seen_at = now;
+        entry.pending = Some(wake);
+    });
 }
 
 /// The ledger as it is now (bounded, unlocked read; empty when missing or foreign).
 pub fn read_ledger(store: &Store) -> Ledger {
-    todo!()
+    read_bounded(&store.root().join(LEDGER_FILE), MAX_LEDGER_BYTES).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
 /// Forget the learned state of `model` (`<provider>/<model>` or a bare model
 /// name), or of every model. Returns how many were removed.
 pub fn reset(store: &Store, model: Option<&str>) -> std::io::Result<usize> {
-    todo!()
+    let removed = store.update_ledger(LEDGER_FILE, MAX_LEDGER_BYTES, LEDGER_WAIT, |ledger: &mut Ledger| {
+        let before = ledger.models.len();
+        ledger.models.retain(|key, _| model.is_some_and(|model| key != model && key.split_once('/').is_none_or(|(_, name)| name != model)));
+        before - ledger.models.len()
+    })?;
+    removed.ok_or_else(|| std::io::Error::other("the calibration ledger is busy"))
 }
 
 /// What a backfill did.
@@ -239,6 +424,164 @@ pub struct Backfill {
 
 /// Seed models that have no state from every Codex rollout under
 /// `sessions_dir`, with the same classification.
-pub fn backfill(store: &Store, sessions_dir: &Path, now: Timestamp) -> std::io::Result<Backfill> {
-    todo!()
+pub fn backfill(store: &Store, sessions_dir: &Path) -> std::io::Result<Backfill> {
+    let rule = rule("codex").expect("codex has a rule");
+    let mut report = Backfill::default();
+    let mut observed: Vec<(Timestamp, String, Outcome, u64)> = Vec::new();
+    for (_, _, path) in codex_transcripts(sessions_dir) {
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        report.rollouts += 1;
+        let usages = rollout_usages(&bytes);
+        for pair in usages.windows(2) {
+            let gap_s = u64::try_from(pair[1].at.secs_since(pair[0].at)).unwrap_or(0);
+            // Shorter gaps say nothing about any window within the bounds.
+            if gap_s < rule.min_s {
+                continue;
+            }
+            let (outcome, probe_s) = match classify(&pair[0], &pair[1]) {
+                // The gap ends when the next request finished; assume it ran up to a minute.
+                Verdict::Hit => (Outcome::Hit, gap_s.saturating_sub(BACKFILL_REQUEST_S)),
+                Verdict::Miss => (Outcome::Miss, gap_s),
+                Verdict::Ignored(_) => continue,
+            };
+            let model = pair[1].model.clone().expect("classify needs a model");
+            observed.push((pair[1].at, model_key("codex", &model), outcome, probe_s));
+        }
+    }
+    observed.sort_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)));
+    let mut seeded: BTreeMap<String, ModelState> = BTreeMap::new();
+    for (at, key, outcome, probe_s) in observed {
+        match outcome {
+            Outcome::Hit => report.hits += 1,
+            Outcome::Miss => report.misses += 1,
+        }
+        seeded.entry(key).or_insert_with(|| ModelState::new(&rule)).apply(&rule, outcome, probe_s, at);
+    }
+    let written = store.update_ledger(LEDGER_FILE, MAX_LEDGER_BYTES, LEDGER_WAIT, |ledger: &mut Ledger| {
+        let (mut fresh, mut kept) = (Vec::new(), Vec::new());
+        for (key, state) in seeded {
+            if ledger.models.contains_key(&key) {
+                kept.push(key);
+            } else {
+                ledger.models.insert(key.clone(), state);
+                fresh.push(key);
+            }
+        }
+        (fresh, kept)
+    })?;
+    let (fresh, kept) = written.ok_or_else(|| std::io::Error::other("the calibration ledger is busy"))?;
+    report.seeded = fresh;
+    report.kept = kept;
+    Ok(report)
+}
+
+fn model_key(provider: &str, model: &str) -> String {
+    format!("{provider}/{model}")
+}
+
+/// The newest rollout of `thread` under `sessions_dir`.
+fn find_rollout(sessions_dir: &Path, thread: &str) -> Option<PathBuf> {
+    codex_transcripts(sessions_dir).into_iter().filter(|(_, session, _)| session == thread).max().map(|(_, _, path)| path)
+}
+
+fn read_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let file = crate::meter::MeteredFile::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= max_bytes).then_some(bytes)
+}
+
+/// A record too long to parse is still recognised by its start: Codex writes
+/// `timestamp`, `ordinal` and `type` before the payload.
+static RECORD_START: std::sync::LazyLock<regex::bytes::Regex> =
+    std::sync::LazyLock::new(|| regex::bytes::Regex::new(r#"^\{"timestamp":"[^"]*",(?:"ordinal":\d+,)?"type":"([a-z_]+)""#).expect("valid regex"));
+
+/// Usages, oldest first, and the newest `turn_context` model.
+fn scan(bytes: &[u8]) -> (Vec<Usage>, Option<String>) {
+    let (mut usages, mut model, mut restarts, mut compactions) = (Vec::new(), None, 0, 0);
+    for line in bytes.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()) {
+        let record: Option<serde_json::Value> = (line.len() <= MAX_TRANSCRIPT_LINE_BYTES).then(|| serde_json::from_slice(line).ok()).flatten();
+        let kind = match &record {
+            Some(record) => record.get("type").and_then(serde_json::Value::as_str).map(str::to_owned),
+            None => RECORD_START.captures(&line[..line.len().min(256)]).map(|found| String::from_utf8_lossy(&found[1]).into_owned()),
+        };
+        match kind.as_deref() {
+            Some("session_meta") => restarts += 1,
+            Some("compacted") => compactions += 1,
+            Some("turn_context") => {
+                if let Some(found) = record.as_ref().and_then(|record| record.pointer("/payload/model")).and_then(serde_json::Value::as_str) {
+                    model = Some(found.to_owned());
+                }
+            }
+            Some("event_msg") => {
+                let Some(record) = record else { continue };
+                if record.pointer("/payload/type").and_then(serde_json::Value::as_str) != Some("token_count") {
+                    continue;
+                }
+                let Some(last) = record.pointer("/payload/info/last_token_usage") else { continue };
+                let (Some(at), Some(input)) = (record_time(&record), last.get("input_tokens").and_then(serde_json::Value::as_u64)) else { continue };
+                let cached = last.get("cached_input_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                usages.push(Usage { at, input, cached, model: model.clone(), restarts, compactions });
+            }
+            _ => {}
+        }
+    }
+    (usages, model)
+}
+
+/// `vigil calibrate`.
+impl crate::engine::Vigil {
+    /// The ledger's learned models with the rule they follow, as JSON.
+    pub fn calibration_report(&self) -> serde_json::Value {
+        let now = self.clock.now();
+        let models: serde_json::Map<String, serde_json::Value> = read_ledger(&self.store)
+            .models
+            .into_iter()
+            .map(|(key, state)| {
+                let paused = state.paused(now);
+                let mut value = serde_json::to_value(&state).unwrap_or_default();
+                value["paused"] = paused.into();
+                (key, value)
+            })
+            .collect();
+        let rules: serde_json::Map<String, serde_json::Value> = RULES
+            .iter()
+            .map(|(provider, rule)| {
+                let value = serde_json::json!({"start_s": rule.start_s, "step_s": rule.step_s, "shrink_percent": rule.shrink_percent,
+                    "min_s": rule.min_s, "max_s": rule.max_s, "incident_s": rule.incident_s, "pause_s": rule.pause_s});
+                ((*provider).to_owned(), value)
+            })
+            .collect();
+        serde_json::json!({"models": models, "rules": rules})
+    }
+
+    /// One line per learned model; a note when there are none.
+    pub fn calibration_lines(&self) -> Vec<String> {
+        let now = self.clock.now();
+        let ledger = read_ledger(&self.store);
+        if ledger.models.is_empty() {
+            return vec!["no calibrated models yet (Codex starts at 330 s)".to_owned()];
+        }
+        ledger
+            .models
+            .iter()
+            .map(|(key, state)| {
+                let paused = match state.paused_until.filter(|_| state.paused(now)) {
+                    Some(until) => format!(", climbing paused until {}", serde_json::to_value(until).ok().and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_default()),
+                    None => String::new(),
+                };
+                format!("{key}: window {} s, {} hits, {} misses{paused}", state.window_s, state.hits, state.misses)
+            })
+            .collect()
+    }
+
+    pub fn calibration_reset(&self, model: Option<&str>) -> std::io::Result<usize> {
+        reset(&self.store, model)
+    }
+
+    pub fn calibration_backfill(&self) -> std::io::Result<Backfill> {
+        let dir = self.config.context.codex_sessions_dir.as_deref().ok_or_else(|| std::io::Error::other("no Codex sessions directory (set CODEX_HOME or HOME)"))?;
+        backfill(&self.store, dir)
+    }
 }

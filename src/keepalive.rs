@@ -298,6 +298,8 @@ struct Looked {
 struct CallPlan {
     orchestrator: bool,
     window: CacheNote,
+    /// A calibrated Codex window: a full, quiet wait is recorded for it.
+    probe: Option<crate::calibrate::Probe>,
 }
 
 impl CallPlan {
@@ -413,6 +415,7 @@ impl crate::engine::Vigil {
         let plan = self.plan_call(&request, &covered);
         let max_s = plan.window.interval_s;
         let started = Instant::now();
+        let started_at = self.clock.now();
         let budget_end = started + Duration::from_secs(max_s);
         // ↳ CLAIM(peers-registry): keep the guard through return, error or cancellation.
         let mut registration = self.register_call(&covered, plan.orchestrator, plan.window.interval_s).ok();
@@ -440,6 +443,7 @@ impl crate::engine::Vigil {
                 }
             };
             self.remember_last_call(&covered, &call, answer.0.now).await;
+            self.record_calibration_wake(&plan, started, started_at);
             answer.1.pipeline_alarms = call.pipeline_alarms;
             // ↳ CLAIM(verdict-transition)
             usage_advice.extend(self.forecast_transitions(&covered.iter().map(ToString::to_string).collect::<Vec<_>>()));
@@ -469,7 +473,29 @@ impl crate::engine::Vigil {
             agent: &self.agent,
             projects_dir: self.config.claude_projects_dir.as_deref(),
         });
-        CallPlan { orchestrator, window }
+        // Only a Codex orchestrator's automatic window is calibrated (calibrate.rs).
+        let (window, probe) = if window.source == crate::cache::TtlSource::CodexDefault {
+            let sources = &self.config.context;
+            crate::calibrate::plan_codex(&self.store, sources.codex_thread_id.as_deref(), sources.codex_sessions_dir.as_deref(), self.clock.now())
+        } else {
+            (window, None)
+        };
+        CallPlan { orchestrator, window, probe }
+    }
+
+    /// A calibrated call that blocked its whole window leaves a wake for the
+    /// next call to classify; one that a watch ended early leaves nothing.
+    fn record_calibration_wake(&self, plan: &CallPlan, started: Instant, started_at: Timestamp) {
+        let Some(probe) = plan.probe.as_ref() else { return };
+        let elapsed = started.elapsed();
+        let interval_s = plan.window.interval_s;
+        if elapsed.as_secs() + 2 < interval_s {
+            return;
+        }
+        let ended_at = self.clock.now();
+        let awake = crate::calibrate::awake(started_at, ended_at, elapsed);
+        let wake = crate::calibrate::Wake { rollout: probe.rollout.clone(), started_at, ended_at, interval_s, awake };
+        crate::calibrate::record_wake(&self.store, probe, wake, ended_at);
     }
 
     /// AI4 / A13: record on every covered, still pending watch that an

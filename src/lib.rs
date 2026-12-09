@@ -3,7 +3,8 @@
 //!
 //! Module map: `watch`/`store`/`tick` (watches and their files), `keepalive`
 //! (the blocking call), `peers` (same-session call registry),
-//! `cache` (call window from the prompt-cache TTL),
+//! `cache` (call window from the prompt-cache TTL), `calibrate` (learned
+//! Codex window),
 //! `attention` (early wake rules), `hold` + `items` (holds and their work
 //! items), `credit` + `monitor` (the orchestrator's
 //! credit check and hook), `advisory`/`advisory_store`/`advisory_eval` (rules

@@ -131,6 +131,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The Codex cache-window calibrator: what it has learned per model.
+    Calibrate {
+        #[command(subcommand)]
+        command: CalibrateCommand,
+    },
     /// Print the current advice (operator rules for agents), for hooks and
     /// scripts: one `id: message` line per advisory, or JSON with --json.
     Advice {
@@ -156,6 +161,22 @@ enum Command {
         #[command(subcommand)]
         command: AdvisoryCommand,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum CalibrateCommand {
+    /// Each model's learned window, hits, misses and pause; JSON with --json.
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Forget one model's learned window (`codex/<model>` or `<model>`), or all.
+    Reset {
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Seed models that have no state from existing Codex rollout logs.
+    Backfill,
 }
 
 #[derive(Debug, Subcommand)]
@@ -632,6 +653,35 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             }
             Ok(0)
         }
+        Command::Calibrate { command } => match command {
+            CalibrateCommand::Show { json: true } => {
+                print_json(&vigil.calibration_report())?;
+                Ok(0)
+            }
+            CalibrateCommand::Show { json: false } => {
+                for line in vigil.calibration_lines() {
+                    println!("{line}");
+                }
+                Ok(0)
+            }
+            CalibrateCommand::Reset { model } => {
+                let removed = vigil.calibration_reset(model.as_deref())?;
+                println!("forgot {removed} model(s)");
+                Ok(0)
+            }
+            CalibrateCommand::Backfill => {
+                let report = vigil.calibration_backfill()?;
+                println!(
+                    "read {} rollouts: {} hits, {} misses; seeded {}; kept {}",
+                    report.rollouts,
+                    report.hits,
+                    report.misses,
+                    if report.seeded.is_empty() { "none".to_owned() } else { report.seeded.join(", ") },
+                    if report.kept.is_empty() { "none".to_owned() } else { report.kept.join(", ") }
+                );
+                Ok(0)
+            }
+        },
         Command::Advice { json } => {
             let report = vigil.advice_report().await?;
             if json {

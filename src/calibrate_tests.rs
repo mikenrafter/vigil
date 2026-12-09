@@ -559,11 +559,11 @@ fn backfill_seeds_models_without_state_using_the_same_classification() {
             token_line(t(620), 31_000, 0),
         ],
     );
-    let report = backfill(&store, &sessions, t(10_000)).unwrap();
+    let report = backfill(&store, &sessions).unwrap();
     assert_eq!((report.rollouts, report.hits, report.misses), (1, 1, 1));
     assert_eq!(report.seeded, vec![format!("codex/{MODEL}")]);
     assert_eq!(read_ledger(&store).models[&format!("codex/{MODEL}")].window_s, 210);
-    let again = backfill(&store, &sessions, t(10_000)).unwrap();
+    let again = backfill(&store, &sessions).unwrap();
     assert_eq!((again.seeded.len(), again.kept.clone()), (0, vec![format!("codex/{MODEL}")]));
 }
 
@@ -610,6 +610,11 @@ async fn a_codex_orchestrator_learns_its_window_across_keepalive_calls() {
     assert_eq!(second["cache"]["interval_s"], 350);
     let pending = read_ledger(&vigil.store).threads[THREAD].pending.clone();
     assert_eq!(pending.map(|wake| wake.interval_s), Some(350), "the full 350 s wait is recorded");
+    // `vigil calibrate show` reads the same ledger.
+    assert_eq!(vigil.calibration_lines(), vec![format!("codex/{MODEL}: window 350 s, 1 hits, 0 misses")]);
+    assert_eq!(vigil.calibration_report()["models"][format!("codex/{MODEL}")]["window_s"], 350);
+    assert_eq!(vigil.calibration_reset(None).unwrap(), 1);
+    assert_eq!(vigil.calibration_lines(), vec!["no calibrated models yet (Codex starts at 330 s)".to_string()]);
 }
 
 #[tokio::test(start_paused = true)]
