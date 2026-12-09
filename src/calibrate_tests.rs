@@ -268,6 +268,40 @@ fn misses_within_60_s_are_one_eviction_and_two_evictions_in_an_hour_pause_climbi
 }
 
 #[test]
+fn chained_misses_pause_climbing_from_the_first_event_in_each_group() {
+    // why: S2 regression. Advancing the grouping boundary on every miss
+    //      absorbs a sustained bad period forever, even with ineligible probes.
+    // catches: grouping against the latest miss instead of the group's first event.
+    let rule = codex_rule();
+    for times in [[0, 50, 100], [0, 60, 120]] {
+        let mut state = ModelState::new(&rule);
+        for at in times {
+            state.apply(&rule, Outcome::Miss, 330, t(at));
+        }
+        let last = times[2];
+        assert_eq!(state.paused_until, Some(t(last + 3600)), "chain {times:?}");
+        assert_eq!((state.window_s, state.misses), (198, 3));
+        assert!(state.apply(&rule, Outcome::Hit, 198, t(last + 1)));
+        assert_eq!(state.window_s, 198, "an eligible hit cannot climb during the pause");
+    }
+}
+
+#[test]
+fn a_legacy_model_without_a_group_anchor_starts_a_new_group() {
+    // why: older ledgers retain last_miss_at but have no known eviction group.
+    // catches: treating the legacy latest-miss timestamp as an existing group.
+    let rule = codex_rule();
+    let mut state: ModelState = serde_json::from_value(json!({
+        "window_s": 198, "hits": 0, "misses": 1, "last_miss_at": t(5000)
+    })).unwrap();
+    state.apply(&rule, Outcome::Miss, 330, t(100));
+    assert_eq!(state.last_miss_at, Some(t(5000)));
+    assert_eq!(state.paused_until, None);
+    state.apply(&rule, Outcome::Miss, 330, t(200));
+    assert_eq!(state.paused_until, Some(t(3800)));
+}
+
+#[test]
 fn the_incident_pause_does_not_depend_on_the_order_misses_are_resolved_in() {
     // why: S2. Sessions return to vigil in any order, so a miss with an
     //      earlier event time can arrive after a later one. Event-time
