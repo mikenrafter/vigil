@@ -73,6 +73,8 @@ pub enum TtlSource {
     AntigravityMeasured,
     Default,
     Explicit,
+    /// Learned from Codex rollouts (`calibrate.rs`).
+    Calibrated,
 }
 
 /// The envelope's `cache` field (AI3).
@@ -85,13 +87,17 @@ pub struct CacheNote {
     /// AI2': the newest credit check made in this call, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit_check: Option<CreditCheck>,
+    /// The calibrated window's state, or why the Codex window fell back to
+    /// the default (`calibrate.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<crate::calibrate::CalibrationNote>,
 }
 
 impl CacheNote {
     /// The window of a caller that is not the orchestrator, or whose cache is
     /// not known: `unknown`, `default`, 270 s (150 s under an Antigravity signal).
     pub const fn unknown_default(identity: Identity<'_>) -> CacheNote {
-        CacheNote { ttl: Ttl::Unknown, source: TtlSource::Default, interval_s: identity.default_window_s(), credit_check: None }
+        CacheNote { ttl: Ttl::Unknown, source: TtlSource::Default, interval_s: identity.default_window_s(), credit_check: None, calibration: None }
     }
 }
 
@@ -215,18 +221,18 @@ pub fn choose_window(request: &WindowRequest<'_>) -> CacheNote {
     // CLAIM(A2-explicit): an explicit window wins, within 30 s and the identity's ceiling [red-report A2, R2-A1; cache::an_explicit_max_s_wins_and_is_clamped_to_the_transport_limit]
     if let Some(explicit) = request.explicit_s {
         let interval_s = explicit.clamp(MIN_WINDOW_S, identity.window_ceiling_s());
-        return CacheNote { ttl: Ttl::Unknown, source: TtlSource::Explicit, interval_s, credit_check: None };
+        return CacheNote { ttl: Ttl::Unknown, source: TtlSource::Explicit, interval_s, credit_check: None, calibration: None };
     }
     if !request.orchestrator {
         return CacheNote::unknown_default(identity);
     }
     match identity {
-        Identity::Codex => CacheNote { ttl: Ttl::FiveMinutes, source: TtlSource::CodexDefault, interval_s: DEFAULT_WINDOW_S, credit_check: None },
-        Identity::Antigravity => CacheNote { ttl: Ttl::FiveMinutes, source: TtlSource::AntigravityMeasured, interval_s: ANTIGRAVITY_WINDOW_S, credit_check: None },
+        Identity::Codex => CacheNote { ttl: Ttl::FiveMinutes, source: TtlSource::CodexDefault, interval_s: DEFAULT_WINDOW_S, credit_check: None, calibration: None },
+        Identity::Antigravity => CacheNote { ttl: Ttl::FiveMinutes, source: TtlSource::AntigravityMeasured, interval_s: ANTIGRAVITY_WINDOW_S, credit_check: None, calibration: None },
         Identity::Ambiguous { .. } | Identity::Unknown => CacheNote::unknown_default(identity),
         Identity::Claude { session_id } => match request.projects_dir.and_then(|dir| ttl_of_session(dir, session_id)) {
-            Some(Ttl::OneHour) => CacheNote { ttl: Ttl::OneHour, source: TtlSource::ClaudeTranscript, interval_s: ONE_HOUR_WINDOW_S, credit_check: None },
-            Some(Ttl::FiveMinutes) => CacheNote { ttl: Ttl::FiveMinutes, source: TtlSource::ClaudeTranscript, interval_s: DEFAULT_WINDOW_S, credit_check: None },
+            Some(Ttl::OneHour) => CacheNote { ttl: Ttl::OneHour, source: TtlSource::ClaudeTranscript, interval_s: ONE_HOUR_WINDOW_S, credit_check: None, calibration: None },
+            Some(Ttl::FiveMinutes) => CacheNote { ttl: Ttl::FiveMinutes, source: TtlSource::ClaudeTranscript, interval_s: DEFAULT_WINDOW_S, credit_check: None, calibration: None },
             Some(Ttl::Unknown) | None => CacheNote::unknown_default(identity),
         },
     }
@@ -789,7 +795,7 @@ mod tests {
     }
 
     fn note(ttl: Ttl, source: TtlSource, interval_s: u64) -> CacheNote {
-        CacheNote { ttl, source, interval_s, credit_check: None }
+        CacheNote { ttl, source, interval_s, credit_check: None, calibration: None }
     }
 
     #[test]

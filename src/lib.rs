@@ -20,6 +20,7 @@ pub mod board;
 pub mod board_html;
 pub mod attention;
 pub mod cache;
+pub mod calibrate;
 pub mod cap;
 pub mod clock;
 pub mod config;
@@ -76,6 +77,8 @@ mod advisory_tests;
 mod auto_interval_tests;
 #[cfg(test)]
 mod board_tests;
+#[cfg(test)]
+mod calibrate_tests;
 #[cfg(test)]
 mod disk_full_tests;
 #[cfg(test)]

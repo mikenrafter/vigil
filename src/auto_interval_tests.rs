@@ -377,7 +377,7 @@ async fn a_codex_orchestrator_gets_270_s_from_the_codex_default() {
     let (id, _) = quiet_watch(&rig, &vigil, "w", 300, 7200, |_| {}).await;
     let envelope = call(&vigil, &id, None, Some(true)).await;
     assert_eq!(envelope["waited_s"], 270);
-    assert_eq!(cache_without_start_check(&envelope), json!({"ttl": "5m", "source": "codex-default", "interval_s": 270}));
+    assert_eq!(cache_without_start_check(&envelope), json!({"ttl": "5m", "source": "codex-default", "interval_s": 270, "calibration": {"fallback": "no CODEX_THREAD_ID"}}));
 }
 
 // --------------------------------------------------- AI6: short calls ----

@@ -170,7 +170,7 @@ pub(crate) mod polling;
 pub(crate) mod live;
 pub(crate) mod report;
 pub(crate) mod context;
-mod session_burn;
+pub(crate) mod session_burn;
 
 mod burst;
 mod forecast;

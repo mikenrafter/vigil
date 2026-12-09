@@ -1215,7 +1215,7 @@ fn codex_is_recognised_from_the_environment_and_gets_the_codex_default() {
     let sandbox = auto_sandbox(true);
     assert!(create_with(&sandbox, "w", serde_json::json!({})).status.success());
     let envelope = fire_and_keepalive(&sandbox, "w", &["--orchestrator"], &[("AGENT", "codex")]);
-    assert_eq!(cache_without_credit_check(&envelope), serde_json::json!({"ttl": "5m", "source": "codex-default", "interval_s": 270}));
+    assert_eq!(cache_without_credit_check(&envelope), serde_json::json!({"ttl": "5m", "source": "codex-default", "interval_s": 270, "calibration": {"fallback": "no CODEX_THREAD_ID"}}));
 
     assert!(create_with(&sandbox, "v", serde_json::json!({})).status.success());
     let claude = fire_and_keepalive(&sandbox, "v", &["--orchestrator"], &[("AGENT", "claude")]);

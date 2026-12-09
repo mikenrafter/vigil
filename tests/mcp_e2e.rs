@@ -752,7 +752,7 @@ async fn an_mcp_server_started_by_codex_never_exceeds_270_s() {
     let sandbox = transcript_sandbox();
     let client = connect_with_env(&sandbox, &[("AGENT", "codex".as_ref())]).await;
     let derived = fired_keepalive(&client, &sandbox, "a", serde_json::json!({}), serde_json::json!({"watch_id": "a", "orchestrator": true})).await;
-    assert_eq!(cache_without_credit_check(&derived), serde_json::json!({"ttl": "5m", "source": "codex-default", "interval_s": 270}));
+    assert_eq!(cache_without_credit_check(&derived), serde_json::json!({"ttl": "5m", "source": "codex-default", "interval_s": 270, "calibration": {"fallback": "no CODEX_THREAD_ID"}}));
     let clamped = fired_keepalive(&client, &sandbox, "b", serde_json::json!({}), serde_json::json!({"watch_id": "b", "orchestrator": true, "max_s": 9999})).await;
     assert_eq!(clamped["max_s"], 270);
     client.cancel().await.unwrap();
