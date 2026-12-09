@@ -270,15 +270,19 @@ claude mcp add vigil -- vigil mcp
 ```
 
 **Codex.** Codex stops a tool call after `tool_timeout_sec`, and progress
-notifications do not reset that timer. Give vigil 330 seconds in
-`~/.codex/config.toml`:
+notifications do not reset that timer. A Codex main session's window is
+learned per model, up to 900 seconds ([calibrator](cache-calibrator.md)), and
+vigil caps each wait at this timeout minus 60 seconds. Give vigil 960 seconds
+in `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.vigil]
 command = "vigil"
 args = ["mcp"]
-tool_timeout_sec = 330
+tool_timeout_sec = 960
 ```
+
+With 330 seconds, every wait stays at 270 seconds and the window never climbs.
 
 **Advice in a hook.** `vigil advice` prints one `id: message` line per
 advisory and exits 0 even when a probe fails. A PreToolUse hook in either

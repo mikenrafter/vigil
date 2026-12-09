@@ -20,7 +20,7 @@ Each return is still a model turn. vigil has not been measured against the sleep
 |---|---|
 | watch | One job: inputs to read, how often, until when, and a rule for when to wake the agent. |
 | tick | One round of reading a watch's inputs. Ticks run only inside a `keepalive` call. |
-| keepalive | The call the agent repeats. It blocks for up to one window (270 seconds by default). |
+| keepalive | The call the agent repeats. It blocks for up to one window (270 seconds by default; learned per model for Codex, see [the calibrator](docs/cache-calibrator.md)). |
 | hold | A watch on the work itself: job ids, process ids, files that appear when work is done. It wakes the agent as each sensed piece ends. |
 | judge | An optional HTTP endpoint that answers typed questions about the inputs (see [Judge](#judge)). |
 | advisory | An operator rule delivered with vigil's wait results, such as "Boat hours are low; run builds locally". |
@@ -47,8 +47,10 @@ For Codex, in `~/.codex/config.toml`:
 [mcp_servers.vigil]
 command = "vigil"
 args = ["mcp"]
-tool_timeout_sec = 330   # Codex otherwise cuts the call before the window ends
+tool_timeout_sec = 960   # Codex otherwise cuts the call before the window ends
 ```
+
+For Codex, vigil learns how long the prompt cache lasts instead of waking every 270 s. Per model it starts at 330 s, adds 20 s for each wait the cache survived and cuts the window to 60% after a miss, between 180 and 900 s ([details](docs/cache-calibrator.md)). A wait never exceeds `tool_timeout_sec` minus 60 s, so with 330 it stays at 270 s. `vigil calibrate show` prints what it has learned.
 
 ## Use
 

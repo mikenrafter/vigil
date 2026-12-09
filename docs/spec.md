@@ -118,7 +118,8 @@ prompt-cache TTL, so every `keepalive` call has a fixed window:
 
 - The window is chosen by vigil, not by the agent: **270 s** by default, and
   up to **3000 s** (50 minutes; it was 3300 s until 2026-11-13)
-  for the orchestrator on a 1-hour prompt cache, and **150 s** for every call
+  for the orchestrator on a 1-hour prompt cache, a **learned 180–900 s** for a
+  Codex orchestrator (`docs/cache-calibrator.md`), and **150 s** for every call
   of an Antigravity-hosted agent: agy kills an MCP tool call at 180 s (see
   "Cache-aware window, time and early attention"). An explicit `max_s` still
   wins, clamped to 30..=3000 (30..=270 for Codex and an ambiguous caller,
@@ -250,8 +251,10 @@ Non-blocking reads and cancel. `watch_status` also reports judge reachability
   a few hundred tokens per tick, not thousands.
 - `cache` and `clock` ride on every blocking return (a `keepalive`), never on
   status or cancel:
-  `"cache": {"ttl": "1h"|"5m"|"unknown", "source": "claude-transcript"|"codex-default"|"antigravity-measured"|"default"|"explicit", "interval_s": 270}`
-  (plus `credit_check` after an orchestrator's credit check) and
+  `"cache": {"ttl": "1h"|"5m"|"unknown", "source": "claude-transcript"|"codex-default"|"calibrated"|"antigravity-measured"|"default"|"explicit", "interval_s": 270}`
+  (plus `credit_check` after an orchestrator's credit check, and
+  `calibration` on a Codex orchestrator's automatic window: the learned
+  state, or `{"fallback": reason}`; `docs/cache-calibrator.md`) and
   `"clock": {"waited_s", "watch_age_s", "since_last_call_s" (null on the first call), "summary"}`.
   `summary` is one plain line, e.g. `waited 55m 0s this call; watching for
   2h 10m; last call 55m ago`.
@@ -461,7 +464,8 @@ must be named as such.
   unreachable, `fire = "judge"` returns an error at `watch_create` that names
   `VIGIL_JUDGE_URL`, instead of failing later. Other fire rules never need it.
 - Wire the MCP server into the agent configs (`docs/integrations.md`):
-  - Codex: `[mcp_servers.vigil]` with `tool_timeout_sec = 330`. Codex's
+  - Codex: `[mcp_servers.vigil]` with `tool_timeout_sec = 960` (330 before
+    the calibrator; a calibrated wait is capped at the timeout minus 60 s). Codex's
     docs say the default is 60 s, its source says 300 s, and it is a hard
     limit that progress does not reset (`docs/findings.md` §3).
   - Claude Code: set `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=280000` in the
@@ -728,7 +732,12 @@ needs a clock in the envelope and an early wake when a job looks stuck.
    with a nonzero `usage.cache_creation` write; `ephemeral_1h_input_tokens > 0`
    gives 1 h and 3000 s (600 s margin; was 3300 s with a 300 s margin until 2026-11-13), else a 5m write gives 5m and 270 s; nothing usable
    gives `unknown` and 270 s. Codex (`AGENT=codex` or any `CODEX_*` variable)
-   is `5m` / `codex-default` / 270 s. Antigravity (non-empty
+   is calibrated (`docs/cache-calibrator.md`): per model, start 330 s, +20 s
+   per cache hit at the current window, x0.6 per miss, within 180..=900 s,
+   two misses within an hour freezing the climb for an hour, capped at
+   Codex's `tool_timeout_sec` minus 60 s (270 s when unset); `unknown` /
+   `calibrated`. With no `CODEX_THREAD_ID`, rollout or model it is `5m` /
+   `codex-default` / 270 s with `calibration.fallback` naming why. Antigravity (non-empty
    `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_AGENT=1`, or nearest known
    agent ancestor named `agy` / `.agy-wrapped`, with no Claude or Codex
    signal) is `5m` / `antigravity-measured` / 150 s. The `5m` wire category
