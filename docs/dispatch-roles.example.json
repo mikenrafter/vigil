@@ -1,0 +1,13 @@
+{
+  "roles": {
+    "implementation": ["sonnet", "sol"],
+    "red": ["sol", "sonnet"],
+    "green": ["sonnet", "sol"],
+    "fix": ["sonnet", "sol"],
+    "review": ["opus", "fable", "neon", "sol"]
+  },
+  "caps": {
+    "claude-worker": 1,
+    "claude-reviewer": 1
+  }
+}

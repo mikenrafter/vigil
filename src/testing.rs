@@ -44,6 +44,7 @@ pub fn default_config() -> Config {
         credit_hook_timeout: Duration::from_secs(10),
         advisories_file: None,
         reminders_file: None,
+        dispatch_roles_file: None,
         orchestrator_confirm: false,
         path: None,
         cold_summary: crate::config::DEFAULT_COLD_SUMMARY.to_string(),

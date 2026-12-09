@@ -1063,6 +1063,34 @@ attention pass raises item overdue through `attention::due`.
   (D8). The item's clock starts at the add; a running keepalive senses it from
   its next tick (it reloads the hold every tick); the call's window is
   unchanged.
+- **Dispatch role and cap advice (UWT-6d).** The advice `hold add` returns
+  (CLI and MCP, CLAIM(dispatch-transport-parity)) and `vigil advice` repeats
+  also says when a run breaks the owner's role table or agent cap. The rules
+  are in `$XDG_CONFIG_HOME/vigil/dispatch-roles.json` (else
+  `~/.config/vigil/`; example: `docs/dispatch-roles.example.json`):
+  `{"roles": {<kind>: [<model family>, ...]}, "caps": {"claude-worker": N,
+  "claude-reviewer": N}}`. Unknown fields, an empty model list, an unknown
+  cap name and a negative cap are errors. `kind` and `model` are the item's
+  `--meta kind=` and `--meta model=`; a model matches a family by whole
+  word, case-insensitively (`claude-opus-5-5` and `opus` are opus,
+  `gpt-6.1-sol` is sol).
+  CLAIM(dispatch-role-cap): advice, never a refusal, with these ids and words:
+  `role-<label>`, `<label>: <kind> runs go to <allowed> here, not <model>.
+  Stop the run and hand it to one of those, or record the owner's exception.`
+  when the model is not in the kind's list; `cap-claude-worker` or
+  `cap-claude-reviewer`, `<label>: <n> Claude workers are live (<labels>),
+  cap <N>. Queue this run or stop one.` when the live Claude items of that
+  class exceed the cap, counted across every live hold. The kind `review` is
+  a reviewer, every other listed kind a worker. Only items on the Claude
+  quota pool count (a Codex or Gemini item, or a Claude model hosted on
+  Antigravity, does not); an ended item stops counting at once. `vigil advice`
+  gives one cap entry for each affected item, sharing the id. An item with
+  `--meta role-exception=<reason>` is not warned and its reason is echoed once
+  (`role-exception-<label>`); it still counts toward the cap for the other
+  items, since the exception covers that run only, and an exception is never
+  inferred. No file, no `kind`, no `model`, a kind the file does not list or
+  a model nothing recognises: no advice. A broken file: one
+  `dispatch-roles unavailable: <reason>` entry (kind `unavailable`).
 - **Each item ends on its own (W42-H3).** At every tick an item is ended when
   its input reads ended (H2), or, for `none`, when `hold done` ended it. Its
   end raises ONE attention event (`kind: attention`, `reason: ended`,

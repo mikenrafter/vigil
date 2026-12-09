@@ -87,6 +87,9 @@ pub struct Config {
     pub cold_summary: String,
     /// Reminder config, re-read at delivery; off disables reminders.
     pub reminders_file: Option<PathBuf>,
+    /// Role table and agent caps for dispatch advice: `$XDG_CONFIG_HOME/vigil/dispatch-roles.json`,
+    /// else `$HOME/.config/vigil/dispatch-roles.json`. No file means no role or cap advice.
+    pub dispatch_roles_file: Option<PathBuf>,
     /// Orchestrator mode asks for the day's token (owner 2026-11-14,
     /// `orchestrator.rs`). Off only in this crate's own test sandboxes.
     pub orchestrator_confirm: bool,
@@ -180,6 +183,9 @@ impl Config {
                     .map(|dir| PathBuf::from(dir).join("vigil/reminders.toml"))
                     .or_else(|| non_empty("HOME").map(|home| PathBuf::from(home).join(".config/vigil/reminders.toml"))),
             },
+            dispatch_roles_file: non_empty("XDG_CONFIG_HOME")
+                .map(|dir| PathBuf::from(dir).join("vigil/dispatch-roles.json"))
+                .or_else(|| non_empty("HOME").map(|home| PathBuf::from(home).join(".config/vigil/dispatch-roles.json"))),
             path: non_empty("PATH"),
             cold_summary: non_empty("VIGIL_COLD_SUMMARY").map_or_else(|| DEFAULT_COLD_SUMMARY.to_string(), |text| text.trim().to_string()),
             orchestrator_confirm: lookup("VIGIL_ORCHESTRATOR_CONFIRM").as_deref() != Some("off"),

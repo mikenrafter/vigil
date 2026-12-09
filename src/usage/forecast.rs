@@ -593,11 +593,16 @@ impl Vigil {
     pub(crate) fn dispatch_advice(&self, watch: &str, label: &str) -> Option<Vec<Advice>> {
         let now = self.clock.now();
         let items = self.live_items(now);
-        let candidate = items.iter().find(|item| item.watch == watch && item.label == label)?;
+        // ↳ CLAIM(dispatch-role-cap): the same role and cap advice, for the item just added.
+        let roles = self.dispatch_role_advice(Some((watch, label)));
+        let Some(candidate) = items.iter().find(|item| item.watch == watch && item.label == label) else {
+            return (!roles.is_empty()).then_some(roles);
+        };
         // ↳ CLAIM(dispatch-transport-parity)
         // tq-mutant M-194 wrong-argument assumes=A-94 killed-by=dispatch_reserve_keeps_quota_visible_and_flags_nonfitting_cli_and_mcp_runs
         // | let advice: Vec<Advice> = self.verdicts(&self.usage_snapshot(), &items, &[candidate], now).into_iter().flat_map(|call| [call.advice.clone(), call.advice]).collect();
-        let advice: Vec<Advice> = self.verdicts(&self.usage_snapshot(), &items, &[candidate], now).into_iter().map(|call| call.advice).collect();
+        let mut advice: Vec<Advice> = self.verdicts(&self.usage_snapshot(), &items, &[candidate], now).into_iter().map(|call| call.advice).collect();
+        advice.extend(roles);
         (!advice.is_empty()).then_some(advice)
     }
 
@@ -607,7 +612,10 @@ impl Vigil {
         let now = self.clock.now();
         let items = self.live_items(now);
         let candidates: Vec<&OpenItem> = items.iter().collect();
-        self.verdicts(&self.usage_snapshot(), &items, &candidates, now).into_iter().map(|call| call.advice).collect()
+        let mut advice: Vec<Advice> = self.verdicts(&self.usage_snapshot(), &items, &candidates, now).into_iter().map(|call| call.advice).collect();
+        // ↳ CLAIM(dispatch-role-cap): the snapshot repeats the role and cap advice of every open item.
+        advice.extend(self.dispatch_role_advice(None));
+        advice
     }
 
     /// Compact restart reports quota and owned dispatches from one stored read.
@@ -737,6 +745,8 @@ impl Vigil {
         self.store.update_ledger(VERDICTS_FILE, MAX_VERDICT_BYTES, LEDGER_WAIT, pass).ok().flatten().flatten().unwrap_or_default()
     }
 }
+
+mod roles;
 
 #[cfg(test)]
 mod tests;

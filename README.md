@@ -122,6 +122,18 @@ Vigil accepts `claude`, `claude-code`, `codex`, `antigravity`, `agy`, and
 when `harness` is absent. For an unknown name Vigil emits
 `forecast-unknown-harness` and falls back to the model's provider.
 
+### Role table and agent caps
+
+`vigil hold add` and `vigil advice` also say when a run breaks your role table
+or agent cap. Put the rules in `$XDG_CONFIG_HOME/vigil/dispatch-roles.json`
+(default `~/.config/vigil/dispatch-roles.json`; start from
+[docs/dispatch-roles.example.json](docs/dispatch-roles.example.json)). Vigil
+reads `--meta kind=` and `--meta model=` from each item. It advises when the
+model is not listed for the kind, or when more Claude workers or reviewers are
+live across all holds than the cap allows. It never refuses a run. Add
+`--meta role-exception=<reason>` to skip both checks for one run. Without the
+file, a `kind` or a recognised `model`, vigil says nothing.
+
 ### Claude context thresholds
 
 Vigil reports a notice at 400,000 context tokens and advises at 500,000 in
