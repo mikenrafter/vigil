@@ -140,19 +140,36 @@ impl ModelState {
             }
             Outcome::Miss => {
                 self.misses += 1;
+                // Every classified miss is evidence of an eviction, whatever wait it followed.
+                self.note_eviction(rule, at);
                 // A miss after a much longer wait says nothing about this window.
                 if probe_s > self.window_s + MISS_SLACK_S {
                     return false;
                 }
                 self.window_s = (self.window_s * rule.shrink_percent / 100).clamp(rule.min_s, rule.max_s);
-                let recent = self.last_miss_at.map(|last| at.secs_since(last)).is_some_and(|since| (0..=rule.incident_s as i64).contains(&since));
-                if recent {
-                    self.paused_until = Some(at.plus_secs(rule.pause_s));
-                }
-                self.last_miss_at = Some(at);
                 true
             }
         }
+    }
+
+    /// Account a classified miss observed at event time `at` for the incident
+    /// pause: a miss more than [`SAME_EVICTION_S`] from the latest one, and
+    /// within `incident_s` of it, is a second eviction. Absolute event-time
+    /// distance, the pause anchored to the later event and the larger
+    /// `paused_until` kept make two misses reach the same state in either
+    /// resolution order; `last_miss_at` never moves back.
+    fn note_eviction(&mut self, rule: &Rule, at: Timestamp) {
+        let Some(last) = self.last_miss_at else {
+            self.last_miss_at = Some(at);
+            return;
+        };
+        let apart = at.secs_since(last).abs();
+        let later = last.max(at);
+        if apart > SAME_EVICTION_S as i64 && apart <= rule.incident_s as i64 {
+            let until = later.plus_secs(rule.pause_s);
+            self.paused_until = Some(self.paused_until.map_or(until, |current| current.max(until)));
+        }
+        self.last_miss_at = Some(later);
     }
 }
 
@@ -164,13 +181,15 @@ pub struct Usage {
     pub cached: u64,
     /// The newest `turn_context` model before it in what was read.
     pub model: Option<String>,
-    /// `session_meta` records seen before it.
+    /// `session_meta` records and cumulative-total resets seen before it.
     pub restarts: u32,
     /// `compacted` records seen before it.
     pub compactions: u32,
 }
 
-/// The `token_count` usages of rollout bytes, oldest first.
+/// The `token_count` usages of rollout bytes, oldest first. A notification
+/// that repeats the previous cumulative total, or has no valid total, is not
+/// a new request and is left out (see [`scan`]).
 pub fn rollout_usages(bytes: &[u8]) -> Vec<Usage> {
     scan(bytes).0
 }
@@ -505,8 +524,19 @@ static RECORD_START: std::sync::LazyLock<regex::bytes::Regex> =
     std::sync::LazyLock::new(|| regex::bytes::Regex::new(r#"^\{"timestamp":"[^"]*",(?:"ordinal":\d+,)?"type":"([a-z_]+)""#).expect("valid regex"));
 
 /// Usages, oldest first, and the newest `turn_context` model.
+///
+/// Codex repeats `token_count` notifications (rate-limit and usage updates,
+/// compaction summaries) with the previous request's cumulative
+/// `total_token_usage`; a repeat is not a model request, and judging it as
+/// the next one made a cold request after a wake look like a hit. Only a
+/// notification whose `total_tokens` differs from the last accepted one is a
+/// request: the first accepted notification of a request keeps its
+/// timestamp, a missing or invalid total is ambiguous and skipped, and a
+/// smaller total (a reset) counts as a restart so nothing is judged across
+/// it. Boundary records are read whether or not a notification is skipped.
 fn scan(bytes: &[u8]) -> (Vec<Usage>, Option<String>) {
     let (mut usages, mut model, mut restarts, mut compactions) = (Vec::new(), None, 0, 0);
+    let mut total: Option<u64> = None;
     for line in bytes.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()) {
         let record: Option<serde_json::Value> = (line.len() <= MAX_TRANSCRIPT_LINE_BYTES).then(|| serde_json::from_slice(line).ok()).flatten();
         let kind = match &record {
@@ -529,6 +559,14 @@ fn scan(bytes: &[u8]) -> (Vec<Usage>, Option<String>) {
                 let Some(last) = record.pointer("/payload/info/last_token_usage") else { continue };
                 let (Some(at), Some(input)) = (record_time(&record), last.get("input_tokens").and_then(serde_json::Value::as_u64)) else { continue };
                 let cached = last.get("cached_input_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                // CLAIM(calibrate-request-identity): a token_count is a new request only when its cumulative total_tokens changed [S1 review r1; calibrate_tests::an_unchanged_warm_notification_before_a_cold_request_is_not_a_hit]
+                let Some(snapshot) = record.pointer("/payload/info/total_token_usage/total_tokens").and_then(serde_json::Value::as_u64) else { continue };
+                match total {
+                    Some(previous) if snapshot == previous => continue,
+                    Some(previous) if snapshot < previous => restarts += 1,
+                    _ => {}
+                }
+                total = Some(snapshot);
                 usages.push(Usage { at, input, cached, model: model.clone(), restarts, compactions });
             }
             _ => {}

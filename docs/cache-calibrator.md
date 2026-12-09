@@ -41,7 +41,8 @@ window that backs off quickly is a better fit than a fixed one.
 | each hit at the current window | + 20 s |
 | each miss | × 0.6 |
 | bounds | 180–900 s |
-| incident pause | two misses within 1 h stop climbing for 1 h; misses still cut |
+| incident pause | two evictions within 1 h stop climbing for 1 h; misses still cut |
+| one eviction | misses whose event times are within 60 s of each other, across sessions (`calibrate::SAME_EVICTION_S`) |
 
 The owner's staircase climbs through blocks: block j holds j levels, each
 repeated j times, starting at 5 minutes. The linear fit 5.5 min + 0.34 min per
@@ -64,6 +65,19 @@ rollout and finds two requests:
 Reuse = `cached_input_tokens(next) / input_tokens(prev)`. Reuse ≥ 0.8 is a
 hit, < 0.2 a miss, anything between is ignored.
 
+**A request is a `token_count` whose cumulative total advanced.** Codex also
+writes `token_count` notifications (usage and rate-limit updates, compaction
+summaries) that repeat the previous request's `total_token_usage`; they are
+not model requests, and taking one for the next request would let a warm
+repeat hide a cold request. The scan therefore remembers the last accepted
+`total_token_usage.total_tokens` and emits no request for an unchanged one.
+A notification with no valid total is ambiguous and is skipped too. A smaller
+total (a counter reset) counts as a restart, so nothing is judged across it.
+The first accepted notification keeps its own timestamp, `session_meta`,
+`compacted` and model changes are read whether or not a notification is
+skipped, and a wake with no accepted next request stays pending. Live
+resolution and backfill share this scan.
+
 The wait is ignored, and changes nothing, when:
 
 - the prompt shrank (`input(next) < 0.9 × input(prev)`) or a `compacted` record
@@ -85,6 +99,20 @@ most the window plus 60 s. Every classified hit and miss is still counted.
 Because of this, eight sessions that all probed 330 s and all missed cut the
 window once (330 → 198), not eight times. A wait clamped below the window by
 Codex's tool timeout cannot make the window grow.
+
+**The incident pause counts evictions, not sessions.** Every classified miss
+is accounted for the pause, before the wait-length check that decides whether
+it cuts. By the owner's definition (Q-23, 2026-12-09: "one eviction = one
+miss") misses whose event times are within 60 s of each other, across
+sessions, are one eviction. A miss more than 60 s and at most one hour from
+the latest one is a second eviction: climbing freezes until one hour after the
+later of the two. So eight sessions missing within a second cut once and do
+not pause, while misses 61 s apart pause and misses 59 s apart do not. The
+comparison uses absolute event-time distance, the pause is anchored to the
+later event, the larger `paused_until` is kept and `last_miss_at` never moves
+back, so two sessions resolving in either order reach the same state. Only
+the latest miss is remembered: with three or more misses resolved out of
+order, a chain of 60 s steps can be read differently than in time order.
 
 ## Codex's tool timeout
 

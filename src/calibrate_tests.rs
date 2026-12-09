@@ -684,7 +684,7 @@ fn an_unchanged_warm_notification_before_a_cold_request_is_not_a_hit() {
     //      request. After a 330 s wake the repeat of the warm request at
     //      +333 s read as a hit, consumed the wake, and the cold request at
     //      +338 s was never learned: the window grew on an eviction.
-    // catches: classifying a repeated snapshot as the next request.
+    // proves: CLAIM(calibrate-request-identity)
     let (_dir, store) = store();
     let (_home, sessions) = codex_home(Some(960));
     let path = wake_after_a_warm_request(&store, &sessions, THREAD);
