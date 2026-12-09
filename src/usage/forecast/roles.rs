@@ -37,8 +37,8 @@ struct RoleFile {
     caps: BTreeMap<String, u32>,
 }
 
-/// The validated table: kinds and model families lowercased for matching,
-/// the allowed list kept as the owner wrote it for the message.
+/// The validated table. Kinds are lowercased for lookup. Each model list
+/// keeps the owner's spelling for the message; `tokens` lowercases at match.
 struct RoleTable {
     roles: BTreeMap<String, Vec<String>>,
     caps: BTreeMap<String, u32>,
