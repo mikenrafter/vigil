@@ -101,7 +101,7 @@ fn role(label: &str, model: &str, kind: &str, allowed: &str) -> (String, String)
     (
         format!("role-{label}"),
         format!(
-            "{label}: {model} is not a {kind} model here (role table: {allowed}). Stop the run and hand it to one of those, or record the owner's exception."
+            "{label}: {kind} runs go to {allowed} here, not {model}. Stop the run and hand it to one of those, or record the owner's exception."
         ),
     )
 }
