@@ -83,7 +83,7 @@ pub struct Rule {
 /// hour [owner option B 2026-12-09; calibrate_tests::the_codex_rule_is_the_owner_s_option_b].
 pub const RULES: &[(&str, Rule)] = &[("codex", Rule { start_s: 330, step_s: 20, shrink_percent: 60, min_s: 180, max_s: 900, incident_s: 3600, pause_s: 3600 })];
 
-/// Misses whose event times fall within this many seconds of each other,
+/// Misses within this many seconds of a group's earliest event time,
 /// across sessions, are one eviction and count once toward the incident
 /// pause. The owner's choice (Q-23, 2026-12-09: "B: one eviction = one
 /// miss"): several sessions that all probe the same cache see one provider
@@ -109,12 +109,14 @@ pub struct ModelState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_miss_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eviction_started_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_until: Option<Timestamp>,
 }
 
 impl ModelState {
     pub fn new(rule: &Rule) -> ModelState {
-        ModelState { window_s: rule.start_s, hits: 0, misses: 0, last_miss_at: None, paused_until: None }
+        ModelState { window_s: rule.start_s, hits: 0, misses: 0, last_miss_at: None, eviction_started_at: None, paused_until: None }
     }
 
     pub fn paused(&self, at: Timestamp) -> bool {
@@ -152,24 +154,28 @@ impl ModelState {
         }
     }
 
-    /// Account a classified miss observed at event time `at` for the incident
-    /// pause: a miss more than [`SAME_EVICTION_S`] from the latest one, and
-    /// within `incident_s` of it, is a second eviction. Absolute event-time
-    /// distance, the pause anchored to the later event and the larger
-    /// `paused_until` kept make two misses reach the same state in either
-    /// resolution order; `last_miss_at` never moves back.
+    /// Account a classified miss against the group's earliest event time.
+    /// Same-group pairs retain the earlier anchor; distinct pairs retain the
+    /// later group and pause from the later event. `last_miss_at` separately
+    /// retains the latest observation; an existing pause is never shortened.
+    /// See the chain and reversed-pair regressions in `calibrate_tests`.
     fn note_eviction(&mut self, rule: &Rule, at: Timestamp) {
-        let Some(last) = self.last_miss_at else {
-            self.last_miss_at = Some(at);
+        self.last_miss_at = Some(self.last_miss_at.map_or(at, |last| last.max(at)));
+        let Some(first) = self.eviction_started_at else {
+            self.eviction_started_at = Some(at);
             return;
         };
-        let apart = at.secs_since(last).abs();
-        let later = last.max(at);
-        if apart > SAME_EVICTION_S as i64 && apart <= rule.incident_s as i64 {
+        let apart = at.secs_since(first).abs();
+        if apart <= SAME_EVICTION_S as i64 {
+            self.eviction_started_at = Some(first.min(at));
+            return;
+        }
+        let later = first.max(at);
+        if apart <= rule.incident_s as i64 {
             let until = later.plus_secs(rule.pause_s);
             self.paused_until = Some(self.paused_until.map_or(until, |current| current.max(until)));
         }
-        self.last_miss_at = Some(later);
+        self.eviction_started_at = Some(later);
     }
 }
 

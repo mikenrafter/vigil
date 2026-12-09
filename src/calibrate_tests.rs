@@ -280,6 +280,7 @@ fn chained_misses_pause_climbing_from_the_first_event_in_each_group() {
         }
         let last = times[2];
         assert_eq!(state.paused_until, Some(t(last + 3600)), "chain {times:?}");
+        assert_eq!(state.eviction_started_at, Some(t(last)));
         assert_eq!((state.window_s, state.misses), (198, 3));
         assert!(state.apply(&rule, Outcome::Hit, 198, t(last + 1)));
         assert_eq!(state.window_s, 198, "an eligible hit cannot climb during the pause");
@@ -294,7 +295,9 @@ fn a_legacy_model_without_a_group_anchor_starts_a_new_group() {
     let mut state: ModelState = serde_json::from_value(json!({
         "window_s": 198, "hits": 0, "misses": 1, "last_miss_at": t(5000)
     })).unwrap();
+    assert_eq!(state.eviction_started_at, None);
     state.apply(&rule, Outcome::Miss, 330, t(100));
+    assert_eq!(state.eviction_started_at, Some(t(100)));
     assert_eq!(state.last_miss_at, Some(t(5000)));
     assert_eq!(state.paused_until, None);
     state.apply(&rule, Outcome::Miss, 330, t(200));
@@ -316,12 +319,14 @@ fn the_incident_pause_does_not_depend_on_the_order_misses_are_resolved_in() {
         state.apply(&rule, Outcome::Miss, window_s, t(second));
         state
     };
-    for (early, late, paused) in [(300, 361, true), (300, 359, false), (300, 3899, true), (300, 4000, false)] {
+    for (early, late, paused) in [(300, 300, false), (300, 360, false), (300, 361, true), (300, 359, false), (300, 3899, true), (300, 4000, false)] {
         let chronological = state_after(early, late, 330);
         let reversed = state_after(late, early, 330);
         assert_eq!(chronological, reversed, "misses at {early} and {late}");
         assert_eq!(reversed.paused(t(late + 1)), paused, "misses at {early} and {late}");
         assert_eq!(reversed.last_miss_at, Some(t(late)), "last_miss_at never moves back");
+        let anchor = if late - early <= 60 { early } else { late };
+        assert_eq!(reversed.eviction_started_at, Some(t(anchor)));
     }
     // Two eligible 180 s misses (the floor) a minute apart: the reviewer's pair.
     let reversed = state_after(341, 280, 180);

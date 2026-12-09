@@ -42,7 +42,7 @@ window that backs off quickly is a better fit than a fixed one.
 | each miss | × 0.6 |
 | bounds | 180–900 s |
 | incident pause | two evictions within 1 h stop climbing for 1 h; misses still cut |
-| one eviction | misses whose event times are within 60 s of each other, across sessions (`calibrate::SAME_EVICTION_S`) |
+| one eviction | misses within 60 s of a group's earliest event time, across sessions (`calibrate::SAME_EVICTION_S`) |
 
 The owner's staircase climbs through blocks: block j holds j levels, each
 repeated j times, starting at 5 minutes. The linear fit 5.5 min + 0.34 min per
@@ -103,16 +103,22 @@ Codex's tool timeout cannot make the window grow.
 **The incident pause counts evictions, not sessions.** Every classified miss
 is accounted for the pause, before the wait-length check that decides whether
 it cuts. By the owner's definition (Q-23, 2026-12-09: "one eviction = one
-miss") misses whose event times are within 60 s of each other, across
-sessions, are one eviction. A miss more than 60 s and at most one hour from
-the latest one is a second eviction: climbing freezes until one hour after the
-later of the two. So eight sessions missing within a second cut once and do
-not pause, while misses 61 s apart pause and misses 59 s apart do not. The
-comparison uses absolute event-time distance, the pause is anchored to the
-later event, the larger `paused_until` is kept and `last_miss_at` never moves
-back, so two sessions resolving in either order reach the same state. Only
-the latest miss is remembered: with three or more misses resolved out of
-order, a chain of 60 s steps can be read differently than in time order.
+miss") misses within 60 s of a group's earliest event time, across sessions,
+are one eviction. A miss more than 60 s and at most one hour from that anchor
+is a second eviction: climbing freezes until one hour after the later event.
+So eight sessions missing within a second cut once and do not pause, while
+misses 61 s apart pause and misses 59 s apart do not. Misses at 0, 50 and
+100 s start a second group at 100 s and pause until 3700 s. Misses at 0, 60
+and 120 s start a second group at 120 s.
+
+The comparison uses absolute event-time distance. A same-group pair keeps
+the earlier event as `eviction_started_at`; a distinct pair keeps the later
+event as the active group and pauses until that event plus one hour. The
+larger `paused_until` is kept and `last_miss_at` separately retains the latest
+miss, so two sessions resolving in either order reach the same state. Old
+ledgers without `eviction_started_at` have no known group; the next miss
+starts one. Only the active group and latest miss are remembered, so this
+does not guarantee order independence for three or more out-of-order misses.
 
 ## Codex's tool timeout
 
