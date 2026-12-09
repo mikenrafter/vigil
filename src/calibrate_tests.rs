@@ -288,20 +288,27 @@ fn chained_misses_pause_climbing_from_the_first_event_in_each_group() {
 }
 
 #[test]
-fn a_legacy_model_without_a_group_anchor_starts_a_new_group() {
-    // why: older ledgers retain last_miss_at but have no known eviction group.
-    // catches: treating the legacy latest-miss timestamp as an existing group.
+fn sub_second_miss_times_reach_the_same_state_in_either_order_through_the_ledger() {
+    // why: rollouts carry milliseconds but the ledger stores whole seconds,
+    //      so a stored miss loses its fraction before the next one is compared.
+    // catches: two misses 60.3 s apart pausing in time order but not reversed
+    //          (r3 S4; r3-repros/anchor_witness.sh case 3).
     let rule = codex_rule();
-    let mut state: ModelState = serde_json::from_value(json!({
-        "window_s": 198, "hits": 0, "misses": 1, "last_miss_at": t(5000)
-    })).unwrap();
-    assert_eq!(state.eviction_started_at, None);
-    state.apply(&rule, Outcome::Miss, 330, t(100));
-    assert_eq!(state.eviction_started_at, Some(t(100)));
-    assert_eq!(state.last_miss_at, Some(t(5000)));
-    assert_eq!(state.paused_until, None);
-    state.apply(&rule, Outcome::Miss, 330, t(200));
-    assert_eq!(state.paused_until, Some(t(3800)));
+    let early = t(300).plus_duration(std::time::Duration::from_millis(900));
+    let late = t(361).plus_duration(std::time::Duration::from_millis(200));
+    let stored = |state: &ModelState| -> ModelState {
+        serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap()
+    };
+    let after = |first: Timestamp, second: Timestamp| {
+        let mut state = ModelState::new(&rule);
+        state.apply(&rule, Outcome::Miss, 330, first);
+        let mut state = stored(&state);
+        state.apply(&rule, Outcome::Miss, 330, second);
+        stored(&state)
+    };
+    let chronological = after(early, late);
+    assert_eq!(chronological, after(late, early));
+    assert_eq!(chronological.paused_until, Some(t(361 + 3600)));
 }
 
 #[test]
