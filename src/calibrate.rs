@@ -83,6 +83,13 @@ pub struct Rule {
 /// hour [owner option B 2026-12-09; calibrate_tests::the_codex_rule_is_the_owner_s_option_b].
 pub const RULES: &[(&str, Rule)] = &[("codex", Rule { start_s: 330, step_s: 20, shrink_percent: 60, min_s: 180, max_s: 900, incident_s: 3600, pause_s: 3600 })];
 
+/// Misses whose event times fall within this many seconds of each other,
+/// across sessions, are one eviction and count once toward the incident
+/// pause. The owner's choice (Q-23, 2026-12-09: "B: one eviction = one
+/// miss"): several sessions that all probe the same cache see one provider
+/// eviction, not several. Event time, not resolution order, decides.
+pub const SAME_EVICTION_S: u64 = 60;
+
 pub fn rule(provider: &str) -> Option<Rule> {
     RULES.iter().find(|(name, _)| *name == provider).map(|(_, rule)| *rule)
 }

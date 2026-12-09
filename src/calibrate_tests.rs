@@ -34,12 +34,24 @@ fn stamp(at: Timestamp) -> String {
     at.0.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// A `token_count` whose cumulative `total_token_usage` advances with time,
+/// as a real log's does (`total_tokens` is what vigil reads).
 fn token_line(at: Timestamp, input: u64, cached: u64) -> String {
+    token_line_total(at, input, cached, u64::try_from(at.0.timestamp()).unwrap_or(0) * 1000)
+}
+
+/// A `token_count` with an explicit cumulative `total_tokens`.
+fn token_line_total(at: Timestamp, input: u64, cached: u64, total: u64) -> String {
     json!({"timestamp": stamp(at), "ordinal": 1, "type": "event_msg", "payload": {"type": "token_count", "info": {
-        "total_token_usage": {"input_tokens": input * 3, "cached_input_tokens": cached * 3},
+        "total_token_usage": {"input_tokens": input * 3, "cached_input_tokens": cached * 3, "total_tokens": total},
         "last_token_usage": {"input_tokens": input, "cached_input_tokens": cached, "output_tokens": 100},
         "model_context_window": 475000}}})
     .to_string()
+}
+
+/// A `token_count` with `info` as given (for missing or invalid totals).
+fn token_line_info(at: Timestamp, info: Value) -> String {
+    json!({"timestamp": stamp(at), "ordinal": 1, "type": "event_msg", "payload": {"type": "token_count", "info": info}}).to_string()
 }
 
 fn context_line(at: Timestamp, model: &str) -> String {
@@ -114,6 +126,8 @@ fn the_codex_rule_is_the_owner_s_option_b() {
     );
     assert_eq!(rule("claude"), None);
     assert_eq!(rule("antigravity"), None);
+    // Q-23 (owner, 2026-12-09): misses within this many seconds are one eviction.
+    assert_eq!(SAME_EVICTION_S, 60);
     let fresh = ModelState::new(&codex_rule());
     assert_eq!((fresh.window_s, fresh.hits, fresh.misses, fresh.paused(t(0))), (330, 0, 0, false));
 }
@@ -176,11 +190,12 @@ fn a_miss_cuts_the_window_to_60_percent_and_never_below_180() {
 fn a_miss_after_a_wait_well_past_the_window_is_ignored() {
     // why: a miss after 20 minutes says nothing about a 330 s window; only a
     //      miss within the window (plus 60 s of request time) cuts it. It
-    //      is still counted, and starts no incident pause.
+    //      is still counted as an eviction (S2: it is evidence the cache was
+    //      gone, only not about this window) but one miss starts no pause.
     let rule = codex_rule();
     let mut state = ModelState::new(&rule);
     assert!(!state.apply(&rule, Outcome::Miss, 1200, t(0)));
-    assert_eq!((state.window_s, state.misses, state.last_miss_at), (330, 1, None));
+    assert_eq!((state.window_s, state.misses, state.last_miss_at, state.paused_until), (330, 1, Some(t(0)), None));
     assert!(state.apply(&rule, Outcome::Miss, 390, t(10)));
     assert_eq!(state.window_s, 198);
 }
@@ -214,6 +229,80 @@ fn two_misses_within_an_hour_freeze_climbing_for_an_hour_but_misses_still_cut() 
     control.apply(&rule, Outcome::Miss, 330, t(0));
     control.apply(&rule, Outcome::Miss, 198, t(3601));
     assert!(!control.paused(t(3602)));
+}
+
+#[test]
+fn misses_within_60_s_are_one_eviction_and_two_evictions_in_an_hour_pause_climbing() {
+    // why: S2 / Q-23 (owner, 2026-12-09, "B: one eviction = one miss"):
+    //      misses whose event times fall within 60 s of each other, across
+    //      sessions, are one eviction. Two evictions (more than 60 s apart)
+    //      within an hour freeze climbing for an hour. The second session's
+    //      miss probed the old 330 s window, so it does not cut again: the
+    //      pause is accounted separately from the single-cut probe gate.
+    // catches: incident bookkeeping behind the probe gate (a second session's
+    //      miss never reached it) and a pause on one eviction seen twice.
+    let rule = codex_rule();
+    let miss_pair = |gap_s: i64| {
+        let mut state = ModelState::new(&rule);
+        state.apply(&rule, Outcome::Miss, 330, t(0));
+        state.apply(&rule, Outcome::Miss, 330, t(gap_s));
+        state
+    };
+    let one = miss_pair(59);
+    assert_eq!((one.window_s, one.misses), (198, 2), "one cut for one eviction");
+    assert!(!one.paused(t(100)), "59 s apart is one eviction");
+    let same = miss_pair(60);
+    assert!(!same.paused(t(100)), "exactly 60 s is still one eviction");
+
+    let two = miss_pair(61);
+    assert_eq!((two.window_s, two.misses), (198, 2));
+    assert!(two.paused(t(100)), "61 s apart is two evictions");
+    assert!(two.paused(t(61 + 3599)));
+    assert!(!two.paused(t(61 + 3600)), "the pause runs an hour from the later eviction");
+    let mut climb = two.clone();
+    assert!(climb.apply(&rule, Outcome::Hit, 198, t(500)));
+    assert_eq!(climb.window_s, 198, "paused: a hit counts but does not climb");
+    let mut control = one;
+    assert!(control.apply(&rule, Outcome::Hit, 198, t(500)));
+    assert_eq!(control.window_s, 218, "one eviction does not pause");
+}
+
+#[test]
+fn the_incident_pause_does_not_depend_on_the_order_misses_are_resolved_in() {
+    // why: S2. Sessions return to vigil in any order, so a miss with an
+    //      earlier event time can arrive after a later one. Event-time
+    //      distance is absolute, the pause is anchored to the later event,
+    //      the larger `paused_until` is kept and `last_miss_at` never moves
+    //      back: both orders reach the same state.
+    let rule = codex_rule();
+    let state_after = |first: i64, second: i64, window_s: u64| {
+        let mut state = ModelState::new(&rule);
+        state.window_s = window_s;
+        state.apply(&rule, Outcome::Miss, window_s, t(first));
+        state.apply(&rule, Outcome::Miss, window_s, t(second));
+        state
+    };
+    for (early, late, paused) in [(300, 361, true), (300, 359, false), (300, 3899, true), (300, 4000, false)] {
+        let chronological = state_after(early, late, 330);
+        let reversed = state_after(late, early, 330);
+        assert_eq!(chronological, reversed, "misses at {early} and {late}");
+        assert_eq!(reversed.paused(t(late + 1)), paused, "misses at {early} and {late}");
+        assert_eq!(reversed.last_miss_at, Some(t(late)), "last_miss_at never moves back");
+    }
+    // Two eligible 180 s misses (the floor) a minute apart: the reviewer's pair.
+    let reversed = state_after(341, 280, 180);
+    assert_eq!(reversed, state_after(280, 341, 180));
+    assert!(reversed.paused(t(342)));
+    assert_eq!(reversed.paused_until, Some(t(341 + 3600)));
+    // A later pause is never shortened by an earlier-dated miss.
+    let mut state = ModelState::new(&rule);
+    for at in [0, 100, 5000] {
+        state.apply(&rule, Outcome::Miss, 330, t(at));
+    }
+    let before = state.paused_until;
+    state.apply(&rule, Outcome::Miss, 330, t(50));
+    assert_eq!(state.paused_until, before);
+    assert_eq!(state.last_miss_at, Some(t(5000)));
 }
 
 // ---- classification ----
@@ -517,7 +606,12 @@ fn sessions_resolving_at_once_lose_no_update() {
     let ledger = read_ledger(&Store::new(&root));
     let state = &ledger.models[&format!("codex/{MODEL}")];
     assert_eq!((state.misses, state.hits, state.window_s), (8, 0, 198));
+    // S2 / Q-23: eight sessions missing within a second are one eviction, so
+    // climbing is not paused and a hit at 198 s still climbs.
     assert!(!state.paused(t(338)));
+    let mut next = state.clone();
+    assert!(next.apply(&codex_rule(), Outcome::Hit, 198, t(400)));
+    assert_eq!(next.window_s, 218);
     assert!(ledger.threads.values().all(|thread| thread.pending.is_none()));
 }
 
@@ -565,6 +659,155 @@ fn backfill_seeds_models_without_state_using_the_same_classification() {
     assert_eq!(read_ledger(&store).models[&format!("codex/{MODEL}")].window_s, 210);
     let again = backfill(&store, &sessions).unwrap();
     assert_eq!((again.seeded.len(), again.kept.clone()), (0, vec![format!("codex/{MODEL}")]));
+}
+
+// ---- repeated and ambiguous token_count notifications (S1) ----
+
+/// A call that blocked 0..330 after a warm request at -2 (cumulative total
+/// 1 000 000), its wake recorded against the returned rollout.
+fn wake_after_a_warm_request(store: &Store, sessions: &Path, thread: &str) -> PathBuf {
+    let path = write_rollout(sessions, thread, &[context_line(t(-10), MODEL), token_line_total(t(-2), 100_000, 90_000, 1_000_000)]);
+    let (_, probe) = plan_codex(store, Some(thread), Some(sessions), t(0));
+    record_wake(store, &probe.unwrap(), wake(&path, 0, 330, 330), t(330));
+    path
+}
+
+/// The same snapshot Codex repeats for a usage or rate-limit update.
+fn repeat_of_the_warm_request(at_s: i64) -> String {
+    token_line_total(t(at_s), 100_000, 90_000, 1_000_000)
+}
+
+#[test]
+fn an_unchanged_warm_notification_before_a_cold_request_is_not_a_hit() {
+    // why: S1 (blocker). Codex repeats `token_count` with the same cumulative
+    //      totals and the same last usage; it is a notification, not a model
+    //      request. After a 330 s wake the repeat of the warm request at
+    //      +333 s read as a hit, consumed the wake, and the cold request at
+    //      +338 s was never learned: the window grew on an eviction.
+    // catches: classifying a repeated snapshot as the next request.
+    let (_dir, store) = store();
+    let (_home, sessions) = codex_home(Some(960));
+    let path = wake_after_a_warm_request(&store, &sessions, THREAD);
+    append_rollout(&path, &[repeat_of_the_warm_request(333), token_line_total(t(338), 101_000, 0, 1_101_000)]);
+    let (note, _) = plan_codex(&store, Some(THREAD), Some(&sessions), t(339));
+    assert_eq!(learned(&note), (198, 198, 0, 1, false), "the cold request is a miss: it shrinks the window");
+}
+
+#[test]
+fn a_wake_stays_pending_while_only_a_repeated_notification_follows() {
+    // why: S1. With no accepted next request the wake is not resolved: it is
+    //      kept, and the real request that comes later is still judged.
+    let (_dir, store) = store();
+    let (_home, sessions) = codex_home(Some(960));
+    let path = wake_after_a_warm_request(&store, &sessions, THREAD);
+    append_rollout(&path, &[repeat_of_the_warm_request(333)]);
+    let (note, _) = plan_codex(&store, Some(THREAD), Some(&sessions), t(340));
+    assert_eq!(learned(&note), (330, 330, 0, 0, false));
+    assert!(read_ledger(&store).threads[THREAD].pending.is_some(), "the wake stays pending");
+    append_rollout(&path, &[token_line_total(t(345), 101_000, 100_000, 1_101_000)]);
+    let (note, _) = plan_codex(&store, Some(THREAD), Some(&sessions), t(346));
+    assert_eq!(learned(&note), (350, 350, 1, 0, false), "the genuine next request is a hit");
+}
+
+#[test]
+fn a_notification_with_missing_or_invalid_totals_is_no_classified_request() {
+    // why: S1. Without a cumulative total the notification cannot be told
+    //      from a repeat, so it is ambiguous: the warm-looking notification
+    //      at +333 s must not be the next request. The cold request after it
+    //      is.
+    let variants = [
+        ("no total_token_usage", json!({"last_token_usage": {"input_tokens": 100_000, "cached_input_tokens": 90_000}})),
+        ("no total_tokens", json!({"total_token_usage": {"input_tokens": 300_000}, "last_token_usage": {"input_tokens": 100_000, "cached_input_tokens": 90_000}})),
+        ("a text total", json!({"total_token_usage": {"total_tokens": "1000"}, "last_token_usage": {"input_tokens": 100_000, "cached_input_tokens": 90_000}})),
+        ("a negative total", json!({"total_token_usage": {"total_tokens": -5}, "last_token_usage": {"input_tokens": 100_000, "cached_input_tokens": 90_000}})),
+        ("a null total", json!({"total_token_usage": null, "last_token_usage": {"input_tokens": 100_000, "cached_input_tokens": 90_000}})),
+    ];
+    for (what, info) in variants {
+        let (_dir, store) = store();
+        let (_home, sessions) = codex_home(Some(960));
+        let path = wake_after_a_warm_request(&store, &sessions, THREAD);
+        append_rollout(&path, &[token_line_info(t(333), info), token_line_total(t(338), 101_000, 0, 1_101_000)]);
+        let (note, _) = plan_codex(&store, Some(THREAD), Some(&sessions), t(339));
+        assert_eq!(learned(&note), (198, 198, 0, 1, false), "{what}");
+    }
+}
+
+#[test]
+fn a_compaction_summary_repeating_the_totals_is_not_a_request() {
+    // why: S1. After a compaction Codex writes a zero-input summary notification
+    //      under the unchanged totals. It is no request; the compaction
+    //      still makes the request after it ineligible (prompt shrank).
+    let (_dir, store) = store();
+    let (_home, sessions) = codex_home(Some(960));
+    let path = wake_after_a_warm_request(&store, &sessions, THREAD);
+    append_rollout(&path, &[compacted_line(t(332), 200), token_line_total(t(333), 0, 0, 1_000_000), token_line_total(t(338), 101_000, 0, 1_101_000)]);
+    let usages = rollout_usages(&std::fs::read(&path).unwrap());
+    assert_eq!(usages.iter().map(|usage| (usage.input, usage.compactions)).collect::<Vec<_>>(), vec![(100_000, 0), (101_000, 1)]);
+    let (note, _) = plan_codex(&store, Some(THREAD), Some(&sessions), t(339));
+    assert_eq!(learned(&note), (330, 330, 0, 0, false), "a compaction is neither a hit nor a miss");
+    assert!(read_ledger(&store).threads[THREAD].pending.is_none());
+}
+
+#[test]
+fn a_total_that_goes_down_breaks_continuity() {
+    // why: S1. Cumulative totals only grow within one session. A smaller
+    //      total means the counter restarted (a new session, a reset):
+    //      nothing is guessed, the next request is ineligible as a restart.
+    let (_dir, store) = store();
+    let (_home, sessions) = codex_home(Some(960));
+    let path = wake_after_a_warm_request(&store, &sessions, THREAD);
+    append_rollout(&path, &[token_line_total(t(338), 101_000, 0, 500_000)]);
+    let usages = rollout_usages(&std::fs::read(&path).unwrap());
+    assert_eq!(usages.iter().map(|usage| usage.restarts).collect::<Vec<_>>(), vec![0, 1]);
+    let (note, _) = plan_codex(&store, Some(THREAD), Some(&sessions), t(339));
+    assert_eq!(learned(&note), (330, 330, 0, 0, false));
+    // The counter after the break is the new baseline: its growth is normal.
+    append_rollout(&path, &[token_line_total(t(700), 102_000, 101_000, 600_000)]);
+    let usages = rollout_usages(&std::fs::read(&path).unwrap());
+    assert_eq!(usages.iter().map(|usage| usage.restarts).collect::<Vec<_>>(), vec![0, 1, 1]);
+}
+
+#[test]
+fn a_skipped_notification_keeps_the_first_timestamp_and_still_records_boundaries() {
+    // why: S1. The accepted notification keeps its own time (a repeat does not
+    //      move it); a session_meta, compacted or turn_context seen between
+    //      two accepted notifications still counts for the next one even
+    //      when the notification beside it is skipped.
+    let lines = vec![
+        context_line(t(-100), MODEL),
+        token_line_total(t(-90), 5000, 0, 10_000),
+        token_line_total(t(-80), 5000, 0, 10_000),
+        meta_line(t(-70)),
+        compacted_line(t(-65), 100),
+        context_line(t(-60), "gpt-6-luna"),
+        token_line_total(t(-50), 5000, 0, 10_000),
+        token_line_total(t(-40), 6000, 5000, 16_000),
+    ];
+    let got = rollout_usages(&lines_bytes(&lines));
+    let summary: Vec<_> = got.iter().map(|u| (u.at, u.input, u.model.clone(), u.restarts, u.compactions)).collect();
+    assert_eq!(summary, vec![(t(-90), 5000, Some(MODEL.to_string()), 0, 0), (t(-40), 6000, Some("gpt-6-luna".to_string()), 1, 1)]);
+}
+
+#[test]
+fn backfill_does_not_count_a_repeated_notification_as_a_request() {
+    // why: S1. Backfill reads the same usages. A repeat of a cold-looking
+    //      request 290 s later is a notification: the real pair is the
+    //      400 s warm gap.
+    let (_dir, store) = store();
+    let (_home, sessions) = codex_home(Some(960));
+    write_rollout(
+        &sessions,
+        THREAD,
+        &[
+            context_line(t(0), MODEL),
+            token_line_total(t(10), 100_000, 0, 1_000_000),
+            token_line_total(t(300), 100_000, 0, 1_000_000),
+            token_line_total(t(410), 101_000, 100_000, 1_101_000),
+        ],
+    );
+    let report = backfill(&store, &sessions).unwrap();
+    assert_eq!((report.hits, report.misses), (1, 0));
+    assert_eq!(read_ledger(&store).models[&format!("codex/{MODEL}")].window_s, 350);
 }
 
 // ---- the keepalive call ----
