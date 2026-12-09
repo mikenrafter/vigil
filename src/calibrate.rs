@@ -72,7 +72,8 @@ pub struct Rule {
     pub shrink_percent: u64,
     pub min_s: u64,
     pub max_s: u64,
-    /// Two misses this close together start an incident pause.
+    /// Two evictions this close together (measured from the earlier group's
+    /// first miss) start an incident pause.
     pub incident_s: u64,
     /// How long an incident pause stops climbing.
     pub pause_s: u64,
@@ -156,10 +157,14 @@ impl ModelState {
 
     /// Account a classified miss against the group's earliest event time.
     /// Same-group pairs retain the earlier anchor; distinct pairs retain the
-    /// later group and pause from the later event. `last_miss_at` separately
-    /// retains the latest observation; an existing pause is never shortened.
-    /// See the chain and reversed-pair regressions in `calibrate_tests`.
+    /// later group, and pause from the later event when they are at most
+    /// `incident_s` apart. `last_miss_at` separately retains the latest
+    /// observation; an existing pause is never shortened. Event times are cut
+    /// to whole seconds first, the precision the ledger stores, so a stored
+    /// miss compares the same as a fresh one. See the chain, reversed-pair and
+    /// sub-second regressions in `calibrate_tests`.
     fn note_eviction(&mut self, rule: &Rule, at: Timestamp) {
+        let at = at.whole_secs();
         self.last_miss_at = Some(self.last_miss_at.map_or(at, |last| last.max(at)));
         let Some(first) = self.eviction_started_at else {
             self.eviction_started_at = Some(at);

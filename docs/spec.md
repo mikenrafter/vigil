@@ -734,8 +734,8 @@ needs a clock in the envelope and an early wake when a job looks stuck.
    gives `unknown` and 270 s. Codex (`AGENT=codex` or any `CODEX_*` variable)
    is calibrated (`docs/cache-calibrator.md`): per model, start 330 s, +20 s
    per cache hit at the current window, x0.6 per miss, within 180..=900 s,
-   two evictions (misses more than 60 s apart; misses within 60 s, across
-   sessions, are one eviction) within an hour freezing the climb for an hour,
+   two evictions (an eviction groups the misses, across sessions, within
+   60 s of its first miss) within an hour freezing the climb for an hour,
    capped at
    Codex's `tool_timeout_sec` minus 60 s (270 s when unset); `unknown` /
    `calibrated`. With no `CODEX_THREAD_ID`, rollout or model it is `5m` /

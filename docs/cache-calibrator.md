@@ -114,11 +114,13 @@ and 120 s start a second group at 120 s.
 The comparison uses absolute event-time distance. A same-group pair keeps
 the earlier event as `eviction_started_at`; a distinct pair keeps the later
 event as the active group and pauses until that event plus one hour. The
-larger `paused_until` is kept and `last_miss_at` separately retains the latest
-miss, so two sessions resolving in either order reach the same state. Old
-ledgers without `eviction_started_at` have no known group; the next miss
-starts one. Only the active group and latest miss are remembered, so this
-does not guarantee order independence for three or more out-of-order misses.
+larger `paused_until` is kept, so two sessions resolving in either order
+reach the same state. Event times are cut to whole seconds before the
+comparison, the precision the ledger stores, so a miss read back from the
+ledger compares the same as a fresh one. `last_miss_at` records the latest
+miss for the `vigil calibrate` report. Only the active group is remembered,
+so this does not guarantee order independence for three or more
+out-of-order misses.
 
 ## Codex's tool timeout
 

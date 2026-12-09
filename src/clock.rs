@@ -33,6 +33,11 @@ impl Timestamp {
         let span = i64::try_from(secs).ok().and_then(chrono::Duration::try_seconds);
         Timestamp(span.and_then(|span| self.0.checked_sub_signed(span)).unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC))
     }
+    /// `self` with its sub-second part dropped, the precision the ledger stores.
+    pub fn whole_secs(self) -> Timestamp {
+        use chrono::Timelike;
+        Timestamp(self.0.with_nanosecond(0).unwrap_or(self.0))
+    }
     /// Whole seconds from `earlier` to `self` (negative if `self` is earlier).
     pub fn secs_since(self, earlier: Timestamp) -> i64 {
         (self.0 - earlier.0).num_seconds()
