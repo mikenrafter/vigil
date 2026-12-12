@@ -235,23 +235,28 @@ fn ago(secs: i64) -> String {
 
 #[test]
 fn keepalive_probes_gemini_with_the_donor_profile_and_without_acp_variables() {
-    // why: agy run inside an authenticated ACP session ignores its stored token and waits for OAuth
-    //      unless ANTIGRAVITY_* is stripped and the profile and file-storage flags are set (donor 4d46bb27).
+    // why: print mode ignores GEMINI_HOME; the configured HOME must own its canonical CLI store.
     // proves: CLAIM(agy-invocation)
-    // catches: M-243 inherit the ANTIGRAVITY_* session variables; M-244 omit GEMINI_HOME and the AGY flags.
+    // catches: inheriting ACP connection variables, omitting the print deadline, or selecting a token by existence.
     // reaches: when keepalive runs inside an Antigravity session, then the donor's environment-sensitive agy reports usage.
     let rig = Rig::new();
     let profile = rig.sandbox.home().join(".t3/userdata/providers/antigravity/profile-1");
     fs::create_dir_all(profile.join("antigravity-acp")).unwrap();
-    fs::write(profile.join("antigravity-acp/antigravity-oauth-token"), "synthetic").unwrap();
+    let token_path = profile.join("antigravity-acp/antigravity-oauth-token");
+    let token = r#"{"token":{"access_token":"synthetic","expiry":"2037-02-03T01:02:03Z"}}"#;
+    fs::write(&token_path, token).unwrap();
     write_script(&rig.bin.join("agy"), &format!(r#"
 printf 'agy\n' >> "${{0%/*}}/../calls"
+if [ "$1" != --print-timeout ] || [ "$2" != 15s ] || [ "$3" != --print ] || [ "$4" != /usage ]; then exit 6; fi
 if [ -n "$ANTIGRAVITY_LS_ADDRESS" ]; then echo 'leaked ANTIGRAVITY_LS_ADDRESS' >&2; exit 2; fi
 if [ "$AGY_ACP_FORCE_FILE_STORAGE" != 1 ]; then exit 3; fi
 if [ "$AGY_CLI_DISABLE_AUTO_UPDATE" != 1 ]; then exit 4; fi
-if [ "$GEMINI_HOME" != '{}' ]; then exit 5; fi
+if [ "$HOME" = '{}' ]; then exit 5; fi
+if [ ! -r "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ]; then exit 7; fi
+if (printf corrupt > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token") 2>/dev/null; then exit 8; fi
+printf '%s' "$HOME" > "${{0%/*}}/../snapshot-home"
 printf 'Gemini Models\tFive Hour Limit Remaining\t60%%\t{RESET}\n'
-"#, profile.display()));
+"#, rig.sandbox.home().display()));
     rig.hold();
     let input = rig.sandbox.input("acp");
     fs::write(&input, "before\n").unwrap();
@@ -269,6 +274,9 @@ printf 'Gemini Models\tFive Hour Limit Remaining\t60%%\t{RESET}\n'
     assert!(waited.status.success(), "{}", String::from_utf8_lossy(&waited.stderr));
     let usage = stdout_json(&rig.run(&["usage", "--json"]));
     assert_eq!((rig.calls(), row(&usage, "gemini", 300)["remaining_pct"].as_f64()), (vec![String::from("agy")], Some(60.0)), "{usage}");
+    assert_eq!(fs::read_to_string(token_path).unwrap(), token);
+    let snapshot = fs::read_to_string(rig.bin.join("../snapshot-home")).unwrap();
+    assert!(!PathBuf::from(snapshot).exists(), "the copied secret must be removed after the probe");
 }
 
 #[test]
@@ -352,4 +360,49 @@ fn keepalive_skips_entry_poll_for_a_previously_fired_watch() {
 
     assert_eq!((fired["status"].as_str(), again["status"].as_str(), before_pending, rig.calls()),
         (Some("fired"), Some("fired"), vec![], vec!["agy".to_owned()]));
+}
+
+#[test]
+fn failed_gemini_auth_is_actionable_without_publishing_stderr() {
+    // why: agy reports failed login on stderr; discarding it hid the required action.
+    // catches: treating an auth failure as an opaque exit, or exposing raw diagnostics.
+    let rig = Rig::new();
+    write_script(&rig.bin.join("agy"), r#"
+printf 'Error: authentication required. Run agy to log in. private-marker\n' >&2
+exit 1
+"#);
+    rig.hold();
+    rig.tick("auth-failure", &[]);
+    let report = stdout_json(&rig.run(&["usage", "--json"]));
+    let gemini = report["windows"].as_array().unwrap().iter()
+        .find(|row| row["provider"] == "gemini").unwrap();
+    assert_eq!(gemini["error"], "sign-in required");
+    assert_eq!(gemini["remaining_pct"], Value::Null);
+    assert!(!report.to_string().contains("private-marker"));
+}
+
+#[test]
+fn invalid_t3_tokens_require_sign_in_without_starting_agy() {
+    // why: token-file presence admitted expired credentials and started interactive OAuth.
+    // catches: accepting expired or malformed token files, or falling back to another account.
+    for token in [
+        "not-json",
+        r#"{"token":{"access_token":"synthetic"}}"#,
+        r#"{"token":{"access_token":"synthetic","expiry":"2001-01-01T00:00:00Z"}}"#,
+        r#"{"token":{"expiry":"2037-02-03T01:02:03Z"}}"#,
+    ] {
+        let rig = Rig::new();
+        let store = rig.sandbox.home().join(".t3/userdata/providers/antigravity/profile/antigravity-acp");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("antigravity-oauth-token"), token).unwrap();
+        write_script(&rig.bin.join("agy"), r#"printf 'agy\n' >> "${0%/*}/../calls"; exit 9"#);
+        rig.hold();
+        rig.tick("expired", &[]);
+        let report = stdout_json(&rig.run(&["usage", "--json"]));
+        let row = report["windows"].as_array().unwrap().iter()
+            .find(|row| row["provider"] == "gemini").unwrap();
+        assert_eq!(row["error"], "sign-in required (T3 profile)");
+        assert_eq!(row["remaining_pct"], Value::Null);
+        assert!(rig.calls().is_empty(), "expired tokens must not start OAuth");
+    }
 }

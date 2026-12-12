@@ -37,9 +37,10 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::time::Instant;
 
-/// Each provider probe's own bound. Probes run one after another, so a call
-/// spends at most three of these refreshing, once per poll interval.
+/// Default provider probe bound. Antigravity gets a separate allowance above
+/// its own print deadline; every probe also respects the call's remaining budget.
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const GEMINI_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The account every provider is stored under until accounts are told apart.
 pub(crate) const DEFAULT_ACCOUNT: &str = "default";
@@ -129,36 +130,37 @@ impl LiveProbes {
             }
             Provider::Gemini => {
                 let agy = self.tool("agy").ok_or("agy is not on PATH")?;
-                probe_command(&mut self.agy_command(agy), timeout).await?
+                let snapshot = AntigravityHome::from_t3(self.home.as_deref(), now)?;
+                let mut command = self.agy_command(agy);
+                if let Some(snapshot) = &snapshot {
+                    command.env("HOME", snapshot.dir.path()).env("GEMINI_HOME", snapshot.dir.path().join(".gemini"));
+                }
+                probe_command(&mut command, timeout).await.map_err(|error| {
+                    if snapshot.is_some() && error == "sign-in required" { "sign-in required (T3 profile)".into() } else { error }
+                })?
             }
         };
         decode(provider, &body, now)
     }
 
-    /// CLAIM(agy-invocation): `agy` runs as the donor runs it: `--print
-    /// /usage` from the temporary directory, without any
-    /// inherited `ANTIGRAVITY_*` variable (inside an authenticated ACP
-    /// session they make agy ignore its stored token and wait for interactive
-    /// OAuth), with `GEMINI_HOME` set to the Antigravity profile and
-    /// `AGY_ACP_FORCE_FILE_STORAGE=1`, `AGY_CLI_DISABLE_AUTO_UPDATE=1`. The
-    /// donor's `--print-timeout 15s` is left out: [`PROBE_TIMEOUT`] bounds
-    /// the probe first [usagewindow 4d46bb27 docs/research-gemini.md, uw-adapters
-    /// antigravity.rs `AgyCliUsageReader`; module review S4;
-    /// keepalive_probes_gemini_with_the_donor_profile_and_without_acp_variables].
+    /// CLAIM(agy-invocation): print mode uses the canonical CLI store under
+    /// a temporary HOME containing a read-only copy of the unexpired T3 token.
+    /// The authenticated usage response establishes validity; the original
+    /// token is never passed to the child or opened for writing.
+    /// Strip inherited ACP connection variables and bound print mode itself
+    /// [agy 1.5.13 --help; keepalive_probes_gemini_with_the_donor_profile_and_without_acp_variables,
+    /// failed_gemini_auth_is_actionable_without_publishing_stderr].
     fn agy_command(&self, agy: PathBuf) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(agy);
-        command.args(["--print", "/usage"]).current_dir(std::env::temp_dir());
+        command.args(["--print-timeout", "15s", "--print", "/usage"]).current_dir(std::env::temp_dir());
         // ↳ CLAIM(agy-invocation)
         // tq-mutant M-243 drop-effect assumes=A-143 killed-by=keepalive_probes_gemini_with_the_donor_profile_and_without_acp_variables
         // | for key in Vec::<std::ffi::OsString>::new() {
         for key in std::env::vars_os().map(|(key, _)| key).filter(|key| key.to_str().is_some_and(|name| name.starts_with("ANTIGRAVITY_"))) {
             command.env_remove(key);
         }
-        // ↳ CLAIM(agy-invocation)
-        // tq-mutant M-244 drop-effect assumes=A-144 killed-by=keepalive_probes_gemini_with_the_donor_profile_and_without_acp_variables
-        // | if let Some(profile) = None::<PathBuf> {
-        if let Some(profile) = antigravity_profile(self.home.as_deref()) {
-            command.env("GEMINI_HOME", profile);
+        if let Some(home) = &self.home {
+            command.env("HOME", home);
         }
         command.env("AGY_ACP_FORCE_FILE_STORAGE", "1").env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
         command
@@ -197,26 +199,55 @@ impl LiveProbes {
     }
 }
 
-/// The Antigravity profile for `GEMINI_HOME`, as the donor finds it: the
-/// first T3 Antigravity profile (by name) holding a stored OAuth token, else
-/// the first with an `antigravity-acp` directory, else `~/.gemini` when it
-/// exists [uw-adapters antigravity.rs `discover_profile_dir` at 4d46bb27].
-fn antigravity_profile(home: Option<&std::path::Path>) -> Option<PathBuf> {
-    let home = home?;
-    let mut profiles: Vec<PathBuf> = std::fs::read_dir(home.join(".t3/userdata/providers/antigravity"))
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
-    profiles.sort();
-    profiles
-        .iter()
-        .find(|dir| dir.join("antigravity-acp/antigravity-oauth-token").is_file())
-        .or_else(|| profiles.iter().find(|dir| dir.join("antigravity-acp").is_dir()))
-        .cloned()
-        .or_else(|| Some(home.join(".gemini")).filter(|path| path.is_dir()))
+/// Owns a disposable print-mode home so only T3 can update its OAuth store.
+/// Read-only permissions also refuse refresh writes inside the snapshot.
+/// The private temporary directory removes the copied secret after the probe.
+struct AntigravityHome {
+    dir: tempfile::TempDir,
+}
+
+impl AntigravityHome {
+    fn from_t3(home: Option<&std::path::Path>, now: Timestamp) -> Result<Option<Self>, String> {
+        use std::io::Read as _;
+        let Some(home) = home else { return Ok(None) };
+        let profiles = home.join(".t3/userdata/providers/antigravity");
+        if !profiles.exists() { return Ok(None) }
+        let sign_in = || "sign-in required (T3 profile)".to_owned();
+        let mut profiles = std::fs::read_dir(profiles).map_err(|_| sign_in())?
+            .collect::<Result<Vec<_>, _>>().map_err(|_| sign_in())?
+            .into_iter().map(|entry| entry.path()).filter(|path| path.is_dir());
+        let Some(profile) = profiles.next() else { return Err(sign_in()) };
+        if profiles.next().is_some() {
+            return Err("multiple T3 Antigravity profiles; usage account is ambiguous".into());
+        }
+        let mut token = Vec::new();
+        std::fs::File::open(profile.join("antigravity-acp/antigravity-oauth-token"))
+            .and_then(|file| file.take(MAX_CREDENTIALS_BYTES + 1).read_to_end(&mut token))
+            .map_err(|_| sign_in())?;
+        if token.len() as u64 > MAX_CREDENTIALS_BYTES { return Err(sign_in()) }
+        let value: Value = serde_json::from_slice(&token).map_err(|_| sign_in())?;
+        let expiry = value.pointer("/token/expiry").and_then(Value::as_str)
+            .and_then(|expiry| chrono::DateTime::parse_from_rfc3339(expiry).ok()).ok_or_else(sign_in)?;
+        // Leave enough life for the complete bounded probe, without initiating refresh.
+        if expiry.timestamp() <= now.0.timestamp().saturating_add(60)
+            || value.pointer("/token/access_token").and_then(Value::as_str).is_none_or(str::is_empty) {
+            return Err(sign_in());
+        }
+        let snapshot = Self { dir: tempfile::tempdir().map_err(|_| "cannot create Antigravity usage home")? };
+        let cli = snapshot.dir.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&cli).map_err(|_| "cannot create Antigravity usage store")?;
+        let path = cli.join("antigravity-oauth-token");
+        std::fs::write(&path, token).map_err(|_| "cannot prepare Antigravity usage token")?;
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))
+                .map_err(|_| "cannot protect Antigravity usage token")?;
+        }
+        #[cfg(not(unix))] {
+            return Err("read-only Antigravity usage snapshots require Unix".into());
+        }
+        Ok(Some(snapshot))
+    }
 }
 
 /// `claudeAiOauth.accessToken`, from a bounded read.
@@ -360,7 +391,7 @@ impl Vigil {
             if left.is_zero() {
                 return notices;
             }
-            let timeout = PROBE_TIMEOUT.min(left);
+            let timeout = if provider == Provider::Gemini { GEMINI_PROBE_TIMEOUT } else { PROBE_TIMEOUT }.min(left);
             let now = self.clock.now();
             let account = Account { provider, id: DEFAULT_ACCOUNT };
             // ↳ CLAIM(account-poll-cadence)

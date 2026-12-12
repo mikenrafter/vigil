@@ -208,7 +208,7 @@ pub(super) const THIRD_PARTY_POOL: &str = "Claude and GPT models";
 fn decode_gemini(body: &str, now: Timestamp) -> ProbeResult {
     let lower = body.to_ascii_lowercase();
     if lower.contains("authentication required") || lower.contains("authentication failed") {
-        return Err("Antigravity authentication required".into());
+        return Err("Antigravity sign-in required".into());
     }
     let mut rows = Vec::new();
     for line in body.lines() {
@@ -281,7 +281,8 @@ fn observation(at: Timestamp, used: f64, resets_at: Option<Timestamp>) -> Result
 }
 
 /// Run `command` as a probe: no stdin, stdout read through
-/// [`MAX_PROBE_OUTPUT_BYTES`], stderr discarded, all within `timeout`.
+/// [`MAX_PROBE_OUTPUT_BYTES`] across stdout and stderr, all within `timeout`.
+/// Stderr is used only to classify sign-in failures; its text is never returned.
 ///
 /// Errors (as text for the outage record): the command cannot start, the
 /// output is too long or not UTF-8, the exit status is not success, or the
@@ -311,7 +312,7 @@ pub(crate) async fn probe_command_fed(
     command
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     lead_own_group(command);
     let mut child = command
@@ -319,6 +320,7 @@ pub(crate) async fn probe_command_fed(
         .map_err(|error| format!("cannot start {program}: {error}"))?;
     let mut guard = GroupGuard::of(&child);
     let mut stdout = child.stdout.take().ok_or("probe stdout is not piped")?;
+    let stderr = child.stderr.take().ok_or("probe stderr is not piped")?;
     let stdin = child.stdin.take();
     let run = async {
         if let (Some(mut stdin), Some(input)) = (stdin, input) {
@@ -328,12 +330,12 @@ pub(crate) async fn probe_command_fed(
                 .map_err(|error| format!("writing to {program}: {error}"))?;
         }
         let mut output = Vec::new();
-        (&mut stdout)
-            .take(MAX_PROBE_OUTPUT_BYTES as u64 + 1)
-            .read_to_end(&mut output)
-            .await
+        let mut diagnostics = Vec::new();
+        let mut stderr = stderr.take(MAX_PROBE_OUTPUT_BYTES as u64 + 1);
+        let mut stdout = (&mut stdout).take(MAX_PROBE_OUTPUT_BYTES as u64 + 1);
+        tokio::try_join!(stdout.read_to_end(&mut output), stderr.read_to_end(&mut diagnostics))
             .map_err(|error| format!("reading {program}: {error}"))?;
-        if output.len() > MAX_PROBE_OUTPUT_BYTES {
+        if output.len().saturating_add(diagnostics.len()) > MAX_PROBE_OUTPUT_BYTES {
             return Err(format!("{program} wrote more than {MAX_PROBE_OUTPUT_BYTES} bytes"));
         }
         let status = child
@@ -341,6 +343,11 @@ pub(crate) async fn probe_command_fed(
             .await
             .map_err(|error| format!("waiting for {program}: {error}"))?;
         if !status.success() {
+            // Only classify known auth diagnostics; never publish arbitrary stderr.
+            let diagnostics = String::from_utf8_lossy(&diagnostics).to_ascii_lowercase();
+            if diagnostics.contains("authentication required") || diagnostics.contains("authentication failed") {
+                return Err("sign-in required".into());
+            }
             return Err(format!("{program} exited with {status}"));
         }
         String::from_utf8(output).map_err(|_| format!("{program} wrote non-UTF-8 output"))
