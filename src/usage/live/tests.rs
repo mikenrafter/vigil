@@ -262,3 +262,21 @@ async fn r2_contention_at_the_usage_wake_lets_a_live_sample_expire() {
         (Some(60.0), Some(1)), "retry the contested wake while the hold is live",
     );
 }
+
+#[test]
+fn antigravity_probes_withhold_refresh_credentials_from_both_cli_entry_paths() {
+    // why: read-only file permissions do not prevent a competing refresh HTTP request.
+    let home = tempfile::tempdir().unwrap();
+    let source = home.path().join(".t3/userdata/providers/antigravity/account/antigravity-acp/antigravity-oauth-token");
+    let original = r#"{"token":{"access_token":"access-fixture","refresh_token":"refresh-fixture","expiry":"2037-02-03T01:02:03Z"}}"#;
+    write_file(&source, original);
+    let snapshot = AntigravityHome::from_t3(Some(home.path()), spec_instant()).unwrap().unwrap();
+    for relative in [
+        ".gemini/antigravity-cli/antigravity-oauth-token",
+        ".t3/userdata/providers/antigravity/probe/antigravity-acp/antigravity-oauth-token",
+    ] {
+        let copied: Value = serde_json::from_slice(&std::fs::read(snapshot.dir.path().join(relative)).unwrap()).unwrap();
+        assert_eq!(copied, json!({"token":{"access_token":"access-fixture","expiry":"2037-02-03T01:02:03Z"}}));
+    }
+    assert_eq!(std::fs::read_to_string(source).unwrap(), original);
+}

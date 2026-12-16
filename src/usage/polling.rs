@@ -203,12 +203,27 @@ fn decode_codex(body: &str, now: Timestamp) -> ProbeResult {
 pub(super) const GEMINI_POOL: &str = "Gemini Models";
 pub(super) const THIRD_PARTY_POOL: &str = "Claude and GPT models";
 
+// Only publish fixed diagnostics: arbitrary CLI stderr can contain credentials.
+fn antigravity_auth_diagnostic(body: &str) -> Option<&'static str> {
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("access token expired; refresh pending") {
+        Some("Antigravity access token expired; refresh pending in T3 Code")
+    } else if lower.contains("invalid_grant") || lower.contains("refresh token rejected") || lower.contains("agy: signed out;") {
+        Some("Antigravity signed out; sign in to Antigravity in T3 Code")
+    } else if lower.contains("authentication required") || lower.contains("authentication failed") {
+        // Without a credential inspection or a rejected refresh, this is not
+        // evidence that the wearer signed out.
+        Some("Antigravity probe failed; CLI authentication failed (refresh state unknown)")
+    } else {
+        None
+    }
+}
+
 /// `agy --print /usage` output: tab-separated pool, label, percent remaining,
 /// reset (RFC 3339, or `N/A`, `-` or empty for none). Other lines are skipped.
 fn decode_gemini(body: &str, now: Timestamp) -> ProbeResult {
-    let lower = body.to_ascii_lowercase();
-    if lower.contains("authentication required") || lower.contains("authentication failed") {
-        return Err("Antigravity sign-in required".into());
+    if let Some(reason) = antigravity_auth_diagnostic(body) {
+        return Err(reason.into());
     }
     let mut rows = Vec::new();
     for line in body.lines() {
@@ -344,8 +359,32 @@ pub(crate) async fn probe_command_fed(
             .map_err(|error| format!("waiting for {program}: {error}"))?;
         if !status.success() {
             // Only classify known auth diagnostics; never publish arbitrary stderr.
-            let diagnostics = String::from_utf8_lossy(&diagnostics).to_ascii_lowercase();
-            if diagnostics.contains("authentication required") || diagnostics.contains("authentication failed") {
+            let diagnostics = String::from_utf8_lossy(&diagnostics);
+            let is_agy = std::path::Path::new(&program).file_name().is_some_and(|name| name == "agy");
+            if is_agy && let Some(reason) = antigravity_auth_diagnostic(&diagnostics) {
+                return Err(reason.into());
+            }
+            if is_agy {
+                let reason = if diagnostics.contains("refusing a symlink") {
+                    Some("Antigravity probe failed; wrapper refused a symlink in the CLI store")
+                } else if diagnostics.contains("multiple T3 Antigravity profiles") {
+                    Some("Antigravity probe failed; multiple T3 profiles are ambiguous")
+                } else if diagnostics.contains("cannot read T3 authentication state") {
+                    Some("Antigravity probe failed; cannot read T3 authentication state")
+                } else if diagnostics.contains("Operation not permitted") || diagnostics.contains("Permission denied") {
+                    Some("Antigravity probe failed; permission denied preparing the CLI environment")
+                } else if diagnostics.contains("agy: probe failed;") {
+                    Some("Antigravity probe failed; wrapper could not prepare the CLI environment")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason { return Err(reason.into()); }
+            }
+            if is_agy && status.code() == Some(77) {
+                return Err("Antigravity probe failed; wrapper exited with status 77 without an auth diagnosis".into());
+            }
+            let lower = diagnostics.to_ascii_lowercase();
+            if !is_agy && (lower.contains("authentication required") || lower.contains("authentication failed")) {
                 return Err("sign-in required".into());
             }
             return Err(format!("{program} exited with {status}"));

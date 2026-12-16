@@ -825,3 +825,30 @@ fn claude_prefers_numeric_precise_utilization_and_falls_back_to_rounded() {
         Ok(vec![(300, 6.0, None), (10_080, 85.4, None)]),
     );
 }
+
+#[tokio::test]
+async fn antigravity_probe_distinguishes_refresh_signout_and_launcher_failure() {
+    // why: exit 77 and expired refreshable tokens were both opaque owner-action errors.
+    // catches: folding refresh pending into signed out, or exposing arbitrary stderr.
+    for (code, diagnostic, expected) in [
+        (75, "agy: access token expired; refresh pending in T3 Code.", "Antigravity access token expired; refresh pending in T3 Code"),
+        (77, "agy: signed out; sign in to Antigravity in T3 Code.", "Antigravity signed out; sign in to Antigravity in T3 Code"),
+        (1, "OAuth invalid_grant", "Antigravity signed out; sign in to Antigravity in T3 Code"),
+        (77, "private-marker", "Antigravity probe failed; wrapper exited with status 77 without an auth diagnosis"),
+        (78, "agy: probe failed; refusing a symlink at the CLI token path.", "Antigravity probe failed; wrapper refused a symlink in the CLI store"),
+        (77, "unshare: unshare failed: Operation not permitted", "Antigravity probe failed; permission denied preparing the CLI environment"),
+        (1, "authentication failed: private-marker", "Antigravity probe failed; CLI authentication failed (refresh state unknown)"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let agy = dir.path().join("agy");
+        write_script(&agy, r#"printf '%s\n' "$1" >&2; exit "$2""#);
+        let mut command = tokio::process::Command::new(agy);
+        command.args([diagnostic, &code.to_string()]);
+        assert_eq!(probe_command(&mut command, Duration::from_secs(5)).await, Err(expected.to_owned()));
+    }
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.args(["-c", "printf 'Gemini Models\\tFive Hour Limit Remaining\\t60%%\\tN/A\\n'"]);
+    let body = probe_command(&mut command, Duration::from_secs(5)).await.unwrap();
+    let rows = decode(Provider::Gemini, &body, spec_instant()).unwrap();
+    assert_eq!(rows[0].1.used_pct, 40.0);
+}

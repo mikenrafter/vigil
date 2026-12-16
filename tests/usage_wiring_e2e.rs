@@ -243,16 +243,18 @@ fn keepalive_probes_gemini_with_the_donor_profile_and_without_acp_variables() {
     let profile = rig.sandbox.home().join(".t3/userdata/providers/antigravity/profile-1");
     fs::create_dir_all(profile.join("antigravity-acp")).unwrap();
     let token_path = profile.join("antigravity-acp/antigravity-oauth-token");
-    let token = r#"{"token":{"access_token":"synthetic","expiry":"2037-02-03T01:02:03Z"}}"#;
+    let token = r#"{"token":{"access_token":"synthetic","refresh_token":"synthetic-refresh","expiry":"2037-02-03T01:02:03Z"}}"#;
     fs::write(&token_path, token).unwrap();
     write_script(&rig.bin.join("agy"), &format!(r#"
 printf 'agy\n' >> "${{0%/*}}/../calls"
 if [ "$1" != --print-timeout ] || [ "$2" != 15s ] || [ "$3" != --print ] || [ "$4" != /usage ]; then exit 6; fi
 if [ -n "$ANTIGRAVITY_LS_ADDRESS" ]; then echo 'leaked ANTIGRAVITY_LS_ADDRESS' >&2; exit 2; fi
 if [ "$AGY_ACP_FORCE_FILE_STORAGE" != 1 ]; then exit 3; fi
+if [ "$DBUS_SESSION_BUS_ADDRESS" != unix:path=/dev/null ]; then exit 10; fi
 if [ "$AGY_CLI_DISABLE_AUTO_UPDATE" != 1 ]; then exit 4; fi
 if [ "$HOME" = '{}' ]; then exit 5; fi
 if [ ! -r "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ]; then exit 7; fi
+if [ ! -r "$HOME/.t3/userdata/providers/antigravity/probe/antigravity-acp/antigravity-oauth-token" ]; then exit 9; fi
 if (printf corrupt > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token") 2>/dev/null; then exit 8; fi
 printf '%s' "$HOME" > "${{0%/*}}/../snapshot-home"
 printf 'Gemini Models\tFive Hour Limit Remaining\t60%%\t{RESET}\n'
@@ -376,20 +378,21 @@ exit 1
     let report = stdout_json(&rig.run(&["usage", "--json"]));
     let gemini = report["windows"].as_array().unwrap().iter()
         .find(|row| row["provider"] == "gemini").unwrap();
-    assert_eq!(gemini["error"], "sign-in required");
+    assert_eq!(gemini["error"], "Antigravity probe failed; CLI authentication failed (refresh state unknown)");
     assert_eq!(gemini["remaining_pct"], Value::Null);
     assert!(!report.to_string().contains("private-marker"));
 }
 
 #[test]
-fn invalid_t3_tokens_require_sign_in_without_starting_agy() {
-    // why: token-file presence admitted expired credentials and started interactive OAuth.
+fn t3_auth_states_are_distinct_without_starting_agy() {
+    // why: expired refreshable tokens must not ask the owner to sign in again.
     // catches: accepting expired or malformed token files, or falling back to another account.
-    for token in [
-        "not-json",
-        r#"{"token":{"access_token":"synthetic"}}"#,
-        r#"{"token":{"access_token":"synthetic","expiry":"2001-01-01T00:00:00Z"}}"#,
-        r#"{"token":{"expiry":"2037-02-03T01:02:03Z"}}"#,
+    for (token, expected) in [
+        ("not-json", "Antigravity probe failed; cannot read T3 authentication state"),
+        (r#"{"token":{"access_token":"synthetic"}}"#, "Antigravity probe failed; cannot read T3 authentication state"),
+        (r#"{"token":{"access_token":"synthetic","expiry":"2001-01-01T00:00:00Z"}}"#, "Antigravity signed out; sign in to Antigravity in T3 Code"),
+        (r#"{"token":{"access_token":"synthetic","refresh_token":"synthetic-refresh","expiry":"2001-01-01T00:00:00Z"}}"#, "Antigravity access token expired; refresh pending in T3 Code"),
+        (r#"{"token":{"expiry":"2037-02-03T01:02:03Z"}}"#, "Antigravity signed out; sign in to Antigravity in T3 Code"),
     ] {
         let rig = Rig::new();
         let store = rig.sandbox.home().join(".t3/userdata/providers/antigravity/profile/antigravity-acp");
@@ -401,7 +404,7 @@ fn invalid_t3_tokens_require_sign_in_without_starting_agy() {
         let report = stdout_json(&rig.run(&["usage", "--json"]));
         let row = report["windows"].as_array().unwrap().iter()
             .find(|row| row["provider"] == "gemini").unwrap();
-        assert_eq!(row["error"], "sign-in required (T3 profile)");
+        assert_eq!(row["error"], expected);
         assert_eq!(row["remaining_pct"], Value::Null);
         assert!(rig.calls().is_empty(), "expired tokens must not start OAuth");
     }

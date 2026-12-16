@@ -135,9 +135,7 @@ impl LiveProbes {
                 if let Some(snapshot) = &snapshot {
                     command.env("HOME", snapshot.dir.path()).env("GEMINI_HOME", snapshot.dir.path().join(".gemini"));
                 }
-                probe_command(&mut command, timeout).await.map_err(|error| {
-                    if snapshot.is_some() && error == "sign-in required" { "sign-in required (T3 profile)".into() } else { error }
-                })?
+                probe_command(&mut command, timeout).await?
             }
         };
         decode(provider, &body, now)
@@ -162,6 +160,8 @@ impl LiveProbes {
         if let Some(home) = &self.home {
             command.env("HOME", home);
         }
+        // The vendor CLI otherwise reads the desktop keyring even with a private HOME.
+        command.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null");
         command.env("AGY_ACP_FORCE_FILE_STORAGE", "1").env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
         command
     }
@@ -212,9 +212,10 @@ impl AntigravityHome {
         let Some(home) = home else { return Ok(None) };
         let profiles = home.join(".t3/userdata/providers/antigravity");
         if !profiles.exists() { return Ok(None) }
-        let sign_in = || "sign-in required (T3 profile)".to_owned();
-        let mut profiles = std::fs::read_dir(profiles).map_err(|_| sign_in())?
-            .collect::<Result<Vec<_>, _>>().map_err(|_| sign_in())?
+        let sign_in = || "Antigravity signed out; sign in to Antigravity in T3 Code".to_owned();
+        let failed = || "Antigravity probe failed; cannot read T3 authentication state".to_owned();
+        let mut profiles = std::fs::read_dir(profiles).map_err(|_| failed())?
+            .collect::<Result<Vec<_>, _>>().map_err(|_| failed())?
             .into_iter().map(|entry| entry.path()).filter(|path| path.is_dir());
         let Some(profile) = profiles.next() else { return Err(sign_in()) };
         if profiles.next().is_some() {
@@ -223,28 +224,42 @@ impl AntigravityHome {
         let mut token = Vec::new();
         std::fs::File::open(profile.join("antigravity-acp/antigravity-oauth-token"))
             .and_then(|file| file.take(MAX_CREDENTIALS_BYTES + 1).read_to_end(&mut token))
-            .map_err(|_| sign_in())?;
-        if token.len() as u64 > MAX_CREDENTIALS_BYTES { return Err(sign_in()) }
-        let value: Value = serde_json::from_slice(&token).map_err(|_| sign_in())?;
-        let expiry = value.pointer("/token/expiry").and_then(Value::as_str)
-            .and_then(|expiry| chrono::DateTime::parse_from_rfc3339(expiry).ok()).ok_or_else(sign_in)?;
-        // Leave enough life for the complete bounded probe, without initiating refresh.
-        if expiry.timestamp() <= now.0.timestamp().saturating_add(60)
-            || value.pointer("/token/access_token").and_then(Value::as_str).is_none_or(str::is_empty) {
-            return Err(sign_in());
+            .map_err(|error| if error.kind() == std::io::ErrorKind::NotFound { sign_in() } else { failed() })?;
+        if token.len() as u64 > MAX_CREDENTIALS_BYTES { return Err(failed()) }
+        let mut value: Value = serde_json::from_slice(&token).map_err(|_| failed())?;
+        let refresh = value.pointer("/token/refresh_token").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+        let access = value.pointer("/token/access_token").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+        if !access {
+            return Err(if refresh { "Antigravity access token expired; refresh pending in T3 Code".into() } else { sign_in() });
         }
+        let expiry = value.pointer("/token/expiry").and_then(Value::as_str)
+            .and_then(|expiry| chrono::DateTime::parse_from_rfc3339(expiry).ok()).ok_or_else(failed)?;
+        // Leave enough life for the complete bounded probe, without initiating refresh.
+        if expiry.timestamp() <= now.0.timestamp().saturating_add(60) {
+            return Err(if refresh { "Antigravity access token expired; refresh pending in T3 Code".into() } else { sign_in() });
+        }
+        // A read-only file alone cannot prevent an OAuth refresh request.
+        // Withhold the refresh token so T3 remains its sole user.
+        value.get_mut("token").and_then(Value::as_object_mut).ok_or_else(failed)?.remove("refresh_token");
+        let token = serde_json::to_vec(&value).map_err(|_| failed())?;
         let snapshot = Self { dir: tempfile::tempdir().map_err(|_| "cannot create Antigravity usage home")? };
         let cli = snapshot.dir.path().join(".gemini/antigravity-cli");
         std::fs::create_dir_all(&cli).map_err(|_| "cannot create Antigravity usage store")?;
-        let path = cli.join("antigravity-oauth-token");
-        std::fs::write(&path, token).map_err(|_| "cannot prepare Antigravity usage token")?;
-        #[cfg(unix)] {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))
-                .map_err(|_| "cannot protect Antigravity usage token")?;
-        }
-        #[cfg(not(unix))] {
-            return Err("read-only Antigravity usage snapshots require Unix".into());
+        // The shell wrapper discovers T3 profiles, while an unwrapped vendor CLI
+        // reads the canonical store. Both receive a disposable credential copy.
+        let donor = snapshot.dir.path().join(".t3/userdata/providers/antigravity/probe/antigravity-acp");
+        std::fs::create_dir_all(&donor).map_err(|_| "cannot create Antigravity usage profile")?;
+        for dir in [cli, donor] {
+            let path = dir.join("antigravity-oauth-token");
+            std::fs::write(&path, &token).map_err(|_| "cannot prepare Antigravity usage token")?;
+            #[cfg(unix)] {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))
+                    .map_err(|_| "cannot protect Antigravity usage token")?;
+            }
+            #[cfg(not(unix))] {
+                return Err("read-only Antigravity usage snapshots require Unix".into());
+            }
         }
         Ok(Some(snapshot))
     }
