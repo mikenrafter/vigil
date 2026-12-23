@@ -1873,3 +1873,299 @@ fn rewritten_transcript_preserves_rereads_and_marks_skill_history_incomplete() {
         "{context}"
     );
 }
+
+// Quiz log spellings form the slice's test adapter; behavior assertions below
+// are independent of the ledger's private representation.
+fn quiz_claims(rig: &HookRig) -> Vec<Value> {
+    let path = rig.sandbox.state_root().join("quiz-claims.jsonl");
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn quiz_prompt(rig: &HookRig) -> String {
+    for_event(rig, &rig.event("UserPromptSubmit", None))
+}
+
+fn quiz_eligible(row: &Value) -> Vec<(String, u64)> {
+    let mut skills: Vec<_> = row["eligible_skills"]
+        .as_array()
+        .expect("eligible skills array")
+        .iter()
+        .map(|skill| {
+            (
+                skill["skill_dir"]
+                    .as_str()
+                    .expect("skill directory")
+                    .to_owned(),
+                skill["read_tokens"].as_u64().expect("known read tokens"),
+            )
+        })
+        .collect();
+    skills.sort();
+    skills
+}
+
+#[test]
+fn quiz_read_uses_preceding_usage_across_incremental_hooks() {
+    // why: Behaviour 1 associates reads in transcript order, including across scanner calls.
+    // catches: use the following usage or the crossing's count for every read; ignore cache creation or include output.
+    let rig = HookRig::new(CLAUDE);
+    append(
+        &rig.transcript,
+        json!({"type":"assistant","message":{"role":"assistant","model":MODEL,"usage":{
+            "input_tokens":7_000,"cache_read_input_tokens":11_000,"cache_creation_input_tokens":13_000,"output_tokens":19_000
+        }}}),
+    );
+    quiz_prompt(&rig);
+    let old = rig.skill("quiz-old");
+    rig.turn(90_000);
+    let recent = rig.skill("quiz-recent");
+    rig.turn(131_000); // 131000 - (7000 + 11000 + 13000) = exactly 100000.
+    let context = quiz_prompt(&rig);
+    assert_eq!(context.matches("mcp__vigil__quiz").count(), 1, "{context}");
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        quiz_eligible(&rows[0]),
+        vec![(old.parent().unwrap().display().to_string(), 31_000)]
+    );
+    assert!(!context.contains(recent.parent().unwrap().to_str().unwrap()));
+}
+
+#[test]
+fn quiz_unknown_reads_are_not_zero_and_reread_replaces_age() {
+    // why: Behaviours 1 and 4 exclude unknown and freshly reread skills while retaining a known old positive control.
+    // catches: default missing usage to zero, preserve a skill's first read, or admit skills 99999 tokens old.
+    let rig = HookRig::new(CLAUDE);
+    rig.skill("quiz-unknown");
+    rig.turn(20_000);
+    let control = rig.skill("quiz-control");
+    rig.skill("quiz-reread");
+    rig.turn(70_000);
+    rig.skill("quiz-reread");
+    rig.turn(20_001);
+    rig.skill("quiz-one-token-too-young");
+    rig.turn(120_000);
+    let context = quiz_prompt(&rig);
+    assert_eq!(context.matches("mcp__vigil__quiz").count(), 1, "{context}");
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        quiz_eligible(&rows[0]),
+        vec![(control.parent().unwrap().display().to_string(), 20_000)]
+    );
+}
+
+#[test]
+fn quiz_jump_logs_each_skipped_band_and_opaque_trigger() {
+    // why: Behaviours 3, 5 and 6 require three claims for a 300k jump and only one private instruction.
+    // catches: emit all crossed quizzes, omit skipped log rows, or expose skill names in the trigger.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(10_000);
+    let skill = rig.skill("quiz-secret-fixture");
+    rig.turn(300_000);
+    let context = quiz_prompt(&rig);
+    assert_eq!(context.matches("mcp__vigil__quiz").count(), 1, "{context}");
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows.len(), 3);
+    for (row, (band, outcome)) in rows.iter().zip([
+        (100_000, "skipped"),
+        (200_000, "skipped"),
+        (300_000, "triggered"),
+    ]) {
+        assert_eq!(row["thread"], SESSION);
+        assert!(!row["epoch"].is_null());
+        assert_eq!(row["epoch"], rows[0]["epoch"]);
+        assert_eq!(row["band"], band);
+        assert_eq!(row["measured_tokens"], 300_000);
+        assert_eq!(row["outcome"], outcome);
+    }
+    assert!(rows[0]["quiz_id"].is_null());
+    assert!(rows[1]["quiz_id"].is_null());
+    assert_eq!(
+        quiz_eligible(&rows[2]),
+        vec![(skill.parent().unwrap().display().to_string(), 10_000)]
+    );
+    let id = rows[2]["quiz_id"].as_str().expect("trigger quiz id");
+    assert!(!id.is_empty());
+    assert!(context.contains(id));
+    assert!(!context.contains("quiz-secret-fixture"), "{context}");
+    assert!(!id.contains("quiz-secret-fixture"));
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 0);
+    assert_eq!(quiz_claims(&rig), rows);
+}
+
+#[test]
+fn quiz_empty_claim_stays_consumed_after_drop_and_new_eligibility() {
+    // why: Behaviours 3 and 4 consume empty bands and never rearm on a token drop.
+    // catches: claim only when eligible or reuse advice's context-drop rearming.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(100_000);
+    let first = quiz_prompt(&rig);
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["outcome"], "empty");
+    assert_eq!(quiz_eligible(&rows[0]), vec![]);
+    assert!(rows[0]["quiz_id"].is_null());
+    assert!(!first.contains("mcp__vigil__quiz"));
+    rig.turn(10_000);
+    rig.skill("quiz-after-drop");
+    quiz_prompt(&rig);
+    rig.turn(110_000);
+    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+    assert_eq!(quiz_claims(&rig), rows);
+    rig.turn(200_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    assert_eq!(quiz_claims(&rig).len(), 2);
+}
+
+#[test]
+fn quiz_racing_prompt_and_tool_share_one_persisted_claim() {
+    // why: Behaviour 3 serializes two separate hook processes at the same crossing.
+    // catches: keep process-local quiz bands or emit a trigger before winning the ledger transaction.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(12_000);
+    rig.skill("quiz-race");
+    quiz_prompt(&rig);
+    rig.turn(112_000);
+    let prompt = rig.event("UserPromptSubmit", None);
+    let tool = rig.event("PostToolUse", None);
+    let locks = hook_ledger_locks(&rig);
+    let a = rig.spawn_hook(&prompt);
+    let b = rig.spawn_hook(&tool);
+    drop(locks);
+    let text = format!(
+        "{}\n{}",
+        rig.complete_hook(a, &prompt),
+        rig.complete_hook(b, &tool)
+    );
+    assert_eq!(text.matches("mcp__vigil__quiz").count(), 1, "{text}");
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["outcome"], "triggered");
+    assert_eq!(rows[0]["band"], 100_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 0);
+    assert_eq!(quiz_claims(&rig), rows);
+}
+
+#[test]
+fn quiz_confirmed_epoch_clears_reads_but_replay_does_not_rearm() {
+    // why: Behaviour 2 resets only a newly confirmed compact record, retaining legacy reread history.
+    // catches: clear legacy skills, carry precompact ages into the new epoch, or reset on every SessionStart replay.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(10_000);
+    let old = rig.skill("quiz-before-compact");
+    rig.turn(110_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    let before = quiz_claims(&rig);
+    assert_eq!(before.len(), 1);
+    let restart = rig.compact();
+    assert!(restart.contains(old.to_str().unwrap()), "{restart}");
+    rig.skill("quiz-no-epoch-usage"); // Old epoch's 110k usage cannot age this read.
+    rig.turn(240_000);
+    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+    let empty = quiz_claims(&rig);
+    assert_eq!(empty.len(), 3); // New epoch skips 100k and consumes empty 200k.
+    assert_ne!(empty[1]["epoch"], before[0]["epoch"]);
+    assert_eq!(empty[2]["outcome"], "empty");
+    rig.turn(150_000);
+    let fresh = rig.skill("quiz-after-compact");
+    quiz_prompt(&rig);
+    rig.turn(300_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    let triggered = quiz_claims(&rig);
+    assert_eq!(triggered.len(), 4);
+    assert_eq!(
+        quiz_eligible(&triggered[3]),
+        vec![(fresh.parent().unwrap().display().to_string(), 150_000)]
+    );
+    rig.hook(&rig.event("SessionStart", Some("compact")));
+    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+    assert_eq!(quiz_claims(&rig), triggered);
+}
+
+#[test]
+fn quiz_unconfirmed_restart_preserves_claims_and_read_ages() {
+    // why: Behaviour 2 requires evidence before changing epochs, while higher bands still see old reads.
+    // catches: reset on source compact alone even when no new compact-summary record exists.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(10_000);
+    let skill = rig.skill("quiz-unconfirmed");
+    rig.turn(110_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    let first = quiz_claims(&rig);
+    assert_eq!(first.len(), 1);
+    rig.hook(&rig.event("SessionStart", Some("compact")));
+    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+    assert_eq!(quiz_claims(&rig), first);
+    rig.turn(210_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    let second = quiz_claims(&rig);
+    assert_eq!(second.len(), 2);
+    assert_eq!(second[0]["epoch"], second[1]["epoch"]);
+    assert_eq!(
+        quiz_eligible(&second[1]),
+        vec![(skill.parent().unwrap().display().to_string(), 10_000)]
+    );
+}
+
+#[test]
+fn quiz_unusable_usage_keeps_read_unknown_until_a_known_reread() {
+    // why: Behaviour 1 treats missing, oversized and truncated usage as unknown rather than an ancient zero count.
+    // catches: manufacture zero tokens for unreadable history or silently discard a later known reread.
+    for prefix in [
+        String::new(),
+        format!(
+            "{}\n",
+            json!({"type":"assistant","padding":"x".repeat(2 * 1024 * 1024 + 1),
+            "message":{"role":"assistant","model":MODEL,"usage":{"input_tokens":10_000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}})
+        ),
+        "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":10000\n".to_owned(),
+    ] {
+        let rig = HookRig::new(CLAUDE);
+        write(&rig.transcript, &prefix);
+        rig.skill("quiz-unusable-history");
+        rig.turn(110_000);
+        let context = quiz_prompt(&rig);
+        let rows = quiz_claims(&rig);
+        assert_eq!(rows.len(), 1, "prefix bytes: {}", prefix.len());
+        assert_eq!(rows[0]["outcome"], "empty");
+        assert_eq!(quiz_eligible(&rows[0]), vec![]);
+        assert!(!context.contains("mcp__vigil__quiz"));
+        rig.turn(20_000);
+        let known = rig.skill("quiz-unusable-history");
+        quiz_prompt(&rig);
+        rig.turn(200_000);
+        assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+        let rows = quiz_claims(&rig);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            quiz_eligible(&rows[1]),
+            vec![(known.parent().unwrap().display().to_string(), 20_000)]
+        );
+    }
+}
+
+#[test]
+fn quiz_bands_start_at_exact_boundaries_and_stop_at_four_hundred_k() {
+    // why: Behaviour 3 defines exactly four absolute bands independent of the existing advice thresholds.
+    // catches: round up below a band, skip the 400k band, or keep creating quiz bands after 400k.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(3_000);
+    rig.skill("quiz-boundaries");
+    for (tokens, count, triggers) in [
+        (99_999, 0, 0), (100_000, 1, 0), (199_999, 1, 0),
+        (200_000, 2, 1), (299_999, 2, 0), (300_000, 3, 1),
+        (399_999, 3, 0), (400_000, 4, 1), (500_000, 4, 0),
+    ] {
+        rig.turn(tokens);
+        let context = quiz_prompt(&rig);
+        assert_eq!(context.matches("mcp__vigil__quiz").count(), triggers, "at {tokens}: {context}");
+        assert_eq!(quiz_claims(&rig).len(), count, "at {tokens}");
+    }
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows.iter().map(|row| row["band"].as_u64().unwrap()).collect::<Vec<_>>(),
+        vec![100_000,200_000,300_000,400_000]);
+}
