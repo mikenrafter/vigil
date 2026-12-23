@@ -2543,3 +2543,32 @@ fn quiz_scan_resumes_within_budget_and_waits_for_end() {
     assert_eq!(outcomes(&rig), outcomes(&control));
     assert_eq!(quiz_claims(&rig).last().unwrap()["outcome"], "empty");
 }
+
+#[test]
+fn quiz_upgraded_entry_skips_catchup_then_triggers_new_band() {
+    // why: budget extension prevents installation into a live pre-quiz session from backfilling quizzes.
+    // catches: deserialize an absent quiz as fresh state and trigger at the upgrade's current band.
+    let rig = HookRig::new(CLAUDE);
+    quiz_prompt(&rig);
+    let path = rig.sandbox.state_root().join("hook-claims.json");
+    let mut ledger: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    ledger[format!("claude-code:{SESSION}")].as_object_mut().unwrap().remove("quiz");
+    write(&path, &ledger.to_string());
+    rig.turn(10_000);
+    let skill = rig.skill("quiz-before-upgrade");
+    rig.turn(300_000);
+    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows.len(), 3);
+    for (row, band) in rows.iter().zip([100_000, 200_000, 300_000]) {
+        assert_eq!(row["band"], band);
+        assert_eq!(row["outcome"], "skipped");
+        assert_eq!(quiz_eligible(row), vec![]);
+        assert!(row["quiz_id"].is_null());
+    }
+    rig.turn(400_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(quiz_eligible(rows.last().unwrap()), vec![(skill.parent().unwrap().display().to_string(), 10_000)]);
+}
