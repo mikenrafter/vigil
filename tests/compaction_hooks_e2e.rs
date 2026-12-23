@@ -3680,3 +3680,115 @@ fn codex_quiz_same_skill_basename_replaces_age_across_known_roots() {
     expected.sort();
     assert_eq!(quiz_eligible(quiz_claims(&rig).last().unwrap()), expected);
 }
+
+#[test]
+fn quiz_fresh_first_measurement_is_catchup_for_both_providers() {
+    // why: budget extension proves State model catch-up uses an earlier hook, not an earlier transcript row.
+    // catches: trigger at the first caught-up measurement of a fresh session.
+    for provider in [CLAUDE, CODEX] {
+        let rig = quiz_rig(provider);
+        quiz_turn(&rig, 10_000);
+        quiz_skill(&rig, "fresh-catchup");
+        quiz_turn(&rig, 250_000);
+        assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+        let rows = quiz_claims(&rig);
+        assert_eq!(rows.len(), 2);
+        for (row, band) in rows.iter().zip([100_000, 200_000]) {
+            assert_eq!(row["band"], band);
+            assert_eq!(row["outcome"], "skipped");
+            assert_eq!(row["catchup"], true);
+            assert_eq!(row["evicted_reads"], 0);
+        }
+        quiz_turn(&rig, 300_000);
+        assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+        let rows = quiz_claims(&rig);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2]["catchup"], false);
+        assert_eq!(rows[2]["outcome"], "triggered");
+    }
+}
+
+#[test]
+fn quiz_upgraded_compacted_entry_catches_up_for_both_providers() {
+    // why: budget extension covers S4: replaying an old compact must not invent a measured crossing.
+    // catches: clear upgrade suppression at a compact row or treat old transcript measurements as hook observations.
+    for provider in [CLAUDE, CODEX] {
+        let rig = quiz_rig(provider);
+        quiz_prompt(&rig);
+        let path = rig.sandbox.state_root().join("hook-claims.json");
+        let mut ledger: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        ledger[format!("{provider}:{SESSION}")].as_object_mut().unwrap().remove("quiz");
+        write(&path, &ledger.to_string());
+        append(&rig.transcript, if provider == CODEX {
+            json!({"type":"compacted","message":"summary"})
+        } else { json!({"type":"user","isCompactSummary":true}) });
+        quiz_turn(&rig, 10_000);
+        quiz_skill(&rig, "upgrade-compact");
+        quiz_turn(&rig, 300_000);
+        assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+        let rows = quiz_claims(&rig);
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            assert_eq!(row["outcome"], "skipped");
+            assert_eq!(row["catchup"], true);
+        }
+        quiz_turn(&rig, 400_000);
+        assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    }
+}
+
+#[test]
+fn codex_quiz_two_compacts_rewind_keeps_claimed_band() {
+    // why: budget extension pins the 497807f defect: a witness mismatch must not replay old epochs.
+    // catches: rewind Codex to zero and reset the claimed band at both compact rows.
+    let rig = quiz_rig(CODEX);
+    for index in 0..2 {
+        append(&rig.transcript, json!({"type":"compacted","message":format!("summary-{index}")}));
+        quiz_turn(&rig, 10_000);
+        quiz_skill(&rig, "rewind-epoch");
+        quiz_prompt(&rig);
+    }
+    quiz_turn(&rig, 200_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    let before = quiz_claims(&rig);
+    let mut bytes = fs::read(&rig.transcript).unwrap();
+    let position = bytes.windows(b"codex_vscode".len()).position(|part| part == b"codex_vscode").unwrap();
+    assert!(position < 512);
+    bytes[position] = b'C';
+    fs::write(&rig.transcript, bytes).unwrap();
+    for _ in 0..3 {
+        assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+    }
+    assert_eq!(quiz_claims(&rig), before);
+    quiz_turn(&rig, 300_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+}
+
+#[test]
+fn quiz_evictions_are_counted_and_rewind_starts_an_empty_view() {
+    // why: budget extension checks the 64-read cap and that rewind drops both read ages and its eviction count.
+    // catches: omit eviction accounting or retain the view on witness mismatch.
+    let rig = quiz_rig(CLAUDE);
+    quiz_turn(&rig, 10_000);
+    for index in 0..65 {
+        quiz_skill(&rig, &format!("evicted-{index:02}"));
+    }
+    quiz_prompt(&rig);
+    quiz_turn(&rig, 110_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows[0]["evicted_reads"], 1);
+    assert_eq!(quiz_eligible(&rows[0]).len(), 64);
+    // Replace the file in place, with no old reads available to replay.
+    fs::write(&rig.transcript, "").unwrap();
+    quiz_turn(&rig, 200_000);
+    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["outcome"], "skipped");
+    assert_eq!(rows[1]["catchup"], true);
+    assert_eq!(rows[1]["evicted_reads"], 0);
+    quiz_turn(&rig, 300_000);
+    quiz_prompt(&rig);
+    assert_eq!(quiz_claims(&rig)[2]["outcome"], "empty");
+}
