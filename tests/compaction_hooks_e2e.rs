@@ -3970,3 +3970,56 @@ fn quiz_same_skill_name_replaces_read_across_roots_for_both_providers() {
         assert_eq!(rows[2]["evicted_reads"], 0);
     }
 }
+
+#[test]
+fn quiz_upgraded_partial_restart_cannot_prime_catchup() {
+    // why: budget extension pins S5: a non-claiming partial scan must not turn install catch-up into a crossing.
+    // catches: remove the caught_up guard from remember_measurement during SessionStart(compact).
+    for provider in [CLAUDE, CODEX] {
+        let rig = quiz_rig(provider);
+        quiz_prompt(&rig);
+        let path = rig.sandbox.state_root().join("hook-claims.json");
+        let key = format!("{provider}:{SESSION}");
+        let mut ledger: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        ledger[&key].as_object_mut().unwrap().remove("quiz");
+        write(&path, &ledger.to_string());
+        quiz_turn(&rig, 10_000);
+        quiz_skill(&rig, "partial-upgrade-read");
+        // No compact row occurs anywhere in this history: a reset would mask S5.
+        for _ in 0..300 {
+            append(
+                &rig.transcript,
+                json!({"type":"user","message":{"content":"padding"}}),
+            );
+        }
+        quiz_turn(&rig, 300_000);
+        let restart = rig.hook(&rig.event("SessionStart", Some("compact")));
+        assert!(!restart.contains("mcp__vigil__quiz"));
+        let ledger: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(ledger[&key]["quiz"]["caught_up"], false);
+        assert!(
+            ledger[&key]["quiz"]["cursor"]["offset"].as_u64().unwrap()
+                < fs::metadata(&rig.transcript).unwrap().len()
+        );
+        assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
+        let mut caught_up = false;
+        for _ in 0..4 {
+            assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+            let ledger: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            caught_up = ledger[&key]["quiz"]["caught_up"].as_bool().unwrap();
+            if caught_up {
+                break;
+            }
+        }
+        assert!(caught_up, "bounded history must reach EOF");
+        let rows = quiz_claims(&rig);
+        assert_eq!(rows.len(), 3);
+        for (row, band) in rows.iter().zip([100_000, 200_000, 300_000]) {
+            assert_eq!(row["band"], band);
+            assert_eq!(row["outcome"], "skipped");
+            assert_eq!(row["catchup"], true);
+            assert_eq!(quiz_eligible(row), vec![]);
+            assert!(row["quiz_id"].is_null());
+        }
+    }
+}
