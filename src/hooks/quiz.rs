@@ -21,6 +21,8 @@ pub(super) struct Quiz {
     band: u64,
     #[serde(default)]
     caught_up: bool,
+    #[serde(default)]
+    skip_catchup: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -40,6 +42,10 @@ struct ReadRecord {
 }
 
 impl Quiz {
+    pub(super) fn upgraded() -> Self {
+        Self { skip_catchup: true, ..Self::default() }
+    }
+
     pub(super) fn restart(&mut self, boundary: RestartRecord) {
         *self = Self {
             boundary: Some(boundary),
@@ -145,6 +151,7 @@ impl Quiz {
         };
         let band = (tokens / 100_000).min(4) * 100_000;
         if band <= self.band {
+            self.skip_catchup = false;
             return Ok(None);
         }
         let eligible: Vec<_> = self
@@ -156,7 +163,7 @@ impl Quiz {
                     .then(|| json!({"skill_dir": path, "read_tokens": count}))
             })
             .collect();
-        let id = if eligible.is_empty() {
+        let id = if self.skip_catchup || eligible.is_empty() {
             None
         } else {
             Some(random_id()?)
@@ -167,7 +174,7 @@ impl Quiz {
         );
         let mut rows = Vec::new();
         for next in ((self.band + 100_000)..=band).step_by(100_000) {
-            let skipped = next != band;
+            let skipped = self.skip_catchup || next != band;
             let mut row = json!({
                 "thread": thread, "epoch": epoch, "band": next, "measured_tokens": tokens,
                 "eligible_skills": if skipped { &[] } else { eligible.as_slice() },
@@ -188,6 +195,7 @@ impl Quiz {
         log.sync_all()?;
         File::open(root)?.sync_all()?;
         self.band = band;
+        self.skip_catchup = false;
         Ok(id.map(|id| format!("Call mcp__vigil__quiz with quiz_id \"{id}\".")))
     }
 }
