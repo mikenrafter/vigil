@@ -28,6 +28,7 @@ struct Cursor {
     inode: u64,
     offset: u64,
     witnesses: (String, String),
+    discarding: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -60,6 +61,7 @@ impl Quiz {
             .as_ref()
             .filter(|record| record.device == stat.dev() && record.inode == stat.ino())
             .map_or(0, |record| record.offset);
+        let mut discarding = false;
         if let Some(cursor) = &self.cursor {
             if cursor.path == path
                 && cursor.device == stat.dev()
@@ -68,6 +70,7 @@ impl Quiz {
                 && skills::witnesses(&mut file, cursor.offset).as_ref() == Some(&cursor.witnesses)
             {
                 offset = cursor.offset;
+                discarding = cursor.discarding;
             } else {
                 self.tokens = None;
                 self.reads.clear();
@@ -76,6 +79,14 @@ impl Quiz {
         file.seek(SeekFrom::Start(offset))?;
         let mut reader = BufReader::new(file);
         loop {
+            if discarding {
+                let (count, complete) = discard_line(&mut reader)?;
+                offset += count;
+                discarding = !complete;
+                if discarding {
+                    break;
+                }
+            }
             let mut line = Vec::new();
             let count = (&mut reader)
                 .take(SCAN_BYTES + 1)
@@ -86,8 +97,8 @@ impl Quiz {
             if line.last() != Some(&b'\n') {
                 self.tokens = None;
                 if count as u64 > SCAN_BYTES {
-                    let skipped = reader.skip_until(b'\n')?;
-                    offset += count as u64 + skipped as u64;
+                    offset += count as u64;
+                    discarding = true;
                     continue;
                 }
                 break;
@@ -121,6 +132,7 @@ impl Quiz {
             inode: stat.ino(),
             offset,
             witnesses,
+            discarding,
         });
         Ok(())
     }
@@ -175,6 +187,23 @@ impl Quiz {
         File::open(root)?.sync_all()?;
         self.band = band;
         Ok(id.map(|id| format!("Call mcp__vigil__quiz with quiz_id \"{id}\".")))
+    }
+}
+
+fn discard_line(reader: &mut impl BufRead) -> io::Result<(u64, bool)> {
+    let mut count = 0;
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok((count, false));
+        }
+        let newline = memchr::memchr(b'\n', buffer);
+        let consumed = newline.map_or(buffer.len(), |index| index + 1);
+        reader.consume(consumed);
+        count += consumed as u64;
+        if newline.is_some() {
+            return Ok((count, true));
+        }
     }
 }
 
