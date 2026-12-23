@@ -2403,3 +2403,23 @@ fn quiz_trigger_instruction_golden() {
         "Call mcp__vigil__quiz with quiz_id \"<quiz-id>\"."
     );
 }
+
+
+#[test]
+fn quiz_subagent_payload_cannot_consume_main_crossing() {
+    // why: budget extension pins G10 against Claude's native agent_id payload and legacy sidechain flag.
+    // catches: detect only isSidechain, or let subagents claim the main transcript's band.
+    for signal in [json!({"agent_id":"worker-1"}), json!({"isSidechain":true})] {
+        let rig = HookRig::new(CLAUDE);
+        rig.turn(10_000);
+        rig.skill("quiz-main-only");
+        quiz_prompt(&rig);
+        rig.turn(110_000);
+        let mut payload = rig.event("PostToolUse", None);
+        payload.as_object_mut().unwrap().extend(signal.as_object().unwrap().clone());
+        assert!(!for_event(&rig, &payload).contains("mcp__vigil__quiz"));
+        assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
+        assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+        assert_eq!(quiz_claims(&rig).len(), 1);
+    }
+}
