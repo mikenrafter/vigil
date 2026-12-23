@@ -4,7 +4,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, io::Seek, os::unix::fs::MetadataExt, path::PathBuf};
+use std::{fs, io::{Read, Seek, SeekFrom}, os::unix::fs::MetadataExt, path::PathBuf};
 
 pub const INPUT_LIMIT: u64 = 4 * 1024 * 1024;
 pub const OUTPUT_LIMIT: u64 = 128 * 1024;
@@ -95,6 +95,10 @@ impl Payload {
         }
         let mut file = MeteredFile::open(path).ok()?;
         let stat = file.metadata().ok()?;
+        if provider == Provider::Codex {
+            let offset = codex_restart_offset(&mut file, stat.len())?;
+            return Some(RestartRecord { device: stat.dev(), inode: stat.ino(), offset });
+        }
         let tail = read_tail_from(&mut file, TRANSCRIPT_TAIL_BYTES).ok()?;
         let mut end = file.stream_position().ok()?;
         let record_offset = tail.rsplit(|&byte| byte == b'\n').find_map(|line| {
@@ -141,4 +145,30 @@ pub fn context_output(event: Event, text: &str) -> String {
         "additionalContext": text,
     }})
     .to_string()
+}
+
+/// Search backwards by blocks, retaining line starts outside the bounded tail.
+/// Only top-level compact metadata counts, including oversized records [C8, W6].
+fn codex_restart_offset(file: &mut MeteredFile, len: u64) -> Option<u64> {
+    let mut end = len;
+    while end > 0 {
+        let start = end.saturating_sub(TRANSCRIPT_TAIL_BYTES);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut block = Vec::new();
+        (&mut *file).take((end - start + 4096).min(len - start)).read_to_end(&mut block).ok()?;
+        let starts = memchr::memchr_iter(b'\n', &block[..(end - start) as usize])
+            .map(|index| index + 1)
+            .filter(|index| *index < block.len())
+            .collect::<Vec<_>>();
+        for index in starts.into_iter().rev().chain((start == 0).then_some(0)) {
+            let rest = &block[index..];
+            let newline = memchr::memchr(b'\n', rest);
+            let line = &rest[..newline.unwrap_or(rest.len())];
+            if super::quiz::compact_prefix(line, newline.is_none(), Provider::Codex) {
+                return Some(start + index as u64);
+            }
+        }
+        end = start;
+    }
+    None
 }

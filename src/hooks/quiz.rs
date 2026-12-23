@@ -1,5 +1,5 @@
 use super::{
-    protocol::RestartRecord,
+    protocol::{Provider, RestartRecord},
     skills::{self, Directories, SCAN_BYTES, SCAN_ROWS},
 };
 use serde::{Deserialize, Serialize};
@@ -133,7 +133,7 @@ impl Quiz {
             {
                 let row_offset = offset + consumed as u64;
                 consumed += line.len();
-                if compact_prefix(line, false) {
+                if compact_prefix(line, false, Provider::ClaudeCode) {
                     self.restart(RestartRecord {
                         device: stat.dev(),
                         inode: stat.ino(),
@@ -178,7 +178,7 @@ impl Quiz {
                 });
             }
             if end == 0 && bytes.len() as u64 == SCAN_BYTES {
-                if compact_prefix(&bytes, true) {
+                if compact_prefix(&bytes, true, Provider::ClaudeCode) {
                     self.restart(RestartRecord {
                         device: stat.dev(),
                         inode: stat.ino(),
@@ -297,13 +297,13 @@ fn random_id() -> io::Result<String> {
 
 /// Read compact metadata before a potentially truncated summary body. Complete
 /// rows use the same recognizer, including main-session filtering [O1].
-fn compact_prefix(line: &[u8], truncated: bool) -> bool {
+pub(super) fn compact_prefix(line: &[u8], truncated: bool, provider: Provider) -> bool {
     use serde::de::{IgnoredAny, MapAccess, Visitor};
     struct Header {
         compact: bool,
         sidechain: bool,
     }
-    struct ReadHeader<'a>(&'a mut Header);
+    struct ReadHeader<'a>(&'a mut Header, Provider);
     impl<'de> Visitor<'de> for ReadHeader<'_> {
         type Value = ();
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -312,7 +312,12 @@ fn compact_prefix(line: &[u8], truncated: bool) -> bool {
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
             while let Some(key) = map.next_key::<&str>()? {
                 match key {
-                    "isCompactSummary" => self.0.compact = map.next_value::<bool>()?,
+                    "isCompactSummary" if self.1 == Provider::ClaudeCode => {
+                        self.0.compact = map.next_value::<bool>()?;
+                    }
+                    "type" if self.1 == Provider::Codex => {
+                        self.0.compact = map.next_value::<&str>()? == "compacted";
+                    }
                     "isSidechain" => self.0.sidechain = map.next_value::<bool>()?,
                     _ => {
                         map.next_value::<IgnoredAny>()?;
@@ -322,7 +327,12 @@ fn compact_prefix(line: &[u8], truncated: bool) -> bool {
             Ok(())
         }
     }
-    if memchr::memmem::find(line, b"\"isCompactSummary\"").is_none() {
+    let marker: &[u8] = match provider {
+        Provider::ClaudeCode => b"\"isCompactSummary\"",
+        Provider::Codex => b"\"compacted\"",
+        Provider::Cursor => return false,
+    };
+    if memchr::memmem::find(line, marker).is_none() {
         return false;
     }
     let mut header = Header {
@@ -330,7 +340,7 @@ fn compact_prefix(line: &[u8], truncated: bool) -> bool {
         sidechain: false,
     };
     let mut parser = serde_json::Deserializer::from_slice(line);
-    let parsed = serde::de::Deserializer::deserialize_map(&mut parser, ReadHeader(&mut header));
+    let parsed = serde::de::Deserializer::deserialize_map(&mut parser, ReadHeader(&mut header, provider));
     let complete = parsed.is_ok() && parser.end().is_ok();
     let prefix = truncated && parsed.is_err_and(|error| error.is_eof());
     (complete || prefix) && header.compact && !header.sidechain
