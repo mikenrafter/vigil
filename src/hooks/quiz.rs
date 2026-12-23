@@ -106,9 +106,6 @@ impl Quiz {
         dirs: &Directories,
         provider: Provider,
     ) -> io::Result<()> {
-        if self.view.caught_up && self.view.tokens.is_some() {
-            self.view.last_caught_up = self.view.tokens;
-        }
         while self.view.reads.len() > MAX_READS {
             self.remove_oldest_read();
         }
@@ -266,6 +263,12 @@ impl Quiz {
         Ok(())
     }
 
+    pub(super) fn remember_measurement(&mut self) {
+        if self.view.caught_up && self.view.tokens.is_some() {
+            self.view.last_caught_up = self.view.tokens;
+        }
+    }
+
     pub(super) fn claim(
         &mut self,
         root: &Path,
@@ -280,6 +283,7 @@ impl Quiz {
         };
         let band = (tokens / 100_000).min(4) * 100_000;
         if band <= self.epoch.band {
+            self.remember_measurement();
             return Ok(None);
         }
         let eligible: Vec<_> = self
@@ -338,6 +342,7 @@ impl Quiz {
         File::open(root)?.sync_all()?;
         // ↳ CLAIM(quiz-log-first)
         self.epoch.band = band;
+        self.remember_measurement();
         Ok(id.map(|id| format!("Call mcp__vigil__quiz with quiz_id \"{id}\".")))
     }
 }

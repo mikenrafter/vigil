@@ -1974,6 +1974,7 @@ fn quiz_unknown_reads_are_not_zero_and_reread_replaces_age() {
     let rig = HookRig::new(CLAUDE);
     rig.skill("quiz-unknown");
     rig.turn(20_000);
+    quiz_prompt(&rig);
     let control = rig.skill("quiz-control");
     rig.skill("quiz-reread");
     rig.turn(70_000);
@@ -1998,6 +1999,7 @@ fn quiz_jump_logs_each_skipped_band_and_opaque_trigger() {
     for provider in [CLAUDE, CODEX] {
         let rig = quiz_rig(provider);
         quiz_turn(&rig, 10_000);
+        quiz_prompt(&rig);
         let skill = quiz_skill(&rig, "quiz-secret-fixture");
         quiz_turn(&rig, 300_000);
         let context = quiz_prompt(&rig);
@@ -2049,6 +2051,8 @@ fn quiz_empty_claim_stays_consumed_after_drop_and_new_eligibility() {
     // catches: claim only when eligible or reuse advice's context-drop rearming.
     for provider in [CLAUDE, CODEX] {
         let rig = quiz_rig(provider);
+        quiz_turn(&rig, 10_000);
+        quiz_prompt(&rig);
         quiz_turn(&rig, 100_000);
         let first = quiz_prompt(&rig);
         let rows = quiz_claims(&rig);
@@ -2104,6 +2108,7 @@ fn quiz_confirmed_epoch_clears_reads_but_replay_does_not_rearm() {
     // catches: clear legacy skills, carry precompact ages into the new epoch, or reset on every SessionStart replay.
     let rig = HookRig::new(CLAUDE);
     rig.turn(10_000);
+    quiz_prompt(&rig);
     let old = rig.skill("quiz-before-compact");
     rig.turn(110_000);
     assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
@@ -2112,6 +2117,8 @@ fn quiz_confirmed_epoch_clears_reads_but_replay_does_not_rearm() {
     let restart = rig.compact();
     assert!(restart.contains(old.to_str().unwrap()), "{restart}");
     rig.skill("quiz-no-epoch-usage"); // Old epoch's 110k usage cannot age this read.
+    rig.turn(10_000);
+    quiz_prompt(&rig);
     rig.turn(240_000);
     assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
     let empty = quiz_claims(&rig);
@@ -2140,6 +2147,7 @@ fn quiz_unconfirmed_restart_preserves_claims_and_read_ages() {
     // catches: reset on source compact alone even when no new compact-summary record exists.
     let rig = HookRig::new(CLAUDE);
     rig.turn(10_000);
+    quiz_prompt(&rig);
     let skill = rig.skill("quiz-unconfirmed");
     rig.turn(110_000);
     assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
@@ -2175,11 +2183,13 @@ fn quiz_unusable_usage_keeps_read_unknown_until_a_known_reread() {
         let rig = HookRig::new(CLAUDE);
         write(&rig.transcript, &prefix);
         rig.skill("quiz-unusable-history");
-        rig.turn(110_000);
+        rig.turn(10_000);
         if prefix.len() > 2 * 1024 * 1024 {
             assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
             assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
         }
+        quiz_prompt(&rig);
+        rig.turn(110_000);
         let context = quiz_prompt(&rig);
         let rows = quiz_claims(&rig);
         assert_eq!(rows.len(), 1, "prefix bytes: {}", prefix.len());
@@ -2244,6 +2254,7 @@ fn quiz_skill_tool_load_uses_its_preceding_usage() {
     // catches: attach usage only to Read tool_use records, leaving Skill-tool reads unknown.
     let rig = HookRig::new(CLAUDE);
     rig.turn(17_000);
+    quiz_prompt(&rig);
     let path = rig.sandbox.home().join(".claude/skills/quiz-skill-tool");
     write(&path.join("SKILL.md"), "# Skill-tool fixture\n");
     append(
@@ -2304,6 +2315,7 @@ fn quiz_bad_usage_breaks_the_last_good_count() {
     ] {
         let rig = HookRig::new(CLAUDE);
         rig.turn(5_000);
+        quiz_prompt(&rig);
         OpenOptions::new()
             .append(true)
             .open(&rig.transcript)
@@ -2341,6 +2353,8 @@ fn quiz_unscanned_pre_summary_read_stays_in_old_epoch() {
     rig.turn(10_000);
     rig.skill("quiz-unscanned-old");
     rig.compact(); // No earlier prompt/tool hook has scanned this read.
+    rig.turn(10_000);
+    quiz_prompt(&rig);
     rig.turn(140_001);
     let fresh = rig.skill("quiz-new-epoch-control");
     rig.turn(240_000); // fresh is 99,999 old, so this band must be empty.
@@ -2374,6 +2388,8 @@ fn quiz_first_post_compact_prompt_cannot_claim_from_old_usage() {
         before,
         "no post-summary usage: no new epoch band claims"
     );
+    rig.turn(10_000);
+    quiz_prompt(&rig);
     rig.turn(100_000);
     quiz_prompt(&rig);
     let after = quiz_claims(&rig);
@@ -2390,6 +2406,7 @@ fn quiz_ids_are_fresh_hex_across_sessions_at_the_same_band() {
     for _ in 0..3 {
         let rig = HookRig::new(CLAUDE);
         rig.turn(10_000);
+        quiz_prompt(&rig);
         rig.skill("quiz-id");
         rig.turn(110_000);
         quiz_prompt(&rig);
@@ -2417,6 +2434,7 @@ fn quiz_trigger_instruction_golden() {
         let rig = quiz_rig(provider);
         set_threshold(&rig, 900_000); // Keep unrelated advice out of the golden.
         quiz_turn(&rig, 10_000);
+        quiz_prompt(&rig);
         quiz_skill(&rig, "quiz-private-name");
         quiz_turn(&rig, 110_000);
         let context = for_event(&rig, &rig.event("PostToolUse", None));
@@ -2459,6 +2477,8 @@ fn quiz_synthetic_usage_preserves_real_read_age() {
     // why: budget extension prevents API-error placeholders from making a recent Skill load appear old.
     // catches: use synthetic zero usage or clear the last real count at a synthetic row.
     let rig = HookRig::new(CLAUDE);
+    quiz_turn(&rig, 10_000);
+    quiz_prompt(&rig);
     rig.turn(150_000);
     quiz_prompt(&rig);
     append(
@@ -2489,13 +2509,13 @@ fn quiz_synthetic_usage_preserves_real_read_age() {
 fn quiz_scanner_resets_epoch_without_a_successful_compact_hook() {
     // why: O1 replaces S3: launcher timeout or lock contention must not merge epochs.
     // catches: rely on SessionStart to reset the quiz, or ignore an oversized compact prefix.
-    for mode in ["absent", "busy", "oversized", "sidechain", "malformed"] {
+    for mode in ["absent", "busy", "codex-style-key-order-oversized", "sidechain", "malformed"] {
         let rig = HookRig::new(CLAUDE);
         rig.turn(10_000);
         let old = rig.skill("quiz-before-scanned-compact");
         quiz_prompt(&rig);
         let row = json!({"isCompactSummary":true,"isSidechain":mode == "sidechain",
-            "type":"user","message":{"content":if mode == "oversized" {"x".repeat(3 * 1024 * 1024)} else {String::new()}}});
+            "type":"user","message":{"content":if mode == "codex-style-key-order-oversized" {"x".repeat(3 * 1024 * 1024)} else {String::new()}}});
         if mode == "malformed" {
             let mut transcript = OpenOptions::new()
                 .append(true)
@@ -2515,6 +2535,8 @@ fn quiz_scanner_resets_epoch_without_a_successful_compact_hook() {
             );
             drop(locks);
         }
+        rig.turn(10_000);
+        for _ in 0..3 { quiz_prompt(&rig); }
         rig.turn(110_000);
         // Oversized records can need multiple hooks; no claim until the cursor catches up.
         for _ in 0..3 {
@@ -2693,6 +2715,7 @@ fn quiz_read_rows_own_usage_precedes_its_skill_record() {
     // catches: capture tokens before applying the read row's own usage.
     let rig = HookRig::new(CLAUDE);
     rig.turn(10_000);
+    quiz_prompt(&rig);
     let path = rig.skill("quiz-own-row-usage");
     append(
         &rig.transcript,
@@ -2717,6 +2740,8 @@ fn quiz_sidechain_transcript_usage_and_reads_are_ignored() {
     // why: budget extension keeps a nested assistant's low usage from aging main-session reads.
     // catches: remove the transcript isSidechain guard from the quiz scanner.
     let rig = HookRig::new(CLAUDE);
+    quiz_turn(&rig, 10_000);
+    quiz_prompt(&rig);
     rig.turn(150_000);
     let path = rig.skill("quiz-main-transcript-age");
     append(
@@ -2892,6 +2917,7 @@ fn quiz_prefilter_preserves_unknown_after_malformed_non_candidate_row() {
     // catches: skip malformed rows solely because their bytes contain no usage or skill needle.
     let rig = HookRig::new(CLAUDE);
     rig.turn(10_000);
+    quiz_prompt(&rig);
     let mut file = OpenOptions::new()
         .append(true)
         .open(&rig.transcript)
@@ -3159,7 +3185,7 @@ fn quiz_skill(rig: &HookRig, name: &str) -> PathBuf {
             let row: Value = serde_json::from_str(line).ok()?;
             row["payload"]["info"]["last_token_usage"]["input_tokens"].as_u64()
         })
-        .last()
+        .next_back()
         .unwrap_or(0);
     let path = codex_path(rig, name);
     codex_read(rig, name, &path);
@@ -3313,6 +3339,7 @@ fn codex_quiz_rejects_source_mentions_and_partial_or_dynamic_commands() {
         }
         codex_output(&rig, "bad", vec![codex_result(0)], false);
         quiz_turn(&rig, 10_000);
+        quiz_prompt(&rig);
         let good = quiz_skill(&rig, "actual-read");
         quiz_turn(&rig, 110_000);
         assert_eq!(
@@ -3374,6 +3401,7 @@ fn codex_quiz_nested_result_must_be_complete_success_and_untruncated() {
             mode == "truncated",
         );
         quiz_turn(&rig, 10_000);
+        quiz_prompt(&rig);
         let good = quiz_skill(&rig, "successful-control");
         quiz_turn(&rig, 110_000);
         assert_eq!(
@@ -3411,6 +3439,7 @@ fn quiz_zero_usage_is_unknown_for_both_providers() {
         quiz_prompt(&rig);
         assert!(quiz_claims(&rig).is_empty(), "{provider}: zero is unknown");
         quiz_turn(&rig, 10_000);
+        quiz_prompt(&rig);
         let control = quiz_skill(&rig, "nonzero-control");
         quiz_turn(&rig, 110_000);
         assert_eq!(
@@ -3509,6 +3538,7 @@ fn codex_quiz_session_meta_filters_native_agents_and_exec_but_keeps_t3_children(
         let rig = HookRig::new(CODEX);
         codex_meta(&rig, source.clone(), thread_source, originator);
         quiz_turn(&rig, 10_000);
+        quiz_prompt(&rig);
         let skill = quiz_skill(&rig, "meta-control");
         quiz_turn(&rig, 110_000);
         let context = quiz_prompt(&rig);
@@ -3562,6 +3592,7 @@ fn codex_compact_prefix_larger_than_restart_tail_resets_advice_and_quiz() {
         assert_eq!(quiz_claims(&rig), before, "no post-boundary measurement");
         quiz_turn(&rig, 10_000);
         let fresh = quiz_skill(&rig, "new-epoch");
+        quiz_prompt(&rig);
         quiz_turn(&rig, 110_000);
         for _ in 0..6 {
             quiz_prompt(&rig);
@@ -3582,6 +3613,7 @@ fn codex_quiz_scanner_resets_without_compact_hook_and_ignores_echoed_boundary() 
     // catches: reset on quoted compact text or require SessionStart(compact) to recognize a new scanner boundary.
     let rig = quiz_rig(CODEX);
     quiz_turn(&rig, 10_000);
+        quiz_prompt(&rig);
     let old = quiz_skill(&rig, "before-echo");
     quiz_turn(&rig, 110_000);
     quiz_prompt(&rig);
@@ -3615,6 +3647,7 @@ fn codex_quiz_scanner_resets_without_compact_hook_and_ignores_echoed_boundary() 
     );
     quiz_turn(&rig, 10_000);
     let fresh = quiz_skill(&rig, "after-boundary");
+    quiz_prompt(&rig);
     quiz_turn(&rig, 110_000);
     assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
     let after = quiz_claims(&rig);
@@ -3657,6 +3690,7 @@ fn codex_quiz_same_skill_basename_replaces_age_across_known_roots() {
     // catches: key reads by full provider-specific path and quiz an old copy after rereading its other installation.
     let rig = quiz_rig(CODEX);
     quiz_turn(&rig, 10_000);
+        quiz_prompt(&rig);
     quiz_skill(&rig, "shared-identity");
     let alternate = rig
         .sandbox

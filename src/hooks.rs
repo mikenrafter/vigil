@@ -244,7 +244,7 @@ pub fn run(
                             Err(error) => eprintln!("vigil: quiz claim: {error}"),
                         }
                     }
-                    Ok(()) => {}
+                    Ok(()) => claim.quiz.remember_measurement(),
                 }
             }
             lines.extend(skills);
