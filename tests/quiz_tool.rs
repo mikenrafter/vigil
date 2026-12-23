@@ -1688,3 +1688,37 @@ fn quiz_claude_turn_floor_preserves_provider_error_priority() {
                 "scores":if case=="two" {json!([{"skill_dir":"/fixture/z-last","score":9},{"skill_dir":"/fixture/a-first","score":3}])} else {json!([])}}), "{case}");
     }
 }
+
+#[test]
+fn quiz_missing_claim_only_finalizes_an_unfinished_admission() {
+    // why: a typo or already completed quiz must not create a permanent failure over the owner's history.
+    // catches: append failure for every missing claim, accept any earlier started row, or lose admitted startup failure handling.
+    // reaches: the same missing-claim CLI finalizes latest-started but refuses no admission and latest-done.
+    for case in ["started", "absent", "done"] {
+        let sandbox = fixture("claude");
+        install_stub(&sandbox, "done");
+        fs::remove_file(sandbox.state_root().join("quiz-claims.jsonl")).unwrap();
+        let path = sandbox.state_root().join("quiz-results.jsonl");
+        if case != "absent" {
+            let mut started = claim("claude");
+            started["state"] = json!("started");
+            started["started_at"] = json!("2026-12-23T10:00:00Z");
+            let mut history = vec![started.clone()];
+            if case == "done" { started["state"] = json!("done"); history.push(started); }
+            save_rows(&path, &history);
+        }
+        let before = fs::read(&path).ok();
+        let output = run(&sandbox);
+        if case == "started" {
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(terminal(&sandbox)["state"], "failed");
+            assert_eq!(terminal(&sandbox)["reason"], "unknown quiz id");
+            assert_eq!(rows(&path).len(), 2);
+        } else {
+            assert!(!output.status.success(), "{case}: unknown quiz is an error");
+            assert_eq!(String::from_utf8(output.stderr).unwrap(), "error: unknown quiz id\n");
+            assert_eq!(fs::read(&path).ok(), before, "{case}: no result file creation or change");
+        }
+        assert!(!sandbox.input("launches").exists());
+    }
+}
