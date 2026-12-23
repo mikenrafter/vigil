@@ -3848,3 +3848,39 @@ fn quiz_evictions_are_counted_and_rewind_starts_an_empty_view() {
     quiz_prompt(&rig);
     assert_eq!(quiz_claims(&rig)[2]["outcome"], "empty");
 }
+
+#[test]
+fn codex_quiz_configured_skill_root_adds_to_builtin_root() {
+    // why: budget extension covers C1: a configured installation must not hide ~/.agents/skills.
+    // catches: use CODEX_SKILLS instead of the builtin root and lose the builtin skill's read.
+    let rig = quiz_rig(CODEX);
+    let builtin = codex_path(&rig, "builtin-root");
+    let added_root = rig.sandbox.home().join(".codex/skills");
+    let configured = added_root.join("configured-root/SKILL.md");
+    write(&configured, "# Configured skill\n");
+    let fire = || {
+        let payload = rig.event("UserPromptSubmit", None);
+        let mut command = rig.command(rig.owner);
+        command.args(["hook", "--provider", CODEX]);
+        command.env("CODEX_SKILLS", &added_root);
+        let child = start(command, &payload.to_string());
+        rig.complete_hook(child, &payload)
+    };
+    quiz_turn(&rig, 10_000);
+    codex_read(&rig, "builtin-read", &builtin);
+    quiz_turn(&rig, 10_000);
+    codex_read(&rig, "configured-read", &configured);
+    quiz_turn(&rig, 20_000);
+    fire();
+    quiz_turn(&rig, 120_000);
+    assert_eq!(fire().matches("mcp__vigil__quiz").count(), 1);
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["outcome"], "triggered");
+    let mut expected = vec![
+        (builtin.parent().unwrap().display().to_string(), 10_000),
+        (configured.parent().unwrap().display().to_string(), 20_000),
+    ];
+    expected.sort();
+    assert_eq!(quiz_eligible(&rows[0]), expected);
+}
