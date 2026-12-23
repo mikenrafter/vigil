@@ -1822,6 +1822,9 @@ fn quiz_missing_claim_only_finalizes_an_unfinished_admission() {
                 before,
                 "{case}: no result file creation or change"
             );
+            if case == "absent" {
+                assert!(!path.exists(), "no results file for an unknown id");
+            }
         }
         assert!(!sandbox.input("launches").exists());
     }
