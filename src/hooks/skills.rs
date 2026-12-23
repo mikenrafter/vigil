@@ -71,10 +71,12 @@ impl Directories {
             return None;
         }
         let root = directory.parent()?;
+        let builtin = self.home.as_ref().map(|home| home.join(".agents/skills"));
         [
             self.installed.as_deref(),
             self.source.as_deref(),
             self.codex.as_deref(),
+            builtin.as_deref(),
         ]
         .into_iter()
         .flatten()
