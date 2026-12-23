@@ -350,7 +350,9 @@ impl Model {
         self.prev = None;
     }
 
-    fn hook(&mut self, rows: &[Row]) -> HookOut {
+    /// `claim` is false for SessionStart(compact): it records its caught-up measurement like any
+    /// hook but claims nothing.
+    fn hook(&mut self, rows: &[Row], claim: bool) -> HookOut {
         let b = last_main_compact(rows);
         if b != self.boundary {
             if b.is_some() {
@@ -372,7 +374,7 @@ impl Model {
         let elig: BTreeMap<String, u64> = elig_all.iter().cloned().collect();
         let top = (cur / BAND).min(TOP / BAND) * BAND;
         let mut exp = vec![];
-        if top > self.claimed {
+        if claim && top > self.claimed {
             let top_has_prev = self.prev.is_some_and(|p| p < top);
             let catchup = !top_has_prev;
             let mut band = self.claimed + BAND;
@@ -1219,7 +1221,10 @@ impl Runner {
             }
             Op::Sub(k) => self.quiet("sub-agent hook", k_name(*k), true, true)?,
             Op::Seed => self.quiet("seed hook without transcript_path", "UserPromptSubmit", false, false)?,
-            Op::SessionCompact => self.quiet("SessionStart(compact) without new rows", "SessionStart", false, true)?,
+            Op::SessionCompact => {
+                self.quiet("SessionStart(compact) without new rows", "SessionStart", false, true)?;
+                self.model.hook(&self.rows, false);
+            }
             Op::Copy => {
                 self.env.copy_new_inode();
                 self.model.rewind();
@@ -1309,7 +1314,7 @@ impl Runner {
             new_obs.push(parse_obs(row)?);
         }
         self.seen_log = log.len();
-        let h = self.model.hook(&self.rows);
+        let h = self.model.hook(&self.rows, true);
         let thread = self.env.sid.clone();
         for o in &new_obs {
             if o.thread != thread {
