@@ -12,6 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const MAX_READS: usize = 8;
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Quiz {
     boundary: Option<RestartRecord>,
@@ -59,6 +61,9 @@ impl Quiz {
         cwd: Option<&Path>,
         dirs: &Directories,
     ) -> io::Result<()> {
+        while self.reads.len() > MAX_READS {
+            self.reads.pop_last();
+        }
         let mut file = File::open(path)?;
         let stat = file.metadata()?;
         if !stat.is_file() {
@@ -117,7 +122,9 @@ impl Quiz {
                 }
                 let tokens = self.tokens;
                 skills::read_paths(&row, cwd, dirs, &mut BTreeSet::new(), |path, at| {
-                    self.reads.insert(path, ReadRecord { at, tokens });
+                    if self.reads.len() < MAX_READS || self.reads.contains_key(&path) {
+                        self.reads.insert(path, ReadRecord { at, tokens });
+                    }
                 });
             }
             if end == 0 && bytes.len() as u64 == SCAN_BYTES {

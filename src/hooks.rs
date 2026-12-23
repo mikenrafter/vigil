@@ -30,7 +30,7 @@ use std::{
 const CLAIMS_FILE: &str = "hook-claims.json";
 const SUMMARY: &str = include_str!("hooks/copy/summary.txt");
 const LEDGER_LIMIT: u64 = 2 * 1024 * 1024;
-const MAX_SESSIONS: usize = 128;
+const MAX_SESSIONS: usize = 512;
 const RESUME_DAYS: i64 = 30;
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
