@@ -48,9 +48,9 @@ impl Event {
 
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub(super) struct RestartRecord {
-    device: u64,
-    inode: u64,
-    offset: u64,
+    pub(super) device: u64,
+    pub(super) inode: u64,
+    pub(super) offset: u64,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +61,8 @@ pub(super) struct Payload {
     pub transcript_path: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub prompt: Option<String>,
+    #[serde(default, rename = "isSidechain")]
+    pub is_sidechain: bool,
     pub tool_name: Option<String>,
     #[serde(default)]
     pub tool_input: Value,

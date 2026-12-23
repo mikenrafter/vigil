@@ -2,6 +2,7 @@
 //! the runtime used by commands that can poll providers.
 mod launch;
 mod protocol;
+mod quiz;
 mod skills;
 mod workq;
 
@@ -38,6 +39,8 @@ struct Claims {
     restart_record: Option<RestartRecord>,
     bands: HookBands,
     skills: skills::History,
+    #[serde(default)]
+    quiz: quiz::Quiz,
 }
 
 enum Claim {
@@ -192,6 +195,9 @@ pub fn run(
                 if claim.restart_record.as_ref() == Some(&record) {
                     return Claim::Duplicate;
                 }
+                if provider == Provider::ClaudeCode && !payload.is_sidechain {
+                    claim.quiz.restart(record.clone());
+                }
                 claim.restart_record = Some(record);
             }
 
@@ -222,6 +228,14 @@ pub fn run(
                         lines.push(SUMMARY.trim_end().into());
                     }
                 }
+            }
+            if provider == Provider::ClaudeCode && !payload.is_sidechain
+                && let Some(path) = &payload.transcript_path
+                && claim.quiz.observe(path, payload.cwd.as_deref(), &dirs).is_ok()
+                && matches!(event, Event::Prompt | Event::Tool)
+                && let Ok(Some(instruction)) = claim.quiz.claim(vigil.store.root(), session)
+            {
+                lines.push(instruction);
             }
             lines.extend(skills);
             Claim::Ready(lines)

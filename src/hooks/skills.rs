@@ -14,7 +14,7 @@ use std::{
     sync::LazyLock,
 };
 
-const SCAN_BYTES: u64 = 2 * 1024 * 1024;
+pub(super) const SCAN_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SKILLS: usize = 64;
 const MAX_FILES: usize = 192;
 const FILE_BYTES: u64 = 128 * 1024;
@@ -209,83 +209,13 @@ impl History {
         dirs: &Directories,
         edits: &mut BTreeSet<PathBuf>,
     ) {
-        static BASE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"Base directory for this skill: (\S+)").unwrap());
-        static BASH: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"(?:~|\$HOME|\$\{HOME\})?[^\s'"\x60=]*?/SKILL\.md"#).unwrap()
-        });
-        // tq-mutant M-1919 skip-branch assumes=A-1919 killed-by=compact_summary_is_not_skill_evidence
-        // | if row["isSidechain"] == true {
-        if row["isSidechain"] == true || row["isCompactSummary"] == true {
-            return;
-        }
-        let cwd = row["cwd"].as_str().map(Path::new).or(cwd);
-        let stamp = row["timestamp"]
-            .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map_or(0, |at| at.timestamp_micros());
-        let content = &row["message"]["content"];
-        let mut load = |raw: &str, is_directory| {
-            let Some(path) = resolve(raw, cwd, dirs) else {
-                return;
-            };
-            let path = if is_directory {
-                path
-            } else if let Some(parent) = path.parent() {
-                parent.into()
+        read_paths(row, cwd, dirs, edits, |path, stamp| {
+            if self.loaded.len() < MAX_SKILLS || self.loaded.contains_key(&path) {
+                self.loaded.entry(path).or_insert(stamp);
             } else {
-                return;
-            };
-            if path.is_dir() {
-                if self.loaded.len() < MAX_SKILLS || self.loaded.contains_key(&path) {
-                    self.loaded.entry(path).or_insert(stamp);
-                } else {
-                    self.limited = true;
-                }
+                self.limited = true;
             }
-        };
-        let mut text_loads = |text: &str| {
-            for hit in BASE.captures_iter(text) {
-                load(&hit[1], true);
-            }
-        };
-        if row["type"] == "user" {
-            if let Some(text) = content.as_str() {
-                text_loads(text);
-            } else if let Some(blocks) = content.as_array() {
-                for block in blocks {
-                    if block["type"] == "text"
-                        && let Some(text) = block["text"].as_str()
-                    {
-                        text_loads(text);
-                    }
-                }
-            }
-        } else if row["type"] == "assistant"
-            && let Some(blocks) = content.as_array()
-        {
-            for block in blocks.iter().filter(|block| block["type"] == "tool_use") {
-                let input = &block["input"];
-                let name = block["name"].as_str();
-                record_edit(name, input, cwd, dirs, edits);
-                match name {
-                    Some("Read") => {
-                        if let Some(path) = input["file_path"]
-                            .as_str()
-                            .filter(|path| path.ends_with("/SKILL.md"))
-                        {
-                            load(path, false);
-                        }
-                    }
-                    Some("Bash") => {
-                        for hit in BASH.find_iter(input["command"].as_str().unwrap_or_default()) {
-                            load(hit.as_str(), false);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        });
     }
 
     fn rereads(&self) -> Vec<String> {
@@ -379,6 +309,88 @@ impl History {
     }
 }
 
+pub(super) fn read_paths(
+    row: &Value,
+    cwd: Option<&Path>,
+    dirs: &Directories,
+    edits: &mut BTreeSet<PathBuf>,
+    mut loaded: impl FnMut(PathBuf, i64),
+) {
+        static BASE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"Base directory for this skill: (\S+)").unwrap());
+        static BASH: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(?:~|\$HOME|\$\{HOME\})?[^\s'"\x60=]*?/SKILL\.md"#).unwrap()
+        });
+        // tq-mutant M-1919 skip-branch assumes=A-1919 killed-by=compact_summary_is_not_skill_evidence
+        // | if row["isSidechain"] == true {
+        if row["isSidechain"] == true || row["isCompactSummary"] == true {
+            return;
+        }
+        let cwd = row["cwd"].as_str().map(Path::new).or(cwd);
+        let stamp = row["timestamp"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map_or(0, |at| at.timestamp_micros());
+        let content = &row["message"]["content"];
+        let mut load = |raw: &str, is_directory| {
+            let Some(path) = resolve(raw, cwd, dirs) else {
+                return;
+            };
+            let path = if is_directory {
+                path
+            } else if let Some(parent) = path.parent() {
+                parent.into()
+            } else {
+                return;
+            };
+            if path.is_dir() {
+                loaded(path, stamp);
+            }
+        };
+        let mut text_loads = |text: &str| {
+            for hit in BASE.captures_iter(text) {
+                load(&hit[1], true);
+            }
+        };
+        if row["type"] == "user" {
+            if let Some(text) = content.as_str() {
+                text_loads(text);
+            } else if let Some(blocks) = content.as_array() {
+                for block in blocks {
+                    if block["type"] == "text"
+                        && let Some(text) = block["text"].as_str()
+                    {
+                        text_loads(text);
+                    }
+                }
+            }
+        } else if row["type"] == "assistant"
+            && let Some(blocks) = content.as_array()
+        {
+            for block in blocks.iter().filter(|block| block["type"] == "tool_use") {
+                let input = &block["input"];
+                let name = block["name"].as_str();
+                record_edit(name, input, cwd, dirs, edits);
+                match name {
+                    Some("Read") => {
+                        if let Some(path) = input["file_path"]
+                            .as_str()
+                            .filter(|path| path.ends_with("/SKILL.md"))
+                        {
+                            load(path, false);
+                        }
+                    }
+                    Some("Bash") => {
+                        for hit in BASH.find_iter(input["command"].as_str().unwrap_or_default()) {
+                            load(hit.as_str(), false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+}
+
 fn resolve(raw: &str, cwd: Option<&Path>, dirs: &Directories) -> Option<PathBuf> {
     for prefix in ["~/", "$HOME/", "${HOME}/"] {
         if let Some(rest) = raw.strip_prefix(prefix) {
@@ -428,7 +440,7 @@ fn open_regular(path: &Path) -> std::io::Result<File> {
     File::open(path)
 }
 
-fn witnesses(file: &mut File, offset: u64) -> Option<(String, String)> {
+pub(super) fn witnesses(file: &mut File, offset: u64) -> Option<(String, String)> {
     let len = offset.min(WITNESS_BYTES);
     let mut data = vec![0; len as usize];
     file.seek(SeekFrom::Start(0)).ok()?;
