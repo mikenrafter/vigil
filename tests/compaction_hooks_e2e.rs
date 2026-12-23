@@ -2533,6 +2533,19 @@ fn quiz_scanner_resets_epoch_without_a_successful_compact_hook() {
             rows,
             "replayed compact rearmed epoch: {mode}"
         );
+        // A witness mismatch rewinds observation, but the same compact row is not a new epoch.
+        let transcript = fs::read_to_string(&rig.transcript).unwrap();
+        let rewritten = transcript.replacen(
+            "\"cache_read_input_tokens\":7000",
+            "\"cache_read_input_tokens\":7001",
+            1,
+        );
+        assert_ne!(rewritten, transcript);
+        fs::write(&rig.transcript, rewritten).unwrap();
+        for _ in 0..3 {
+            quiz_prompt(&rig);
+        }
+        assert_eq!(quiz_claims(&rig), rows, "cursor rewind rearmed the same boundary: {mode}");
         rig.skill("quiz-after-scanned-compact");
         rig.turn(220_000);
         assert_eq!(
