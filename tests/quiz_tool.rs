@@ -68,6 +68,7 @@ fn recorded_transcript(sandbox: &Sandbox) -> std::path::PathBuf {
 
 fn fixture(provider: &str) -> Sandbox {
     let sandbox = Sandbox::new();
+    write(&sandbox.state_root().join("quiz-scope"), "*\n");
     for name in ["first-cwd", "last-cwd", "meta-cwd", "hook-cwd"] {
         fs::create_dir_all(sandbox.input(name)).unwrap();
     }
@@ -192,7 +193,7 @@ esac
         &sandbox.input("canned"),
         &format!(
             "{}\n",
-            json!({"type":"result","session_id":"fork-private-42",
+            json!({"type":"result","num_turns":2,"session_id":"fork-private-42",
         "result":"Memory first.\n```json\n{\"skills\":[{\"skill_dir\":\"/fixture/z-last\",\"recalled\":[\"rule z\"],\"graded\":[{\"rule\":\"rule z\",\"verdict\":\"kept\"}],\"score\":9},{\"skill_dir\":\"/fixture/a-first\",\"recalled\":[],\"graded\":[{\"rule\":\"rule a\",\"verdict\":\"missed\"}],\"score\":3}]}\n```"})
         ),
     );
@@ -1199,7 +1200,7 @@ fn quiz_scores_require_exact_skill_set_and_integer_zero_to_ten() {
         let provider_skills:Vec<Value> = skills.as_array().unwrap().iter().map(|score| json!({
             "skill_dir":score["skill_dir"], "score":score["score"], "recalled":[], "graded":[]
         })).collect();
-        let output = json!({"type":"result","is_error":false,"result":format!("```json\n{}\n```",json!({"skills":provider_skills}))});
+        let output = json!({"type":"result","num_turns":2,"is_error":false,"result":format!("```json\n{}\n```",json!({"skills":provider_skills}))});
         write(&sandbox.input("canned"), &format!("{output}\n"));
         let _output = run(&sandbox);
         let result = terminal(&sandbox);
