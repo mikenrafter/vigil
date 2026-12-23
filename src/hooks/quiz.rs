@@ -63,6 +63,15 @@ impl Quiz {
         }
     }
 
+    fn record_read(&mut self, path: PathBuf, at: i64, tokens: Option<u64>) {
+        let identity = path.file_name();
+        self.view.reads.retain(|known, _| known.file_name() != identity);
+        if self.view.reads.len() == MAX_READS {
+            self.remove_oldest_read();
+        }
+        self.view.reads.insert(path, ReadRecord { at, tokens });
+    }
+
     fn restart(&mut self, boundary: RestartRecord) {
         if self
             .epoch
@@ -181,13 +190,7 @@ impl Quiz {
                     {
                         continue;
                     }
-                    self.view
-                        .reads
-                        .retain(|known, _| known.file_name() != identity);
-                    if self.view.reads.len() == MAX_READS {
-                        self.remove_oldest_read();
-                    }
-                    self.view.reads.insert(path, ReadRecord { at, tokens });
+                    self.record_read(path, at, tokens);
                 }
                 continue;
             }
@@ -202,10 +205,7 @@ impl Quiz {
             }
             let tokens = self.view.tokens;
             skills::read_paths(&row, cwd, dirs, &mut BTreeSet::new(), |path, at| {
-                if self.view.reads.len() == MAX_READS && !self.view.reads.contains_key(&path) {
-                    self.remove_oldest_read();
-                }
-                self.view.reads.insert(path, ReadRecord { at, tokens });
+                self.record_read(path, at, tokens);
             });
         }
         if batch.oversized {
