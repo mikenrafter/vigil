@@ -2642,16 +2642,19 @@ fn quiz_full_reads_remain_bounded_in_a_full_session_ledger() {
     quiz_prompt(&rig);
     let path = rig.sandbox.state_root().join("hook-claims.json");
     let baseline: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    for index in 0..24 { rig.skill(&format!("quiz-cap-{index:02}")); }
+    for index in 0..64 { rig.skill(&format!("quiz-cap-{index:02}")); }
     quiz_prompt(&rig);
     let state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let key = format!("claude-code:{SESSION}");
     let reads = state[&key]["quiz"]["reads"].as_object().unwrap();
-    assert_eq!(reads.len(), 8, "quiz read cap");
+    assert_eq!(reads.len(), 64, "quiz read cap");
     let mut entry = baseline[&key].clone();
     entry["quiz"] = state[&key]["quiz"].clone();
     let ledger: serde_json::Map<String, Value> = (0..512).map(|index| (format!("claude-code:full-{index}"),entry.clone())).collect();
-    write(&path, &Value::Object(ledger).to_string());
+    let seeded = Value::Object(ledger).to_string();
+    println!("SATURATED_LEDGER sessions=512 reads_per_session=64 bytes={} limit={} per_entry={}", seeded.len(), 2*1024*1024, entry.to_string().len());
+    assert!(seeded.len() < 2*1024*1024, "512 sessions with 64 reads require {} bytes; limit {}",seeded.len(),2*1024*1024);
+    write(&path, &seeded);
     rig.turn(110_000);
     let mut event = rig.event("UserPromptSubmit", None);
     event["session_id"] = json!("full-511");
@@ -2661,7 +2664,7 @@ fn quiz_full_reads_remain_bounded_in_a_full_session_ledger() {
     let final_state: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(final_state.as_object().unwrap().len(), 512);
     assert_eq!(final_state["claude-code:full-511"]["quiz"]["band"],100_000);
-    assert_eq!(quiz_eligible(quiz_claims(&rig).last().unwrap()).len(), 8);
+    assert_eq!(quiz_eligible(quiz_claims(&rig).last().unwrap()).len(), 64);
 }
 
 #[test]
@@ -2745,4 +2748,51 @@ fn quiz_prefilter_preserves_unknown_after_malformed_non_candidate_row() {
     rig.turn(110_000);
     assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(),1);
     assert_eq!(quiz_eligible(&quiz_claims(&rig)[0]),vec![(control.parent().unwrap().display().to_string(),9_000)]);
+}
+
+#[test]
+fn quiz_read_cap_keeps_newest_and_evicts_oldest_with_path_ties() {
+    // why: budget extension keeps the latest read while bounding a session to 64 skill ages.
+    // catches: refuse the 65th read, evict by largest path, or evict an existing skill on reread.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(10_000);
+    let base = Utc::now() - TimeDelta::hours(1);
+    let mut oldest = PathBuf::new();
+    let mut tied = PathBuf::new();
+    for index in 0..64 {
+        let name = match index { 0 => "quiz-m-oldest".to_owned(), 1 => "quiz-n-tied".to_owned(), _ => format!("quiz-z-later-{index:02}") };
+        let path = rig.skill(&name);
+        if index == 0 { oldest = path.clone(); }
+        if index == 1 { tied = path.clone(); }
+        let at = base + TimeDelta::seconds(if index < 2 { 0 } else { index });
+        append(&rig.transcript, json!({"type":"assistant","timestamp":at.to_rfc3339(),"message":{
+            "content":[{"type":"tool_use","name":"Read","input":{"file_path":path}}]
+        }}));
+    }
+    quiz_prompt(&rig);
+    let ledger_path = rig.sandbox.state_root().join("hook-claims.json");
+    let reads = || {
+        let state: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+        state[format!("claude-code:{SESSION}")]["quiz"]["reads"].as_object().unwrap().clone()
+    };
+    assert_eq!(reads().len(),64);
+    let newest = rig.skill("quiz-a-newest");
+    quiz_prompt(&rig);
+    let state = reads();
+    assert_eq!(state.len(),64);
+    assert!(!state.contains_key(oldest.parent().unwrap().to_str().unwrap()));
+    assert!(state.contains_key(tied.parent().unwrap().to_str().unwrap()));
+    assert!(state.contains_key(newest.parent().unwrap().to_str().unwrap()));
+    rig.turn(150_000);
+    rig.skill("quiz-a-newest");
+    quiz_prompt(&rig);
+    let state = reads();
+    assert_eq!(state.len(),64);
+    assert_eq!(state[newest.parent().unwrap().to_str().unwrap()]["tokens"],150_000);
+    rig.skill("quiz-b-next-newest");
+    quiz_prompt(&rig);
+    let state = reads();
+    assert_eq!(state.len(),64);
+    assert!(!state.contains_key(tied.parent().unwrap().to_str().unwrap()));
+    assert!(state.contains_key(newest.parent().unwrap().to_str().unwrap()));
 }
