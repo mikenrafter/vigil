@@ -177,7 +177,11 @@ pub fn run(
     let outcome = vigil.store.update_ledger(
         CLAIMS_FILE,
         LEDGER_LIMIT,
-        if event == Event::Restart { Duration::from_secs(2) } else { Duration::ZERO },
+        if event == Event::Restart && payload.restart_record(provider).is_some() {
+            Duration::from_secs(2)
+        } else {
+            Duration::ZERO
+        },
         |claims: &mut BTreeMap<String, Claims>| {
             let Some(claim) = session_entry(claims, &key, now) else {
                 return Claim::Unavailable;
