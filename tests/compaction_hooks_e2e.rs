@@ -2164,6 +2164,10 @@ fn quiz_unusable_usage_keeps_read_unknown_until_a_known_reread() {
         write(&rig.transcript, &prefix);
         rig.skill("quiz-unusable-history");
         rig.turn(110_000);
+        if prefix.len() > 2 * 1024 * 1024 {
+            assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+            assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
+        }
         let context = quiz_prompt(&rig);
         let rows = quiz_claims(&rig);
         assert_eq!(rows.len(), 1, "prefix bytes: {}", prefix.len());
@@ -2261,6 +2265,8 @@ fn quiz_unknown_reread_replaces_known_age() {
     rig.turn(20_000);
     let control = rig.skill("quiz-reread-positive-control");
     rig.turn(200_000);
+    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+    assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
     quiz_prompt(&rig);
     let rows = quiz_claims(&rig);
     assert_eq!(
@@ -2294,6 +2300,12 @@ fn quiz_bad_usage_breaks_the_last_good_count() {
         rig.turn(9_000);
         let control = rig.skill("quiz-good-usage-control");
         rig.turn(110_000);
+        if bad.len() > 2 * 1024 * 1024 {
+            for _ in 0..2 {
+                assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+                assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
+            }
+        }
         quiz_prompt(&rig);
         assert_eq!(
             quiz_claims(&rig)

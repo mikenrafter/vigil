@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
@@ -19,6 +19,8 @@ pub(super) struct Quiz {
     tokens: Option<u64>,
     reads: BTreeMap<PathBuf, ReadRecord>,
     band: u64,
+    #[serde(default)]
+    caught_up: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -77,54 +79,50 @@ impl Quiz {
             }
         }
         file.seek(SeekFrom::Start(offset))?;
-        let mut reader = BufReader::new(file);
-        loop {
-            if discarding {
-                let (count, complete) = discard_line(&mut reader)?;
-                offset += count;
-                discarding = !complete;
-                if discarding {
-                    break;
-                }
+        let mut bytes = Vec::new();
+        (&mut file).take(SCAN_BYTES).read_to_end(&mut bytes)?;
+        let end = memchr::memrchr(b'\n', &bytes).map_or(0, |index| index + 1);
+        let mut start = 0;
+        if discarding {
+            if let Some(newline) = memchr::memchr(b'\n', &bytes) {
+                start = newline + 1;
+                discarding = false;
+            } else {
+                offset += bytes.len() as u64;
             }
-            let mut line = Vec::new();
-            let count = (&mut reader)
-                .take(SCAN_BYTES + 1)
-                .read_until(b'\n', &mut line)?;
-            if count == 0 {
-                break;
-            }
-            if line.last() != Some(&b'\n') {
-                self.tokens = None;
-                if count as u64 > SCAN_BYTES {
-                    offset += count as u64;
-                    discarding = true;
+        }
+        if !discarding {
+            for line in bytes[start..end].split_inclusive(|byte| *byte == b'\n') {
+                // Only usage and skill evidence need JSON decoding [quiz_scan_resumes_within_budget_and_waits_for_end].
+                if ![b"\"usage\"".as_slice(), b"SKILL.md", b"Base directory for this skill:"]
+                    .iter().any(|needle| memchr::memmem::find(line, needle).is_some()) {
                     continue;
                 }
-                break;
+                let Ok(row) = serde_json::from_slice::<Value>(line) else {
+                    self.tokens = None;
+                    continue;
+                };
+                if row["isSidechain"] == true || row["isCompactSummary"] == true
+                    || row["message"]["model"] == "<synthetic>" {
+                    continue;
+                }
+                if row["type"] == "assistant" && row["message"].get("usage").is_some() {
+                    self.tokens = usage_tokens(&row["message"]["usage"]);
+                }
+                let tokens = self.tokens;
+                skills::read_paths(&row, cwd, dirs, &mut BTreeSet::new(), |path, at| {
+                    self.reads.insert(path, ReadRecord { at, tokens });
+                });
             }
-            offset += count as u64;
-            if count as u64 > SCAN_BYTES {
+            if end == 0 && bytes.len() as u64 == SCAN_BYTES {
                 self.tokens = None;
-                continue;
+                offset += bytes.len() as u64;
+                discarding = true;
+            } else {
+                offset += end as u64;
             }
-            let Ok(row) = serde_json::from_slice::<Value>(&line) else {
-                self.tokens = None;
-                continue;
-            };
-            if row["isSidechain"] == true || row["isCompactSummary"] == true
-                || row["message"]["model"] == "<synthetic>" {
-                continue;
-            }
-            if row["type"] == "assistant" && row["message"].get("usage").is_some() {
-                self.tokens = usage_tokens(&row["message"]["usage"]);
-            }
-            let tokens = self.tokens;
-            skills::read_paths(&row, cwd, dirs, &mut BTreeSet::new(), |path, at| {
-                self.reads.insert(path, ReadRecord { at, tokens });
-            });
         }
-        let mut file = reader.into_inner();
+        self.caught_up = offset == stat.len() && !discarding;
         let witnesses = skills::witnesses(&mut file, offset)
             .ok_or_else(|| io::Error::other("could not witness transcript cursor"))?;
         self.cursor = Some(Cursor {
@@ -139,6 +137,9 @@ impl Quiz {
     }
 
     pub(super) fn claim(&mut self, root: &Path, thread: &str) -> io::Result<Option<String>> {
+        if !self.caught_up {
+            return Ok(None);
+        }
         let Some(tokens) = self.tokens else {
             return Ok(None);
         };
@@ -188,23 +189,6 @@ impl Quiz {
         File::open(root)?.sync_all()?;
         self.band = band;
         Ok(id.map(|id| format!("Call mcp__vigil__quiz with quiz_id \"{id}\".")))
-    }
-}
-
-fn discard_line(reader: &mut impl BufRead) -> io::Result<(u64, bool)> {
-    let mut count = 0;
-    loop {
-        let buffer = reader.fill_buf()?;
-        if buffer.is_empty() {
-            return Ok((count, false));
-        }
-        let newline = memchr::memchr(b'\n', buffer);
-        let consumed = newline.map_or(buffer.len(), |index| index + 1);
-        reader.consume(consumed);
-        count += consumed as u64;
-        if newline.is_some() {
-            return Ok((count, true));
-        }
     }
 }
 
