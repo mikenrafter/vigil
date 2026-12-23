@@ -23,7 +23,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -177,6 +177,7 @@ pub fn run(
     let now = vigil.clock.now().0.timestamp();
     let key = format!("{}:{session}", provider.name());
     let day = now.div_euclid(86_400) * 86_400;
+    let mut quiz_error = None;
     let outcome = vigil.store.update_ledger(
         CLAIMS_FILE,
         LEDGER_LIMIT,
@@ -237,12 +238,12 @@ pub fn run(
                     .quiz
                     .observe(path, payload.cwd.as_deref(), &dirs, provider)
                 {
-                    Err(error) => eprintln!("vigil: quiz observe: {error}"),
+                    Err(error) => quiz_error = Some(("observe", error)),
                     Ok(()) if matches!(event, Event::Prompt | Event::Tool) => {
                         match claim.quiz.claim(vigil.store.root(), session, provider) {
                             Ok(Some(instruction)) => lines.push(instruction),
                             Ok(None) => {}
-                            Err(error) => eprintln!("vigil: quiz claim: {error}"),
+                            Err(error) => quiz_error = Some(("claim", error)),
                         }
                     }
                     Ok(()) => claim.quiz.remember_measurement(),
@@ -253,6 +254,9 @@ pub fn run(
         },
     );
 
+    if let Some((operation, error)) = quiz_error {
+        let _ = writeln!(std::io::stderr(), "vigil: quiz {operation}: {error}");
+    }
     let claim = match outcome {
         Ok(Some(claim)) => claim,
         Ok(None) => Claim::Busy,

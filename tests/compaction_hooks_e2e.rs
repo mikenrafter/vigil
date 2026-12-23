@@ -4023,3 +4023,66 @@ fn quiz_upgraded_partial_restart_cannot_prime_catchup() {
         }
     }
 }
+
+#[test]
+fn quiz_error_logging_failure_preserves_the_ledger_update() {
+    // why: budget extension covers N9: diagnostic write errors must not panic and discard a hook transaction.
+    // catches: use eprintln! for an observe or claim error when stderr refuses writes.
+    for mode in ["observe", "claim"] {
+        let rig = HookRig::new(CLAUDE);
+        rig.turn(10_000);
+        rig.skill("stderr-write-control");
+        quiz_prompt(&rig);
+        rig.turn(110_000);
+        let mut payload = rig.event("PostToolUse", None);
+        let log = rig.sandbox.state_root().join("quiz-claims.jsonl");
+        let (key, expected_tokens, later_triggers) = if mode == "observe" {
+            payload["session_id"] = json!("stderr-observe");
+            payload["transcript_path"] = json!(rig.sandbox.input("missing-transcript"));
+            ("claude-code:stderr-observe".to_owned(), Value::Null, 0)
+        } else {
+            fs::create_dir(&log).unwrap();
+            (format!("claude-code:{SESSION}"), json!(110_000), 1)
+        };
+        let mut command = rig.command(rig.owner);
+        // /dev/full gives a real stderr write failure without relying on startup repair of closed standard fds.
+        command
+            .args(["hook", "--provider", CLAUDE])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(
+                OpenOptions::new().write(true).open("/dev/full").unwrap(),
+            ));
+        let mut child = command.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = common::finish_within(child, HOOK_TEST_TIMEOUT);
+        let stdout = successful_stdout(output, &payload);
+        json_output(&stdout);
+        assert!(!stdout.contains("mcp__vigil__quiz"));
+        rig.assert_no_probes();
+        let ledger: Value = serde_json::from_slice(
+            &fs::read(rig.sandbox.state_root().join("hook-claims.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            ledger.get(&key).is_some(),
+            "error path must still commit the session entry: {mode}"
+        );
+        assert_eq!(ledger[&key]["quiz"]["tokens"], expected_tokens, "{mode}");
+        if log.is_dir() {
+            fs::remove_dir(&log).unwrap();
+        }
+        assert_eq!(
+            for_event(&rig, &payload)
+                .matches("mcp__vigil__quiz")
+                .count(),
+            later_triggers,
+            "{mode}"
+        );
+    }
+}
