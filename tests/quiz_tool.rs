@@ -1652,3 +1652,39 @@ fn quiz_fork_scrubs_session_channels_and_logs_only_environment_names() {
         }
     }
 }
+
+#[test]
+fn quiz_claude_turn_floor_preserves_provider_error_priority() {
+    // why: the minimum turn count is a format and empty-run guard, not evidence that any skill was reread.
+    // catches: absent counts pass, counts below two pass, or the floor hides a denial or provider error.
+    // reaches: a valid scored Claude envelope passes at two turns, while distinct count and error cases fail.
+    for case in ["zero", "one", "two", "absent", "null", "string", "error-one", "error-absent", "denied-zero"] {
+        let sandbox = fixture("claude");
+        install_stub(&sandbox, "done");
+        let mut envelope: Value = serde_json::from_str(&fs::read_to_string(sandbox.input("canned")).unwrap()).unwrap();
+        match case {
+            "zero" | "denied-zero" => envelope["num_turns"] = json!(0),
+            "one" | "error-one" => envelope["num_turns"] = json!(1),
+            "two" => envelope["num_turns"] = json!(2),
+            "null" => envelope["num_turns"] = Value::Null,
+            "string" => envelope["num_turns"] = json!("2"),
+            "absent" | "error-absent" => { envelope.as_object_mut().unwrap().remove("num_turns"); },
+            _ => unreachable!(),
+        }
+        envelope["is_error"] = json!(matches!(case, "error-one" | "error-absent" | "denied-zero"));
+        if case == "denied-zero" { envelope["permission_denials"] = json!([{"tool_name":"Read"}]); }
+        write(&sandbox.input("canned"), &format!("{envelope}\n"));
+        let _output = run(&sandbox);
+        let result = terminal(&sandbox);
+        let reason = match case {
+            "zero" | "one" => json!("no tool turn"),
+            "error-one" | "error-absent" => json!("provider reported error"),
+            "denied-zero" => json!("read denied"),
+            "two" => Value::Null,
+            _ => json!("missing num_turns"),
+        };
+        assert_eq!(json!({"state":result["state"],"reason":result["reason"],"scores":result["scores"]}),
+            json!({"state":if case=="two" {"done"} else {"failed"},"reason":reason,
+                "scores":if case=="two" {json!([{"skill_dir":"/fixture/z-last","score":9},{"skill_dir":"/fixture/a-first","score":3}])} else {json!([])}}), "{case}");
+    }
+}
