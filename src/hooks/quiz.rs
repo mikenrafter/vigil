@@ -1,4 +1,7 @@
-use super::{protocol::RestartRecord, skills::{self, Directories, SCAN_BYTES}};
+use super::{
+    protocol::RestartRecord,
+    skills::{self, Directories, SCAN_BYTES},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -35,7 +38,10 @@ struct ReadRecord {
 
 impl Quiz {
     pub(super) fn restart(&mut self, boundary: RestartRecord) {
-        *self = Self { boundary: Some(boundary), ..Self::default() };
+        *self = Self {
+            boundary: Some(boundary),
+            ..Self::default()
+        };
     }
 
     pub(super) fn observe(
@@ -46,12 +52,18 @@ impl Quiz {
     ) -> io::Result<()> {
         let mut file = File::open(path)?;
         let stat = file.metadata()?;
-        if !stat.is_file() { return Err(io::Error::other("expected a regular transcript")); }
-        let mut offset = self.boundary.as_ref()
+        if !stat.is_file() {
+            return Err(io::Error::other("expected a regular transcript"));
+        }
+        let mut offset = self
+            .boundary
+            .as_ref()
             .filter(|record| record.device == stat.dev() && record.inode == stat.ino())
             .map_or(0, |record| record.offset);
         if let Some(cursor) = &self.cursor {
-            if cursor.path == path && cursor.device == stat.dev() && cursor.inode == stat.ino()
+            if cursor.path == path
+                && cursor.device == stat.dev()
+                && cursor.inode == stat.ino()
                 && cursor.offset <= stat.len()
                 && skills::witnesses(&mut file, cursor.offset).as_ref() == Some(&cursor.witnesses)
             {
@@ -65,8 +77,12 @@ impl Quiz {
         let mut reader = BufReader::new(file);
         loop {
             let mut line = Vec::new();
-            let count = (&mut reader).take(SCAN_BYTES + 1).read_until(b'\n', &mut line)?;
-            if count == 0 { break; }
+            let count = (&mut reader)
+                .take(SCAN_BYTES + 1)
+                .read_until(b'\n', &mut line)?;
+            if count == 0 {
+                break;
+            }
             if line.last() != Some(&b'\n') {
                 self.tokens = None;
                 if count as u64 > SCAN_BYTES {
@@ -85,8 +101,10 @@ impl Quiz {
                 self.tokens = None;
                 continue;
             };
-            if row["isSidechain"] == true || row["isCompactSummary"] == true { continue; }
-            if row["type"] == "assistant" && !row["message"]["usage"].is_null() {
+            if row["isSidechain"] == true || row["isCompactSummary"] == true {
+                continue;
+            }
+            if row["type"] == "assistant" && row["message"].get("usage").is_some() {
                 self.tokens = usage_tokens(&row["message"]["usage"]);
             }
             let tokens = self.tokens;
@@ -97,22 +115,42 @@ impl Quiz {
         let mut file = reader.into_inner();
         let witnesses = skills::witnesses(&mut file, offset)
             .ok_or_else(|| io::Error::other("could not witness transcript cursor"))?;
-        self.cursor = Some(Cursor { path: path.into(), device: stat.dev(), inode: stat.ino(), offset, witnesses });
+        self.cursor = Some(Cursor {
+            path: path.into(),
+            device: stat.dev(),
+            inode: stat.ino(),
+            offset,
+            witnesses,
+        });
         Ok(())
     }
 
     pub(super) fn claim(&mut self, root: &Path, thread: &str) -> io::Result<Option<String>> {
-        let Some(tokens) = self.tokens else { return Ok(None); };
+        let Some(tokens) = self.tokens else {
+            return Ok(None);
+        };
         let band = (tokens / 100_000).min(4) * 100_000;
-        if band <= self.band { return Ok(None); }
-        let eligible: Vec<_> = self.reads.iter().filter_map(|(path, read)| {
-            let count = read.tokens?;
-            (tokens.checked_sub(count)? >= 100_000)
-                .then(|| json!({"skill_dir": path, "read_tokens": count}))
-        }).collect();
-        let id = if eligible.is_empty() { None } else { Some(random_id()?) };
-        let epoch = self.boundary.as_ref().map_or_else(|| "0".into(), |record|
-            format!("{}:{}:{}", record.device, record.inode, record.offset));
+        if band <= self.band {
+            return Ok(None);
+        }
+        let eligible: Vec<_> = self
+            .reads
+            .iter()
+            .filter_map(|(path, read)| {
+                let count = read.tokens?;
+                (tokens.checked_sub(count)? >= 100_000)
+                    .then(|| json!({"skill_dir": path, "read_tokens": count}))
+            })
+            .collect();
+        let id = if eligible.is_empty() {
+            None
+        } else {
+            Some(random_id()?)
+        };
+        let epoch = self.boundary.as_ref().map_or_else(
+            || "0".into(),
+            |record| format!("{}:{}:{}", record.device, record.inode, record.offset),
+        );
         let mut rows = Vec::new();
         for next in ((self.band + 100_000)..=band).step_by(100_000) {
             let skipped = next != band;
@@ -121,12 +159,17 @@ impl Quiz {
                 "eligible_skills": if skipped { &[] } else { eligible.as_slice() },
                 "outcome": if skipped { "skipped" } else if id.is_some() { "triggered" } else { "empty" },
             });
-            if !skipped && let Some(id) = &id { row["quiz_id"] = json!(id); }
+            if !skipped && let Some(id) = &id {
+                row["quiz_id"] = json!(id);
+            }
             serde_json::to_writer(&mut rows, &row)?;
             rows.push(b'\n');
         }
         // A replay can repair a failed ledger commit only if its log already exists [spec gate G6].
-        let mut log = OpenOptions::new().create(true).append(true).open(root.join("quiz-claims.jsonl"))?;
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("quiz-claims.jsonl"))?;
         log.write_all(&rows)?;
         log.sync_all()?;
         File::open(root)?.sync_all()?;
@@ -137,9 +180,15 @@ impl Quiz {
 
 fn usage_tokens(usage: &Value) -> Option<u64> {
     let input = usage["input_tokens"].as_u64()?;
-    let cached = |key: &str| match usage.get(key) { None => Some(0), Some(value) => value.as_u64() };
-    Some(input.saturating_add(cached("cache_read_input_tokens")?)
-        .saturating_add(cached("cache_creation_input_tokens")?))
+    let cached = |key: &str| match usage.get(key) {
+        None => Some(0),
+        Some(value) => value.as_u64(),
+    };
+    Some(
+        input
+            .saturating_add(cached("cache_read_input_tokens")?)
+            .saturating_add(cached("cache_creation_input_tokens")?),
+    )
 }
 
 fn random_id() -> io::Result<String> {
