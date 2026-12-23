@@ -1483,3 +1483,46 @@ fn quiz_results_text_formats_bands_and_rounds_the_mean() {
     assert_eq!(String::from_utf8(output.stdout).unwrap(),
         "a-number 200000 claude done 6.7\nb-text high codex started -\nc-missing - codex failed -\n");
 }
+
+#[test]
+fn quiz_run_records_startup_failures_without_launching_a_provider() {
+    // why: the runner promises a terminal row even when its admission facts disappear or results cannot be read.
+    // catches: return early before a failed row on missing claims or a results read error, or launch despite lost facts.
+    // reaches: a normal direct run completes, then the same real entry point encounters each startup fault.
+    let control = fixture("claude");
+    install_stub(&control, "done");
+    let _output = run(&control);
+    assert_eq!(terminal(&control)["state"], "done");
+    assert!(control.input("launches").exists());
+    for fault in ["missing-claim", "unreadable-results"] {
+        let sandbox = fixture("claude");
+        install_stub(&sandbox, "done");
+        let path = sandbox.state_root().join("quiz-results.jsonl");
+        if fault == "missing-claim" {
+            let mut started = claim("claude");
+            started["state"] = json!("started");
+            started["started_at"] = json!("2026-12-23T10:00:00Z");
+            save_rows(&path, &[started]);
+            fs::remove_file(sandbox.state_root().join("quiz-claims.jsonl")).unwrap();
+        } else {
+            // Invalid UTF-8 forces a read error without preventing an append, even under root.
+            fs::write(&path, [0xff, b'\n']).unwrap();
+        }
+        let _output = run(&sandbox);
+        let entries: Vec<Value> = fs::read(&path).unwrap().split(|byte| *byte == b'\n')
+            .filter_map(|line| serde_json::from_slice(line).ok()).collect();
+        let result = entries.last().expect("retain a terminal failure row");
+        assert_eq!(result["quiz_id"], ID, "{fault}");
+        assert_eq!(result["state"], "failed", "{fault}");
+        assert_eq!(result["scores"], json!([]));
+        assert!(result["reason"].as_str().is_some_and(|reason| !reason.is_empty()));
+        assert!(chrono::DateTime::parse_from_rfc3339(result["ended_at"].as_str().unwrap()).is_ok());
+        assert!(!sandbox.input("launches").exists(), "{fault}");
+        if fault == "missing-claim" {
+            assert_eq!(entries.len(), 2, "preserve admission and append failure");
+            assert_eq!(result["started_at"], "2026-12-23T10:00:00Z");
+            assert_eq!(result["provider"], "claude");
+            assert_eq!(result["thread"], THREAD);
+        }
+    }
+}
