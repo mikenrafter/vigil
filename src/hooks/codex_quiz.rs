@@ -281,7 +281,9 @@ struct LiteralParser<'a>(&'a str);
 impl LiteralParser<'_> {
     fn token(&mut self, token: &str) -> Option<()> {
         let rest = self.0.trim_start().strip_prefix(token)?;
-        if token.chars().all(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        if token
+            .chars()
+            .all(|ch| ch.is_ascii_alphabetic() || ch == '_')
             && rest.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
         {
             return None;

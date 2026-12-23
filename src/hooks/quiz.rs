@@ -116,7 +116,10 @@ impl Quiz {
             } else {
                 self.tokens = None;
                 self.reads.clear();
-                self.codex = super::codex_quiz::Observations::default();
+                if provider == Provider::Codex {
+                    offset = 0;
+                    self.codex = super::codex_quiz::Observations::default();
+                }
             }
         }
         file.seek(SeekFrom::Start(offset))?;
