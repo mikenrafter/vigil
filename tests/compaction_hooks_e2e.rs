@@ -4155,8 +4155,6 @@ fn quiz_fork_hooks_preserve_other_output_without_observing_or_claiming_quizzes()
                 Vec::<Value>::new(),
                 "{provider}/{event}: no quiz log rows"
             );
-            let expected: Value = serde_json::from_str(&expected).unwrap();
-            let forked: Value = serde_json::from_str(&forked).unwrap();
             if matches!(event, "UserPromptSubmit" | "PostToolUse") {
                 assert_eq!(
                     ordinary_rows.last().unwrap()["outcome"],
@@ -4164,10 +4162,16 @@ fn quiz_fork_hooks_preserve_other_output_without_observing_or_claiming_quizzes()
                     "positive control"
                 );
             }
-            assert_eq!(
-                forked, expected,
-                "{provider}/{event}: advice and quiz suppressed; other output preserved"
-            );
+            if provider == CLAUDE && event == "PreCompact" {
+                assert_eq!(forked, expected, "Claude PreCompact preserves raw summary text");
+            } else {
+                let expected: Value = serde_json::from_str(&expected).unwrap();
+                let forked: Value = serde_json::from_str(&forked).unwrap();
+                assert_eq!(
+                    forked, expected,
+                    "{provider}/{event}: advice and quiz suppressed; other output preserved"
+                );
+            }
         }
     }
 }

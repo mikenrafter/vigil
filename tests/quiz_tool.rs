@@ -162,8 +162,10 @@ printf 'launch\n' >> "$QUIZ_CAPTURE/launches"
 ps -o pid=,pgid=,sid= -p $$ > "$QUIZ_CAPTURE/process"
 ps -o pid=,pgid=,sid= -p "$PPID" > "$QUIZ_CAPTURE/runner-process"
 for fd in 0 1 2; do
-    readlink "/proc/$$/fd/$fd" > "$QUIZ_CAPTURE/provider-fd$fd"
-    readlink "/proc/$PPID/fd/$fd" > "$QUIZ_CAPTURE/runner-fd$fd"
+    provider_link=$(readlink "/proc/$$/fd/$fd")
+    runner_link=$(readlink "/proc/$PPID/fd/$fd")
+    printf '%s\n' "$provider_link" > "$QUIZ_CAPTURE/provider-fd$fd"
+    printf '%s\n' "$runner_link" > "$QUIZ_CAPTURE/runner-fd$fd"
 done
 env > "$QUIZ_CAPTURE/environment"
 cat "$QUIZ_RESULTS" > "$QUIZ_CAPTURE/before"
