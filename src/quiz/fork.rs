@@ -264,6 +264,10 @@ fn parse_output(raw: &str, claim: &Value) -> anyhow::Result<Value> {
         if envelope["is_error"] == true {
             bail!("provider reported error");
         }
+        let turns = envelope["num_turns"].as_i64().context("missing num_turns")?;
+        if turns < 2 {
+            bail!("no tool turn");
+        }
         if let Some(id) = envelope["session_id"].as_str() {
             fields["fork_session"] = json!(id);
         }
