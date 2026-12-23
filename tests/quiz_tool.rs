@@ -1464,3 +1464,22 @@ fn quiz_read_denial_cannot_produce_a_successful_self_grade() {
         assert_eq!(actual, expected, "tool={tool:?}, is_error={is_error}");
     }
 }
+
+#[test]
+fn quiz_results_text_formats_bands_and_rounds_the_mean() {
+    // why: owner summaries must render band labels directly and use one decimal for comparable means.
+    // catches: JSON quotes or null in the band column, missing numeric bands, or unlimited mean precision.
+    // reaches: latest persisted rows include numeric, textual and absent bands with both scores and empty scores.
+    let sandbox = fixture("claude");
+    save_rows(&sandbox.state_root().join("quiz-results.jsonl"), &[
+        json!({"quiz_id":"a-number","band":200000,"provider":"claude","state":"done","scores":[{"score":7},{"score":7},{"score":6}]}),
+        json!({"quiz_id":"b-text","band":"high","provider":"codex","state":"started","scores":[]}),
+        json!({"quiz_id":"c-missing","provider":"codex","state":"failed","scores":[]}),
+    ]);
+    let mut command = sandbox.command();
+    command.args(["quiz", "results"]);
+    let output = output_within(command, Duration::from_secs(5));
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8(output.stdout).unwrap(),
+        "a-number 200000 claude done 6.7\nb-text high codex started -\nc-missing - codex failed -\n");
+}
