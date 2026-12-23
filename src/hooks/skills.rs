@@ -51,6 +51,7 @@ pub(super) struct Directories {
     home: Option<PathBuf>,
     installed: Option<PathBuf>,
     source: Option<PathBuf>,
+    codex: Option<PathBuf>,
 }
 
 impl Directories {
@@ -63,9 +64,22 @@ impl Directories {
         Self {
             home: home.map(Path::to_owned),
             installed: directory("INSTALLED_SKILLS", ".claude/skills"),
+            codex: directory("CODEX_SKILLS", ".agents/skills"),
             source: directory("MSTACK_SKILLS", "Documents/repos/mstack/skills"),
         }
     }
+
+    pub(super) fn codex_skill(&self, raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+        if Path::new(raw).file_name()? != "SKILL.md" { return None; }
+        let path = resolve(raw, cwd, self)?;
+        let directory = path.parent()?;
+        if !directory.is_dir() { return None; }
+        let root = directory.parent()?;
+        [self.installed.as_deref(), self.source.as_deref(), self.codex.as_deref()]
+            .into_iter().flatten().any(|known| root == known)
+            .then(|| directory.to_owned())
+    }
+
 }
 
 impl History {

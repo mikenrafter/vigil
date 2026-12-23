@@ -3,6 +3,7 @@
 mod launch;
 mod protocol;
 mod quiz;
+mod codex_quiz;
 mod skills;
 mod workq;
 
@@ -142,6 +143,7 @@ pub fn run(
         "XDG_STATE_HOME",
         "INSTALLED_SKILLS",
         "MSTACK_SKILLS",
+        "CODEX_SKILLS",
     ];
     let home = lookup("HOME").map(PathBuf::from);
     let thread = lookup("T3CODE_THREAD_ID").filter(|id| !id.is_empty());
@@ -226,14 +228,14 @@ pub fn run(
                     }
                 }
             }
-            if provider == Provider::ClaudeCode
+            if matches!(provider, Provider::ClaudeCode | Provider::Codex)
                 && !payload.is_subagent()
                 && let Some(path) = &payload.transcript_path
             {
-                match claim.quiz.observe(path, payload.cwd.as_deref(), &dirs) {
+                match claim.quiz.observe(path, payload.cwd.as_deref(), &dirs, provider) {
                     Err(error) => eprintln!("vigil: quiz observe: {error}"),
                     Ok(()) if matches!(event, Event::Prompt | Event::Tool) => {
-                        match claim.quiz.claim(vigil.store.root(), session) {
+                        match claim.quiz.claim(vigil.store.root(), session, provider) {
                             Ok(Some(instruction)) => lines.push(instruction),
                             Ok(None) => {}
                             Err(error) => eprintln!("vigil: quiz claim: {error}"),

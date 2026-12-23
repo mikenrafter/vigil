@@ -28,6 +28,8 @@ pub(super) struct Quiz {
     reads: BTreeMap<PathBuf, ReadRecord>,
     band: u64,
     #[serde(default)]
+    codex: super::codex_quiz::Observations,
+    #[serde(default)]
     caught_up: bool,
     #[serde(default)]
     skip_catchup: bool,
@@ -72,7 +74,10 @@ impl Quiz {
         if self.boundary.as_ref() == Some(&boundary) {
             return;
         }
+        let mut codex = self.codex.clone();
+        codex.clear_pending();
         *self = Self {
+            codex,
             boundary: Some(boundary),
             ..Self::default()
         };
@@ -83,6 +88,7 @@ impl Quiz {
         path: &Path,
         cwd: Option<&Path>,
         dirs: &Directories,
+        provider: Provider,
     ) -> io::Result<()> {
         while self.reads.len() > MAX_READS {
             self.remove_oldest_read();
@@ -110,6 +116,7 @@ impl Quiz {
             } else {
                 self.tokens = None;
                 self.reads.clear();
+                self.codex = super::codex_quiz::Observations::default();
             }
         }
         file.seek(SeekFrom::Start(offset))?;
@@ -133,7 +140,7 @@ impl Quiz {
             {
                 let row_offset = offset + consumed as u64;
                 consumed += line.len();
-                if compact_prefix(line, false, Provider::ClaudeCode) {
+                if compact_prefix(line, false, provider) {
                     self.restart(RestartRecord {
                         device: stat.dev(),
                         inode: stat.ino(),
@@ -147,19 +154,39 @@ impl Quiz {
                     b"\"usage\"".as_slice(),
                     b"SKILL.md",
                     b"Base directory for this skill:",
+                    b"token_count",
+                    b"session_meta",
+                    b"custom_tool_call",
                 ]
                 .iter()
                 .any(|needle| memchr::memmem::find(line, needle).is_some())
                 {
                     if serde_json::from_slice::<&serde_json::value::RawValue>(line).is_err() {
                         self.tokens = None;
+                        self.codex.invalidate_usage();
                     }
                     continue;
                 }
                 let Ok(row) = serde_json::from_slice::<Value>(line) else {
                     self.tokens = None;
+                    self.codex.invalidate_usage();
                     continue;
                 };
+                if provider == Provider::Codex {
+                    if super::codex_quiz::is_usage(&row) {
+                        self.tokens = super::codex_quiz::usage_tokens(&row);
+                    }
+                    for (path, at, tokens) in self.codex.row(&row, row_offset, cwd, dirs) {
+                        let identity = path.file_name();
+                        if self.reads.iter().any(|(known, read)| known.file_name() == identity && read.at > at) {
+                            continue;
+                        }
+                        self.reads.retain(|known, _| known.file_name() != identity);
+                        if self.reads.len() == MAX_READS { self.remove_oldest_read(); }
+                        self.reads.insert(path, ReadRecord { at, tokens });
+                    }
+                    continue;
+                }
                 if row["isSidechain"] == true
                     || row["isCompactSummary"] == true
                     || row["message"]["model"] == "<synthetic>"
@@ -178,7 +205,7 @@ impl Quiz {
                 });
             }
             if end == 0 && bytes.len() as u64 == SCAN_BYTES {
-                if compact_prefix(&bytes, true, Provider::ClaudeCode) {
+                if compact_prefix(&bytes, true, provider) {
                     self.restart(RestartRecord {
                         device: stat.dev(),
                         inode: stat.ino(),
@@ -186,6 +213,7 @@ impl Quiz {
                     });
                 }
                 self.tokens = None;
+                self.codex.invalidate_usage();
                 offset += bytes.len() as u64;
                 discarding = true;
             } else {
@@ -206,8 +234,8 @@ impl Quiz {
         Ok(())
     }
 
-    pub(super) fn claim(&mut self, root: &Path, thread: &str) -> io::Result<Option<String>> {
-        if !self.caught_up {
+    pub(super) fn claim(&mut self, root: &Path, thread: &str, provider: Provider) -> io::Result<Option<String>> {
+        if !self.caught_up || (provider == Provider::Codex && !self.codex.allowed()) {
             return Ok(None);
         }
         let Some(tokens) = self.tokens else {
@@ -240,6 +268,7 @@ impl Quiz {
         for next in ((self.band + 100_000)..=band).step_by(100_000) {
             let skipped = self.skip_catchup || next != band;
             let mut row = json!({
+                "provider": if provider == Provider::ClaudeCode { "claude" } else { provider.name() },
                 "thread": thread, "epoch": epoch, "band": next, "measured_tokens": tokens,
                 "eligible_skills": if skipped { &[] } else { eligible.as_slice() },
                 "outcome": if skipped { "skipped" } else if id.is_some() { "triggered" } else { "empty" },
@@ -282,11 +311,10 @@ fn usage_tokens(usage: &Value) -> Option<u64> {
         None => Some(0),
         Some(value) => value.as_u64(),
     };
-    Some(
-        input
+    let total = input
             .saturating_add(cached("cache_read_input_tokens")?)
-            .saturating_add(cached("cache_creation_input_tokens")?),
-    )
+            .saturating_add(cached("cache_creation_input_tokens")?);
+    (total > 0).then_some(total)
 }
 
 fn random_id() -> io::Result<String> {
