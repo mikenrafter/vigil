@@ -112,7 +112,8 @@ impl Quiz {
                 self.tokens = None;
                 continue;
             };
-            if row["isSidechain"] == true || row["isCompactSummary"] == true {
+            if row["isSidechain"] == true || row["isCompactSummary"] == true
+                || row["message"]["model"] == "<synthetic>" {
                 continue;
             }
             if row["type"] == "assistant" && row["message"].get("usage").is_some() {
