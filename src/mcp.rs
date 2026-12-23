@@ -416,7 +416,9 @@ impl VigilServer {
         VigilServer { vigil, tool_router: Self::tool_router() }
     }
 
-    #[tool(description = "Run a vigil check by id.")]
+    #[tool(description = "Run a vigil check by id.", input_schema = std::sync::Arc::new(serde_json::json!({
+        "type":"object", "properties":{"quiz_id":{"type":"string"}}, "required":["quiz_id"]
+    }).as_object().expect("quiz input schema").clone()))]
     async fn quiz(&self, Parameters(args): Parameters<QuizArgs>) -> Result<CallToolResult, ErrorData> {
         let root = self.vigil.store.root().to_owned();
         let id = args.quiz_id;

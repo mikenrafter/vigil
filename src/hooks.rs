@@ -41,8 +41,8 @@ struct Claims {
     restart_record: Option<RestartRecord>,
     bands: HookBands,
     skills: skills::History,
-    #[serde(default)]
-    quiz: quiz::Quiz,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quiz: Option<quiz::Quiz>,
 }
 
 enum Claim {
@@ -188,6 +188,7 @@ pub fn run(
                 return Claim::Unavailable;
             };
             claim.last_seen = day;
+            if !fork { claim.quiz.get_or_insert_with(quiz::Quiz::default); }
             // CLAIM(restart-position): A compact SessionStart can claim delivery without
             // a PreCompact write. Replaying the latest compact record is quiet after
             // ordinary turns [unrelated_transcript_append_does_not_reopen_a_restart_claim].
@@ -235,19 +236,19 @@ pub fn run(
                 && !payload.is_subagent()
                 && let Some(path) = &payload.transcript_path
             {
-                match claim
-                    .quiz
+                let quiz = claim.quiz.as_mut().expect("ordinary hook quiz state");
+                match quiz
                     .observe(path, payload.cwd.as_deref(), &dirs, provider)
                 {
                     Err(error) => quiz_error = Some(("observe", error)),
                     Ok(()) if matches!(event, Event::Prompt | Event::Tool) => {
-                        match claim.quiz.claim(vigil.store.root(), session, provider) {
+                        match quiz.claim(vigil.store.root(), session, provider) {
                             Ok(Some(instruction)) => lines.push(instruction),
                             Ok(None) => {}
                             Err(error) => quiz_error = Some(("claim", error)),
                         }
                     }
-                    Ok(()) => claim.quiz.remember_measurement(),
+                    Ok(()) => quiz.remember_measurement(),
                 }
             }
             lines.extend(skills);
