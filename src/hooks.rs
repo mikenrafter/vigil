@@ -235,11 +235,18 @@ pub fn run(
             }
             if provider == Provider::ClaudeCode && !payload.is_subagent()
                 && let Some(path) = &payload.transcript_path
-                && claim.quiz.observe(path, payload.cwd.as_deref(), &dirs).is_ok()
-                && matches!(event, Event::Prompt | Event::Tool)
-                && let Ok(Some(instruction)) = claim.quiz.claim(vigil.store.root(), session)
             {
-                lines.push(instruction);
+                match claim.quiz.observe(path, payload.cwd.as_deref(), &dirs) {
+                    Err(error) => eprintln!("vigil: quiz observe: {error}"),
+                    Ok(()) if matches!(event, Event::Prompt | Event::Tool) => {
+                        match claim.quiz.claim(vigil.store.root(), session) {
+                            Ok(Some(instruction)) => lines.push(instruction),
+                            Ok(None) => {},
+                            Err(error) => eprintln!("vigil: quiz claim: {error}"),
+                        }
+                    }
+                    Ok(()) => {},
+                }
             }
             lines.extend(skills);
             Claim::Ready(lines)

@@ -14,6 +14,12 @@ use std::{
 
 const MAX_READS: usize = 8;
 
+/// Epoch-local quiz observations and durable crossing progress.
+/// Reads and usage reset at a confirmed compact boundary or cursor mismatch;
+/// the claimed band only rises within an epoch, including after cursor resets.
+/// Observation resumes within SCAN_BYTES and claims wait until EOF. Log writes
+/// precede band advancement; I/O failures propagate to the hook error stream.
+/// Pre-quiz session entries suppress their first caught-up crossing.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Quiz {
     boundary: Option<RestartRecord>,
@@ -104,9 +110,13 @@ impl Quiz {
         }
         if !discarding {
             for line in bytes[start..end].split_inclusive(|byte| *byte == b'\n') {
-                // Only usage and skill evidence need JSON decoding [quiz_scan_resumes_within_budget_and_waits_for_end].
+                // Skip building a JSON tree for unrelated rows; malformed rows still break usage
+                // [quiz_prefilter_preserves_unknown_after_malformed_non_candidate_row].
                 if ![b"\"usage\"".as_slice(), b"SKILL.md", b"Base directory for this skill:"]
                     .iter().any(|needle| memchr::memmem::find(line, needle).is_some()) {
+                    if serde_json::from_slice::<&serde_json::value::RawValue>(line).is_err() {
+                        self.tokens = None;
+                    }
                     continue;
                 }
                 let Ok(row) = serde_json::from_slice::<Value>(line) else {
@@ -193,14 +203,26 @@ impl Quiz {
             serde_json::to_writer(&mut rows, &row)?;
             rows.push(b'\n');
         }
-        // A replay can repair a failed ledger commit only if its log already exists [spec gate G6].
+        // CLAIM(quiz-log-first): log rows are durable before the ledger commits the band;
+        // a failed commit leaves duplicate rows, never a missing one [spec "Log and claim order"].
+        // ↳ CLAIM(quiz-log-first)
         let mut log = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(root.join("quiz-claims.jsonl"))?;
+        if log.metadata()?.len() > 0 {
+            log.seek(SeekFrom::End(-1))?;
+            let mut last = [0];
+            log.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                log.write_all(b"\n")?;
+            }
+        }
         log.write_all(&rows)?;
         log.sync_all()?;
         File::open(root)?.sync_all()?;
+        // ↳ CLAIM(quiz-log-first)
         self.band = band;
         self.skip_catchup = false;
         Ok(id.map(|id| format!("Call mcp__vigil__quiz with quiz_id \"{id}\".")))
