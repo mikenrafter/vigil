@@ -4086,3 +4086,151 @@ fn quiz_error_logging_failure_preserves_the_ledger_update() {
         );
     }
 }
+
+fn quiz_fork_hook(rig: &HookRig, payload: &Value) -> String {
+    let mut command = rig.command(rig.owner);
+    command
+        .args(["hook", "--provider", rig.provider])
+        .env("VIGIL_QUIZ_FORK", "1");
+    rig.complete_hook(start(command, &payload.to_string()), payload)
+}
+
+#[test]
+fn quiz_fork_hooks_preserve_other_output_without_observing_or_claiming_quizzes() {
+    // why: Behaviour 6; every supported hook in a quiz fork must preserve ordinary advice and leave quiz state alone.
+    // proves: CLAIM(quiz-fork-hook-isolation)
+    // catches: suppress the whole hook, skip only quiz instruction delivery, or continue advancing the quiz cursor.
+    // reaches: when a real eligible crossing is observed in a fork, a matching ordinary session still triggers.
+    for provider in [CLAUDE, CODEX] {
+        for event in [
+            "UserPromptSubmit",
+            "PostToolUse",
+            "PreCompact",
+            "SessionStart",
+            "PostCompact",
+        ] {
+            let rig = HookRig::new(provider);
+            if provider == CODEX {
+                codex_meta(&rig, json!("vscode"), "main", "t3");
+            }
+            quiz_turn(&rig, 10_000);
+            if provider == CLAUDE {
+                rig.skill("fork-isolation");
+            } else {
+                let path = codex_path(&rig, "fork-isolation");
+                codex_read(&rig, "fork-read", &path);
+                quiz_turn(&rig, 10_000);
+            }
+            quiz_prompt(&rig);
+            let ledger_path = rig.sandbox.state_root().join("hook-claims.json");
+            let saved = fs::read(&ledger_path).unwrap();
+            let before: Value = serde_json::from_slice(&saved).unwrap();
+            let key = format!("{provider}:{SESSION}");
+            quiz_turn(&rig, 210_000);
+            let payload = rig.event(event, (event == "SessionStart").then_some("compact"));
+            let ordinary = rig.hook(&payload);
+            let ordinary_rows = quiz_claims(&rig);
+            fs::write(&ledger_path, &saved).unwrap();
+            let log_path = rig.sandbox.state_root().join("quiz-claims.jsonl");
+            fs::write(&log_path, "").unwrap();
+            let forked = quiz_fork_hook(&rig, &payload);
+            let after: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+            assert_eq!(
+                after[&key]["quiz"], before[&key]["quiz"],
+                "{provider}/{event}: no quiz state update"
+            );
+            assert_eq!(
+                quiz_claims(&rig),
+                Vec::<Value>::new(),
+                "{provider}/{event}: no quiz log rows"
+            );
+            let mut expected: Value = serde_json::from_str(&ordinary).unwrap();
+            let forked: Value = serde_json::from_str(&forked).unwrap();
+            if matches!(event, "UserPromptSubmit" | "PostToolUse") {
+                assert_eq!(
+                    ordinary_rows.last().unwrap()["outcome"],
+                    "triggered",
+                    "positive control"
+                );
+                let context = expected["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .unwrap();
+                let cleaned = context
+                    .lines()
+                    .filter(|line| !line.starts_with("Call mcp__vigil__quiz with quiz_id "))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                expected["hookSpecificOutput"]["additionalContext"] = json!(cleaned);
+                if expected["hookSpecificOutput"]["additionalContext"] == "" {
+                    expected = json!({});
+                }
+            }
+            assert_eq!(
+                forked, expected,
+                "{provider}/{event}: all other hook output preserved"
+            );
+        }
+    }
+}
+
+#[test]
+fn quiz_results_never_correct_or_disclose_grades_to_main_hooks() {
+    // why: Behaviour 9; owner-visible grades must not alter any main-session hook's output or claims.
+    // proves: CLAIM(quiz-no-correction)
+    // catches: append correction advice, scores, skill names, or fork-session identifiers to any hook response.
+    // reaches: when a stored done result exists, main hook output matches the same hook without results.
+    for provider in [CLAUDE, CODEX] {
+        for event in [
+            "UserPromptSubmit",
+            "PostToolUse",
+            "PreCompact",
+            "SessionStart",
+            "PostCompact",
+        ] {
+            let rig = HookRig::new(provider);
+            if provider == CODEX {
+                codex_meta(&rig, json!("vscode"), "main", "t3");
+            }
+            quiz_turn(&rig, 290_000);
+            quiz_prompt(&rig);
+            let ledger_path = rig.sandbox.state_root().join("hook-claims.json");
+            let saved = fs::read(&ledger_path).unwrap();
+            let payload = rig.event(event, (event == "SessionStart").then_some("compact"));
+            let plain = rig.hook(&payload);
+            let baseline = fs::read(&ledger_path).unwrap();
+            fs::write(&ledger_path, &saved).unwrap();
+            let result_path = rig.sandbox.state_root().join("quiz-results.jsonl");
+            let private = format!(
+                "{}\n",
+                json!({"quiz_id":"private-quiz-marker","thread":SESSION,
+                "provider":if provider == CLAUDE {"claude"} else {"codex"},"band":200000,
+                "measured_tokens":290000,"state":"done","exit_code":0,"fork_session":"private-fork-marker",
+                "scores":[{"skill_dir":"/private/skill-marker","score":0}],
+                "correction":"private-correction-marker","started_at":"2026-12-23T10:00:00Z","ended_at":"2026-12-23T10:01:00Z"})
+            );
+            fs::write(&result_path, &private).unwrap();
+            assert_eq!(
+                rig.hook(&payload),
+                plain,
+                "{provider}/{event}: result does not change main output"
+            );
+            let stable = |bytes: &[u8]| {
+                let mut ledger: Value = serde_json::from_slice(bytes).unwrap();
+                for entry in ledger.as_object_mut().unwrap().values_mut() {
+                    entry.as_object_mut().unwrap().remove("last_seen");
+                }
+                ledger
+            };
+            assert_eq!(
+                stable(&fs::read(&ledger_path).unwrap()),
+                stable(&baseline),
+                "results cannot alter hook claims"
+            );
+            assert_eq!(
+                fs::read_to_string(&result_path).unwrap(),
+                private,
+                "main hooks leave results intact"
+            );
+        }
+    }
+}
