@@ -1223,7 +1223,16 @@ impl Runner {
             Op::Seed => self.quiet("seed hook without transcript_path", "UserPromptSubmit", false, false)?,
             Op::SessionCompact => {
                 self.quiet("SessionStart(compact) without new rows", "SessionStart", false, true)?;
-                self.model.hook(&self.rows, false);
+                let h = self.model.hook(&self.rows, false);
+                // It is an earlier caught-up hook for invariant 4, with no rows and no output.
+                self.hooks.push(HookRec {
+                    no: self.hook_no,
+                    epoch_ord: self.model.epoch_ord,
+                    cur: h.cur,
+                    elig: h.elig,
+                    obs: vec![],
+                    out: String::new(),
+                });
             }
             Op::Copy => {
                 self.env.copy_new_inode();
