@@ -93,6 +93,17 @@ fn terminal(root: &Path, row: &Value) -> io::Result<()> {
     }
 }
 
+fn scope_enabled(root: &Path, claim: &Value) -> bool {
+    let Some(thread) = claim["thread"].as_str() else {
+        return false;
+    };
+    fs::read_to_string(root.join("quiz-scope")).is_ok_and(|scope| {
+        scope.lines().map(str::trim).any(|line| {
+            !line.starts_with('#') && (line == "*" || line == thread)
+        })
+    })
+}
+
 /// Admit once under the results lock, durably recording before any spawn.
 /// Failure replies stay opaque; a failed spawn leaves a terminal failure row.
 pub fn start(root: &Path, id: &str) -> String {
@@ -103,6 +114,9 @@ pub fn start(root: &Path, id: &str) -> String {
     let Some(claim) = claim(root, id) else {
         return reply("unknown");
     };
+    if !scope_enabled(root, &claim) {
+        return reply("unknown");
+    }
     let Ok(_lock) = lock(root) else {
         return reply("not started");
     };
