@@ -407,10 +407,22 @@ fn parse_id(raw: &str) -> Result<WatchId, VigilError> {
     Ok(WatchId::parse(raw)?)
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct QuizArgs { pub quiz_id: String }
+
 #[tool_router]
 impl VigilServer {
     pub fn new(vigil: Arc<Vigil>) -> VigilServer {
         VigilServer { vigil, tool_router: Self::tool_router() }
+    }
+
+    #[tool(description = "Run a vigil check by id.")]
+    async fn quiz(&self, Parameters(args): Parameters<QuizArgs>) -> Result<CallToolResult, ErrorData> {
+        let root = self.vigil.store.root().to_owned();
+        let id = args.quiz_id;
+        let text = tokio::task::spawn_blocking(move || crate::quiz::start(&root, &id)).await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        Ok(text_result(false, text))
     }
 
     #[tool(description = "Create a watch: inputs to sense, an interval, a deadline, and a fire rule (judge, change, condition or hold). Only fire = judge needs the judge, a Jev-style typed-decision endpoint at VIGIL_JUDGE_URL; create fails if it is unreachable. No tick runs until keepalive.")]

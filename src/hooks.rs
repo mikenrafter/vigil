@@ -177,6 +177,7 @@ pub fn run(
     let now = vigil.clock.now().0.timestamp();
     let key = format!("{}:{session}", provider.name());
     let day = now.div_euclid(86_400) * 86_400;
+    let fork = lookup("VIGIL_QUIZ_FORK").as_deref() == Some("1");
     let mut quiz_error = None;
     let outcome = vigil.store.update_ledger(
         CLAIMS_FILE,
@@ -210,7 +211,7 @@ pub fn run(
                 Vec::new()
             };
             let mut lines = Vec::new();
-            if matches!(event, Event::Prompt | Event::Tool)
+            if !fork && matches!(event, Event::Prompt | Event::Tool)
                 && let Some(path) = &payload.transcript_path
             {
                 for advice in vigil.hook_thresholds(provider, session, path, &mut claim.bands) {
@@ -230,7 +231,7 @@ pub fn run(
                     }
                 }
             }
-            if matches!(provider, Provider::ClaudeCode | Provider::Codex)
+            if !fork && matches!(provider, Provider::ClaudeCode | Provider::Codex)
                 && !payload.is_subagent()
                 && let Some(path) = &payload.transcript_path
             {

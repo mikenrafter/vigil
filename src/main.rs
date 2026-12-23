@@ -30,6 +30,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    Quiz { #[command(subcommand)] command: QuizCommand },
     /// Process one client hook payload using local session state.
     Hook {
         #[arg(long)]
@@ -340,6 +341,12 @@ enum AdvisoryCommand {
     Rm { id: String },
 }
 
+#[derive(Debug, Subcommand)]
+enum QuizCommand {
+    Run { quiz_id: String },
+    Results { #[arg(long)] json: bool },
+}
+
 fn main() {
     if let Some(update) = std::env::args_os().nth(1).filter(|arg| arg == vigil::t3_panel::WORKER)
         .and_then(|_| std::env::args().nth(2))
@@ -479,6 +486,21 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         let _ = vigil.prune_async().await;
     }
     match cli.command {
+        Command::Quiz { command } => {
+            match command {
+                QuizCommand::Run { quiz_id } => vigil::quiz::run(vigil.store().root(), &quiz_id).await?,
+                QuizCommand::Results { json } => {
+                    let rows = vigil::quiz::results(vigil.store().root())?;
+                    if json { print_json(&rows)?; } else {
+                        for row in rows {
+                            let scores: Vec<f64> = row["scores"].as_array().into_iter().flatten().filter_map(|s| s["score"].as_f64()).collect();
+                            let mean = if scores.is_empty() { "-".into() } else { (scores.iter().sum::<f64>() / scores.len() as f64).to_string() };
+                            println!("{} {} {} {} {}", row["quiz_id"].as_str().unwrap_or("-"), row["band"], row["provider"].as_str().unwrap_or("-"), row["state"].as_str().unwrap_or("-"), mean);
+                        }
+                    }
+                }
+            }
+        }
         Command::Hook { .. } => unreachable!("hook runs before the async runtime"),
         Command::Create { json } => {
             let raw = match json {
@@ -600,6 +622,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         }
         Command::Notices { session, mut cwd, from_hook, json } => {
             let mut vigil = vigil;
+            if from_hook && vigil::quiz::is_fork() { return Ok(0); }
             if from_hook {
                 let mut raw = String::new();
                 tokio::io::AsyncReadExt::read_to_string(&mut tokio::io::stdin(), &mut raw).await?;
