@@ -174,7 +174,7 @@ if read -r line; then printf 'input\n' > "$QUIZ_CAPTURE/stdin"; else printf 'std
 printf 'fork-stderr\n' >&2
 case "$QUIZ_MODE" in
  gate) while ! test -e "$QUIZ_CAPTURE/release"; do sleep 0.05; done; cat "$QUIZ_CAPTURE/canned" ;;
- hang) (trap '' TERM
+ hang) (trap 'date +%s%N > "$QUIZ_CAPTURE/descendant-term-at"' TERM
        trap 'printf "term-descendant\n" >> "$QUIZ_CAPTURE/descendant-terms"' USR1
        printf 'ready\n' > "$QUIZ_CAPTURE/descendant-ready"
        while :; do sleep 0.05; done) &
@@ -933,6 +933,10 @@ fn quiz_timeout_kills_descendants_and_records_terminal_state() {
         sandbox.input("descendant-ready").exists(),
         "positive witness: TERM-ignoring descendant actually ran"
     );
+    assert!(
+        sandbox.input("descendant-term-at").exists(),
+        "group member must record TERM, not just the group leader"
+    );
     let term_ns: u128 = fs::read_to_string(sandbox.input("term-at"))
         .expect("provider witnessed TERM")
         .trim()
@@ -1054,6 +1058,7 @@ async fn quiz_admission_refuses_write_lock_and_spawn_failures_without_launching(
             call(&client, ID).await
         };
         assert_eq!(reply, format!("quiz {ID}: not started"), "{fault}");
+        tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(
             !sandbox.input("launches").exists(),
             "no provider launch after {fault}"
@@ -1226,4 +1231,208 @@ fn quiz_timeout_resolves_default_and_override_before_the_runner_deadline() {
     // reaches: quiz_timeout_kills_descendants_and_records_terminal_state
     assert_eq!(vigil::quiz::timeout_seconds(None), 900);
     assert_eq!(vigil::quiz::timeout_seconds(Some("1")), 1);
+}
+
+fn canned_message(sandbox: &Sandbox) -> String {
+    let output: Value =
+        serde_json::from_str(&fs::read_to_string(sandbox.input("canned")).unwrap()).unwrap();
+    output["result"].as_str().unwrap().to_owned()
+}
+
+fn codex_messages(sandbox: &Sandbox, messages: &[String]) {
+    let mut output = vec![json!({"type":"thread.started","thread_id":"whitebox-fork"})];
+    output.extend(
+        messages.iter().map(
+            |text| json!({"type":"item.completed","item":{"type":"agent_message","text":text}}),
+        ),
+    );
+    output.push(json!({"type":"turn.completed","usage":{"input_tokens":42}}));
+    save_rows(&sandbox.input("canned"), &output);
+}
+
+#[test]
+fn quiz_codex_home_overrides_default_mcp_configuration() {
+    // why: Amendment 3 N1; configured MCP servers can write outside the sandbox, so the effective CODEX_HOME must supply their names.
+    // proves: CLAIM(quiz-codex-effective-config)
+    // catches: resolve only HOME/.codex/config.toml or merge its irrelevant server names into the CODEX_HOME configuration.
+    // reaches: when CODEX_HOME points at a distinct config, only its servers are disabled in the real fork argv.
+    let sandbox = fixture("codex");
+    install_stub(&sandbox, "done");
+    let text = canned_message(&sandbox);
+    codex_messages(&sandbox, &[text]);
+    let home = sandbox.input("effective-codex-home");
+    write(
+        &home.join("config.toml"),
+        "[mcp_servers.external_z]\ncommand = \"false\"\n[mcp_servers.external_a]\ncommand = \"false\"\n",
+    );
+    let mut command = command(&sandbox);
+    command.env("CODEX_HOME", &home).args(["quiz", "run", ID]);
+    let output = output_within(command, Duration::from_secs(8));
+    assert!(output.status.success(), "{output:?}");
+    let argv: Vec<String> = fs::read_to_string(sandbox.input("argv"))
+        .unwrap()
+        .split_terminator('\0')
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        &argv[..argv.len() - 1],
+        [
+            "exec",
+            "--sandbox",
+            "read-only",
+            "-c",
+            "mcp_servers.external_a.enabled=false",
+            "-c",
+            "mcp_servers.external_z.enabled=false",
+            "fork",
+            THREAD,
+            "--ephemeral",
+            "-m",
+            "fixture-codex-last",
+            "-c",
+            "model_reasoning_effort=high",
+            "--json"
+        ]
+    );
+    assert_prompt(argv.last().unwrap());
+    assert_eq!(terminal(&sandbox)["state"], "done");
+}
+
+#[test]
+fn quiz_unset_timeout_logs_the_real_nine_hundred_second_deadline() {
+    // why: Amendment 3 N2; a pure resolver test cannot prove the runner uses the default when the override is absent.
+    // proves: CLAIM(quiz-default-timeout-wiring)
+    // catches: hard-code another run deadline or silently retain the fixture's 30-second override.
+    // reaches: when the timeout variable is absent from the provider environment, the runner logs deadline 900s.
+    let sandbox = fixture("claude");
+    install_stub(&sandbox, "done");
+    let mut command = command(&sandbox);
+    command
+        .env_remove("VIGIL_QUIZ_TIMEOUT_S")
+        .args(["quiz", "run", ID]);
+    let output = output_within(command, Duration::from_secs(8));
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(terminal(&sandbox)["state"], "done");
+    let log = fs::read_to_string(sandbox.state_root().join(format!("quiz-runs/{ID}.log"))).unwrap();
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("deadline "))
+            .collect::<Vec<_>>(),
+        ["deadline 900s"]
+    );
+    let env = fs::read_to_string(sandbox.input("environment")).unwrap();
+    assert!(
+        env.lines().any(|line| line == "QUIZ_KEEP=keep-me"),
+        "positive environment witness"
+    );
+    assert!(
+        !env.lines()
+            .any(|line| line.starts_with("VIGIL_QUIZ_TIMEOUT_S="))
+    );
+}
+
+#[test]
+fn quiz_codex_final_without_json_cannot_fall_back_to_an_earlier_answer() {
+    // why: Amendment 3 final-message rule; a previous valid answer cannot stand in for the fork's final answer.
+    // proves: CLAIM(quiz-final-message-authority)
+    // catches: remember only agent_message rows containing a JSON fence and reuse a valid earlier decoy.
+    // reaches: when the final message has no JSON block, the earlier complete block must not produce scores.
+    for final_has_block in [false, true] {
+        let sandbox = fixture("codex");
+        install_stub(&sandbox, "done");
+        let decoy = canned_message(&sandbox);
+        let final_text = if final_has_block {
+            decoy
+                .replace("\"score\":9", "\"score\":4")
+                .replace("\"score\":3", "\"score\":8")
+        } else {
+            "Final answer contains no JSON block.".into()
+        };
+        codex_messages(&sandbox, &[decoy, final_text]);
+        let _output = run(&sandbox);
+        let result = terminal(&sandbox);
+        assert_eq!(
+            result["state"],
+            if final_has_block { "done" } else { "failed" }
+        );
+        assert_eq!(
+            result["scores"],
+            if final_has_block {
+                json!([{"skill_dir":"/fixture/z-last","score":4},{"skill_dir":"/fixture/a-first","score":8}])
+            } else {
+                json!([])
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn quiz_terminal_append_retries_after_its_first_lock_timeout() {
+    // why: white-box budget extension; terminal() retries a bounded blocking lock, and abandoning the first helper must not drop or duplicate the row.
+    // proves: CLAIM(quiz-terminal-lock-retry)
+    // catches: return on the first terminal lock timeout or append without the results lock after a timeout.
+    // reaches: when the terminal lock remains held past two seconds, release later yields exactly one terminal row.
+    let sandbox = fixture("claude");
+    install_stub(&sandbox, "gate");
+    let client = connect(&sandbox).await;
+    assert_eq!(call(&client, ID).await, format!("quiz {ID}: started"));
+    wait_for(&sandbox.input("ready")).await;
+    let runner: u32 = fs::read_to_string(sandbox.input("runner-process"))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (lock, path) = results_lock(&sandbox);
+    write(&sandbox.input("release"), "go");
+    wait_for_lock(&path, &[runner]).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(
+        terminal(&sandbox)["state"],
+        "started",
+        "cannot bypass a held lock after timeout"
+    );
+    lock.unlock().unwrap();
+    drop(lock);
+    let until = Instant::now() + Duration::from_secs(5);
+    while terminal(&sandbox)["state"] == "started" && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let entries = rows(&sandbox.state_root().join("quiz-results.jsonl"));
+    assert_eq!(entries.len(), 2, "one started and one terminal row");
+    assert_eq!(entries[1]["state"], "done");
+    client.cancel().await.unwrap();
+}
+
+#[test]
+fn quiz_invalid_effective_codex_config_fails_before_provider_launch() {
+    // why: white-box budget extension for the configuration parse error branch; unreadable server names cannot justify launching MCP tools unrestricted.
+    // proves: CLAIM(quiz-config-fails-closed)
+    // catches: ignore malformed effective config and fork with every configured MCP server still enabled.
+    // reaches: quiz_codex_home_overrides_default_mcp_configuration
+    let control = fixture("codex");
+    install_stub(&control, "done");
+    codex_messages(&control, &[canned_message(&control)]);
+    let _output = run(&control);
+    assert_eq!(terminal(&control)["state"], "done");
+    assert!(control.input("launches").exists());
+    let sandbox = fixture("codex");
+    install_stub(&sandbox, "done");
+    let text = canned_message(&sandbox);
+    codex_messages(&sandbox, &[text]);
+    let home = sandbox.input("invalid-codex-home");
+    write(&home.join("config.toml"), "[mcp_servers.unterminated\n");
+    let mut command = command(&sandbox);
+    command.env("CODEX_HOME", &home).args(["quiz", "run", ID]);
+    let _output = output_within(command, Duration::from_secs(8));
+    let result = terminal(&sandbox);
+    assert_eq!(result["state"], "failed");
+    assert_eq!(result["scores"], json!([]));
+    assert!(
+        result["reason"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+    );
+    assert!(!sandbox.input("launches").exists());
 }
