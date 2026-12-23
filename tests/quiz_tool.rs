@@ -1558,14 +1558,26 @@ async fn quiz_scope_matches_only_enabled_claim_threads_before_writing() {
     // catches: default-on, lossy UTF-8, inline-comment stripping, matching a harness id, or locking before scope.
     // reaches: both providers launch for an exact thread, wildcard or trimmed CRLF line; other scope forms do nothing.
     for provider in ["claude", "codex"] {
-        for case in ["absent", "unlisted", "listed", "wildcard", "comments", "crlf", "directory", "non-utf8", "inline-comment"] {
+        for case in [
+            "absent",
+            "unlisted",
+            "listed",
+            "wildcard",
+            "comments",
+            "crlf",
+            "directory",
+            "non-utf8",
+            "inline-comment",
+        ] {
             let sandbox = fixture(provider);
             install_stub(&sandbox, "done");
-            if provider == "codex" { codex_messages(&sandbox, &[canned_message(&sandbox)]); }
+            if provider == "codex" {
+                codex_messages(&sandbox, &[canned_message(&sandbox)]);
+            }
             let scope = sandbox.state_root().join("quiz-scope");
             fs::remove_file(&scope).unwrap();
             match case {
-                "absent" => {},
+                "absent" => {}
                 "unlisted" => write(&scope, "parent-T3_THREAD_ID\nother-thread\n"),
                 "listed" => write(&scope, THREAD),
                 "wildcard" => write(&scope, "*\n"),
@@ -1578,7 +1590,11 @@ async fn quiz_scope_matches_only_enabled_claim_threads_before_writing() {
             }
             let enabled = matches!(case, "listed" | "wildcard" | "crlf");
             let client = connect(&sandbox).await;
-            assert_eq!(call(&client, ID).await, format!("quiz {ID}: {}", if enabled { "started" } else { "unknown" }), "{provider}/{case}");
+            assert_eq!(
+                call(&client, ID).await,
+                format!("quiz {ID}: {}", if enabled { "started" } else { "unknown" }),
+                "{provider}/{case}"
+            );
             if enabled {
                 wait_for(&sandbox.input("ready")).await;
                 let until = Instant::now() + Duration::from_secs(5);
@@ -1587,9 +1603,21 @@ async fn quiz_scope_matches_only_enabled_claim_threads_before_writing() {
                 }
                 assert_eq!(terminal(&sandbox)["state"], "done", "{provider}/{case}");
             } else {
-                assert!(!sandbox.state_root().join("quiz-results.jsonl").exists(), "{case}: no result write");
-                assert!(!sandbox.state_root().join("quiz-results.jsonl.lock").exists(), "{case}: no lock creation");
-                assert!(!sandbox.input("launches").exists(), "{case}: no provider launch");
+                assert!(
+                    !sandbox.state_root().join("quiz-results.jsonl").exists(),
+                    "{case}: no result write"
+                );
+                assert!(
+                    !sandbox
+                        .state_root()
+                        .join("quiz-results.jsonl.lock")
+                        .exists(),
+                    "{case}: no lock creation"
+                );
+                assert!(
+                    !sandbox.input("launches").exists(),
+                    "{case}: no provider launch"
+                );
             }
             client.cancel().await.unwrap();
         }
@@ -1607,7 +1635,9 @@ async fn quiz_out_of_scope_never_waits_for_a_held_results_lock() {
     let (lock, _) = results_lock(&sandbox);
     let client = connect(&sandbox).await;
     let before = Instant::now();
-    let reply = tokio::time::timeout(Duration::from_secs(1), call(&client, ID)).await.expect("disabled admission must return within one second despite the lock");
+    let reply = tokio::time::timeout(Duration::from_secs(1), call(&client, ID))
+        .await
+        .expect("disabled admission must return within one second despite the lock");
     assert_eq!(reply, format!("quiz {ID}: unknown"));
     assert!(before.elapsed() < Duration::from_secs(1));
     assert!(!sandbox.state_root().join("quiz-results.jsonl").exists());
@@ -1620,35 +1650,81 @@ fn quiz_fork_scrubs_session_channels_and_logs_only_environment_names() {
     // why: inherited messaging and panel credentials can connect a private fork to its parent session.
     // catches: retain messaging variables or either T3 prefix, remove auth or entrypoint, omit names, or print secrets.
     // reaches: a real provider stub captures the post-scrub environment for both providers.
-    let removed = ["CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS", "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_CHILD_SESSION", "T3_PANEL_TOKEN", "T3CODE_PROBE"];
+    let removed = [
+        "CLAUDE_CODE_MESSAGING_SOCKET",
+        "CLAUDE_CODE_MESSAGING_TOKEN",
+        "CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS",
+        "CLAUDE_CODE_CHILD_NOTES_DIR",
+        "CLAUDE_CODE_CHILD_SESSION",
+        "T3_PANEL_TOKEN",
+        "T3CODE_PROBE",
+    ];
     let kept_secret = "fixture-oauth-kept-secret-9234";
     let removed_secret = "fixture-channel-removed-secret-8123";
     for provider in ["claude", "codex"] {
         let sandbox = fixture(provider);
         install_stub(&sandbox, "done");
-        if provider == "codex" { codex_messages(&sandbox, &[canned_message(&sandbox)]); }
+        if provider == "codex" {
+            codex_messages(&sandbox, &[canned_message(&sandbox)]);
+        }
         let mut command = command(&sandbox);
-        for name in removed { command.env(name, removed_secret); }
-        command.env("CLAUDE_CODE_ENTRYPOINT", "fixture-sdk").env("CLAUDE_CODE_OAUTH_TOKEN", kept_secret)
-            .env("CODEX_PROBE_KEEP", "fixture-codex").env("ANTHROPIC_PROBE_KEEP", "fixture-anthropic")
+        for name in removed {
+            command.env(name, removed_secret);
+        }
+        command
+            .env("CLAUDE_CODE_ENTRYPOINT", "fixture-sdk")
+            .env("CLAUDE_CODE_OAUTH_TOKEN", kept_secret)
+            .env("CODEX_PROBE_KEEP", "fixture-codex")
+            .env("ANTHROPIC_PROBE_KEEP", "fixture-anthropic")
             .args(["quiz", "run", ID]);
         let output = output_within(command, Duration::from_secs(8));
         assert!(output.status.success(), "{output:?}");
         assert_eq!(terminal(&sandbox)["state"], "done");
         let environment = fs::read_to_string(sandbox.input("environment")).unwrap();
-        let entries: std::collections::BTreeMap<_, _> = environment.lines().filter_map(|line| line.split_once('=')).collect();
-        for name in removed { assert!(!entries.contains_key(name), "{provider}: remove {name}"); }
+        let entries: std::collections::BTreeMap<_, _> = environment
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .collect();
+        for name in removed {
+            assert!(!entries.contains_key(name), "{provider}: remove {name}");
+        }
         assert_eq!(entries.get("CLAUDE_CODE_ENTRYPOINT"), Some(&"fixture-sdk"));
         assert_eq!(entries.get("CLAUDE_CODE_OAUTH_TOKEN"), Some(&kept_secret));
         assert_eq!(entries.get("CODEX_PROBE_KEEP"), Some(&"fixture-codex"));
-        assert_eq!(entries.get("ANTHROPIC_PROBE_KEEP"), Some(&"fixture-anthropic"));
-        let expected_names: Vec<_> = entries.keys().copied().filter(|name| ["CLAUDE", "CODEX", "T3", "ANTHROPIC"].iter().any(|prefix| name.starts_with(*prefix))).collect();
+        assert_eq!(
+            entries.get("ANTHROPIC_PROBE_KEEP"),
+            Some(&"fixture-anthropic")
+        );
+        let expected_names: Vec<_> = entries
+            .keys()
+            .copied()
+            .filter(|name| {
+                ["CLAUDE", "CODEX", "T3", "ANTHROPIC"]
+                    .iter()
+                    .any(|prefix| name.starts_with(*prefix))
+            })
+            .collect();
         let log_path = sandbox.state_root().join(format!("quiz-runs/{ID}.log"));
         let log = fs::read_to_string(&log_path).unwrap();
-        assert_eq!(log.lines().filter(|line| line.starts_with("env-names:")).collect::<Vec<_>>(), [format!("env-names: {}", expected_names.join(" "))]);
-        for path in [log_path, sandbox.state_root().join(format!("quiz-runs/{ID}.out")), sandbox.state_root().join("quiz-results.jsonl")] {
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.starts_with("env-names:"))
+                .collect::<Vec<_>>(),
+            [format!("env-names: {}", expected_names.join(" "))]
+        );
+        for path in [
+            log_path,
+            sandbox.state_root().join(format!("quiz-runs/{ID}.out")),
+            sandbox.state_root().join("quiz-results.jsonl"),
+        ] {
             let text = fs::read_to_string(&path).unwrap();
-            for secret in [kept_secret, removed_secret] { assert!(!text.contains(secret), "{}: no secret values", path.display()); }
+            for secret in [kept_secret, removed_secret] {
+                assert!(
+                    !text.contains(secret),
+                    "{}: no secret values",
+                    path.display()
+                );
+            }
         }
     }
 }
@@ -1658,21 +1734,36 @@ fn quiz_claude_turn_floor_preserves_provider_error_priority() {
     // why: the minimum turn count is a format and empty-run guard, not evidence that any skill was reread.
     // catches: absent counts pass, counts below two pass, or the floor hides a denial or provider error.
     // reaches: a valid scored Claude envelope passes at two turns, while distinct count and error cases fail.
-    for case in ["zero", "one", "two", "absent", "null", "string", "error-one", "error-absent", "denied-zero"] {
+    for case in [
+        "zero",
+        "one",
+        "two",
+        "absent",
+        "null",
+        "string",
+        "error-one",
+        "error-absent",
+        "denied-zero",
+    ] {
         let sandbox = fixture("claude");
         install_stub(&sandbox, "done");
-        let mut envelope: Value = serde_json::from_str(&fs::read_to_string(sandbox.input("canned")).unwrap()).unwrap();
+        let mut envelope: Value =
+            serde_json::from_str(&fs::read_to_string(sandbox.input("canned")).unwrap()).unwrap();
         match case {
             "zero" | "denied-zero" => envelope["num_turns"] = json!(0),
             "one" | "error-one" => envelope["num_turns"] = json!(1),
             "two" => envelope["num_turns"] = json!(2),
             "null" => envelope["num_turns"] = Value::Null,
             "string" => envelope["num_turns"] = json!("2"),
-            "absent" | "error-absent" => { envelope.as_object_mut().unwrap().remove("num_turns"); },
+            "absent" | "error-absent" => {
+                envelope.as_object_mut().unwrap().remove("num_turns");
+            }
             _ => unreachable!(),
         }
         envelope["is_error"] = json!(matches!(case, "error-one" | "error-absent" | "denied-zero"));
-        if case == "denied-zero" { envelope["permission_denials"] = json!([{"tool_name":"Read"}]); }
+        if case == "denied-zero" {
+            envelope["permission_denials"] = json!([{"tool_name":"Read"}]);
+        }
         write(&sandbox.input("canned"), &format!("{envelope}\n"));
         let _output = run(&sandbox);
         let result = terminal(&sandbox);
@@ -1683,9 +1774,12 @@ fn quiz_claude_turn_floor_preserves_provider_error_priority() {
             "two" => Value::Null,
             _ => json!("missing num_turns"),
         };
-        assert_eq!(json!({"state":result["state"],"reason":result["reason"],"scores":result["scores"]}),
+        assert_eq!(
+            json!({"state":result["state"],"reason":result["reason"],"scores":result["scores"]}),
             json!({"state":if case=="two" {"done"} else {"failed"},"reason":reason,
-                "scores":if case=="two" {json!([{"skill_dir":"/fixture/z-last","score":9},{"skill_dir":"/fixture/a-first","score":3}])} else {json!([])}}), "{case}");
+                "scores":if case=="two" {json!([{"skill_dir":"/fixture/z-last","score":9},{"skill_dir":"/fixture/a-first","score":3}])} else {json!([])}}),
+            "{case}"
+        );
     }
 }
 
@@ -1704,7 +1798,10 @@ fn quiz_missing_claim_only_finalizes_an_unfinished_admission() {
             started["state"] = json!("started");
             started["started_at"] = json!("2026-12-23T10:00:00Z");
             let mut history = vec![started.clone()];
-            if case == "done" { started["state"] = json!("done"); history.push(started); }
+            if case == "done" {
+                started["state"] = json!("done");
+                history.push(started);
+            }
             save_rows(&path, &history);
         }
         let before = fs::read(&path).ok();
@@ -1716,8 +1813,15 @@ fn quiz_missing_claim_only_finalizes_an_unfinished_admission() {
             assert_eq!(rows(&path).len(), 2);
         } else {
             assert!(!output.status.success(), "{case}: unknown quiz is an error");
-            assert_eq!(String::from_utf8(output.stderr).unwrap(), "error: unknown quiz id\n");
-            assert_eq!(fs::read(&path).ok(), before, "{case}: no result file creation or change");
+            assert_eq!(
+                String::from_utf8(output.stderr).unwrap(),
+                "error: unknown quiz id\n"
+            );
+            assert_eq!(
+                fs::read(&path).ok(),
+                before,
+                "{case}: no result file creation or change"
+            );
         }
         assert!(!sandbox.input("launches").exists());
     }
