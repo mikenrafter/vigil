@@ -178,11 +178,17 @@ impl Quiz {
                     }
                     for (path, at, tokens) in self.codex.row(&row, row_offset, cwd, dirs) {
                         let identity = path.file_name();
-                        if self.reads.iter().any(|(known, read)| known.file_name() == identity && read.at > at) {
+                        if self
+                            .reads
+                            .iter()
+                            .any(|(known, read)| known.file_name() == identity && read.at > at)
+                        {
                             continue;
                         }
                         self.reads.retain(|known, _| known.file_name() != identity);
-                        if self.reads.len() == MAX_READS { self.remove_oldest_read(); }
+                        if self.reads.len() == MAX_READS {
+                            self.remove_oldest_read();
+                        }
                         self.reads.insert(path, ReadRecord { at, tokens });
                     }
                     continue;
@@ -234,7 +240,12 @@ impl Quiz {
         Ok(())
     }
 
-    pub(super) fn claim(&mut self, root: &Path, thread: &str, provider: Provider) -> io::Result<Option<String>> {
+    pub(super) fn claim(
+        &mut self,
+        root: &Path,
+        thread: &str,
+        provider: Provider,
+    ) -> io::Result<Option<String>> {
         if !self.caught_up || (provider == Provider::Codex && !self.codex.allowed()) {
             return Ok(None);
         }
@@ -312,8 +323,8 @@ fn usage_tokens(usage: &Value) -> Option<u64> {
         Some(value) => value.as_u64(),
     };
     let total = input
-            .saturating_add(cached("cache_read_input_tokens")?)
-            .saturating_add(cached("cache_creation_input_tokens")?);
+        .saturating_add(cached("cache_read_input_tokens")?)
+        .saturating_add(cached("cache_creation_input_tokens")?);
     (total > 0).then_some(total)
 }
 
@@ -368,7 +379,8 @@ pub(super) fn compact_prefix(line: &[u8], truncated: bool, provider: Provider) -
         sidechain: false,
     };
     let mut parser = serde_json::Deserializer::from_slice(line);
-    let parsed = serde::de::Deserializer::deserialize_map(&mut parser, ReadHeader(&mut header, provider));
+    let parsed =
+        serde::de::Deserializer::deserialize_map(&mut parser, ReadHeader(&mut header, provider));
     let complete = parsed.is_ok() && parser.end().is_ok();
     let prefix = truncated && parsed.is_err_and(|error| error.is_eof());
     (complete || prefix) && header.compact && !header.sidechain

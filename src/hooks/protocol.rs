@@ -4,7 +4,12 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, io::{Read, Seek, SeekFrom}, os::unix::fs::MetadataExt, path::PathBuf};
+use std::{
+    fs,
+    io::{Read, Seek, SeekFrom},
+    os::unix::fs::MetadataExt,
+    path::PathBuf,
+};
 
 pub const INPUT_LIMIT: u64 = 4 * 1024 * 1024;
 pub const OUTPUT_LIMIT: u64 = 128 * 1024;
@@ -97,7 +102,11 @@ impl Payload {
         let stat = file.metadata().ok()?;
         if provider == Provider::Codex {
             let offset = codex_restart_offset(&mut file, stat.len())?;
-            return Some(RestartRecord { device: stat.dev(), inode: stat.ino(), offset });
+            return Some(RestartRecord {
+                device: stat.dev(),
+                inode: stat.ino(),
+                offset,
+            });
         }
         let tail = read_tail_from(&mut file, TRANSCRIPT_TAIL_BYTES).ok()?;
         let mut end = file.stream_position().ok()?;
@@ -155,7 +164,10 @@ fn codex_restart_offset(file: &mut MeteredFile, len: u64) -> Option<u64> {
         let start = end.saturating_sub(TRANSCRIPT_TAIL_BYTES);
         file.seek(SeekFrom::Start(start)).ok()?;
         let mut block = Vec::new();
-        (&mut *file).take((end - start + 4096).min(len - start)).read_to_end(&mut block).ok()?;
+        (&mut *file)
+            .take((end - start + 4096).min(len - start))
+            .read_to_end(&mut block)
+            .ok()?;
         let starts = memchr::memchr_iter(b'\n', &block[..(end - start) as usize])
             .map(|index| index + 1)
             .filter(|index| *index < block.len())

@@ -1,9 +1,9 @@
 //! Client hooks use stored snapshots. They run before CLI housekeeping or
 //! the runtime used by commands that can poll providers.
+mod codex_quiz;
 mod launch;
 mod protocol;
 mod quiz;
-mod codex_quiz;
 mod skills;
 mod workq;
 
@@ -232,7 +232,10 @@ pub fn run(
                 && !payload.is_subagent()
                 && let Some(path) = &payload.transcript_path
             {
-                match claim.quiz.observe(path, payload.cwd.as_deref(), &dirs, provider) {
+                match claim
+                    .quiz
+                    .observe(path, payload.cwd.as_deref(), &dirs, provider)
+                {
                     Err(error) => eprintln!("vigil: quiz observe: {error}"),
                     Ok(()) if matches!(event, Event::Prompt | Event::Tool) => {
                         match claim.quiz.claim(vigil.store.root(), session, provider) {

@@ -70,16 +70,25 @@ impl Directories {
     }
 
     pub(super) fn codex_skill(&self, raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
-        if Path::new(raw).file_name()? != "SKILL.md" { return None; }
+        if Path::new(raw).file_name()? != "SKILL.md" {
+            return None;
+        }
         let path = resolve(raw, cwd, self)?;
         let directory = path.parent()?;
-        if !directory.is_dir() { return None; }
+        if !directory.is_dir() {
+            return None;
+        }
         let root = directory.parent()?;
-        [self.installed.as_deref(), self.source.as_deref(), self.codex.as_deref()]
-            .into_iter().flatten().any(|known| root == known)
-            .then(|| directory.to_owned())
+        [
+            self.installed.as_deref(),
+            self.source.as_deref(),
+            self.codex.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|known| root == known)
+        .then(|| directory.to_owned())
     }
-
 }
 
 impl History {
