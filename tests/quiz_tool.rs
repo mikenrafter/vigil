@@ -1551,3 +1551,66 @@ fn quiz_run_records_startup_failures_without_launching_a_provider() {
         }
     }
 }
+
+#[tokio::test]
+async fn quiz_scope_matches_only_enabled_claim_threads_before_writing() {
+    // why: admission scope is the pilot's off switch and must fail closed without creating results state.
+    // catches: default-on, lossy UTF-8, inline-comment stripping, matching a harness id, or locking before scope.
+    // reaches: both providers launch for an exact thread, wildcard or trimmed CRLF line; other scope forms do nothing.
+    for provider in ["claude", "codex"] {
+        for case in ["absent", "unlisted", "listed", "wildcard", "comments", "crlf", "directory", "non-utf8", "inline-comment"] {
+            let sandbox = fixture(provider);
+            install_stub(&sandbox, "done");
+            if provider == "codex" { codex_messages(&sandbox, &[canned_message(&sandbox)]); }
+            let scope = sandbox.state_root().join("quiz-scope");
+            fs::remove_file(&scope).unwrap();
+            match case {
+                "absent" => {},
+                "unlisted" => write(&scope, "parent-T3_THREAD_ID\nother-thread\n"),
+                "listed" => write(&scope, THREAD),
+                "wildcard" => write(&scope, "*\n"),
+                "comments" => write(&scope, &format!("# *\n  # {THREAD}\n \r\n")),
+                "crlf" => write(&scope, &format!("# ignored\r\n  {THREAD}  \r\n")),
+                "directory" => fs::create_dir(&scope).unwrap(),
+                "non-utf8" => fs::write(&scope, [0xff, b'\n', b'*', b'\n']).unwrap(),
+                "inline-comment" => write(&scope, &format!("{THREAD} # note\n")),
+                _ => unreachable!(),
+            }
+            let enabled = matches!(case, "listed" | "wildcard" | "crlf");
+            let client = connect(&sandbox).await;
+            assert_eq!(call(&client, ID).await, format!("quiz {ID}: {}", if enabled { "started" } else { "unknown" }), "{provider}/{case}");
+            if enabled {
+                wait_for(&sandbox.input("ready")).await;
+                let until = Instant::now() + Duration::from_secs(5);
+                while terminal(&sandbox)["state"] == "started" && Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(terminal(&sandbox)["state"], "done", "{provider}/{case}");
+            } else {
+                assert!(!sandbox.state_root().join("quiz-results.jsonl").exists(), "{case}: no result write");
+                assert!(!sandbox.state_root().join("quiz-results.jsonl.lock").exists(), "{case}: no lock creation");
+                assert!(!sandbox.input("launches").exists(), "{case}: no provider launch");
+            }
+            client.cancel().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn quiz_out_of_scope_never_waits_for_a_held_results_lock() {
+    // why: budget extension for admission ordering; disabled sessions must not queue behind an enabled session.
+    // catches: check scope only after acquiring the two-second results lock.
+    // reaches: scope-enabled admission is witnessed by quiz_scope_matches_only_enabled_claim_threads_before_writing.
+    let sandbox = fixture("claude");
+    install_stub(&sandbox, "done");
+    fs::remove_file(sandbox.state_root().join("quiz-scope")).unwrap();
+    let (lock, _) = results_lock(&sandbox);
+    let client = connect(&sandbox).await;
+    let before = Instant::now();
+    let reply = tokio::time::timeout(Duration::from_secs(1), call(&client, ID)).await.expect("disabled admission must return within one second despite the lock");
+    assert_eq!(reply, format!("quiz {ID}: unknown"));
+    assert!(before.elapsed() < Duration::from_secs(1));
+    assert!(!sandbox.state_root().join("quiz-results.jsonl").exists());
+    lock.unlock().unwrap();
+    client.cancel().await.unwrap();
+}
