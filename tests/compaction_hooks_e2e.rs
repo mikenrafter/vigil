@@ -3932,3 +3932,32 @@ fn quiz_copied_transcript_keeps_epoch_id_and_claimed_bands() {
         );
     }
 }
+
+#[test]
+fn quiz_same_skill_name_replaces_read_across_roots_for_both_providers() {
+    // why: budget extension pins C1 across providers: an installation path is not a second skill identity.
+    // catches: keep the older installed-root age alongside a newer read from the mstack root.
+    for provider in [CLAUDE, CODEX] {
+        let rig = quiz_rig(provider);
+        quiz_turn(&rig, 67_307);
+        quiz_skill(&rig, "shared-root-name");
+        let latest = rig.sandbox.home().join("Documents/repos/mstack/skills/shared-root-name/SKILL.md");
+        write(&latest, "# Same skill in another root\n");
+        if provider == CLAUDE {
+            append(&rig.transcript, json!({"type":"assistant","message":{
+                "model":MODEL,"usage":{"input_tokens":106_016},
+                "content":[{"type":"tool_use","name":"Read","input":{"file_path":latest}}]
+            }}));
+        } else {
+            codex_read(&rig, "other-root", &latest);
+            quiz_turn(&rig, 106_016);
+        }
+        quiz_prompt(&rig);
+        quiz_turn(&rig, 380_448);
+        assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+        let rows = quiz_claims(&rig);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(quiz_eligible(&rows[2]), vec![(latest.parent().unwrap().display().to_string(), 106_016)]);
+        assert_eq!(rows[2]["evicted_reads"], 0);
+    }
+}
