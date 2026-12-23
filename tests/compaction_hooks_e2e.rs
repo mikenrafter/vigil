@@ -2423,3 +2423,25 @@ fn quiz_subagent_payload_cannot_consume_main_crossing() {
         assert_eq!(quiz_claims(&rig).len(), 1);
     }
 }
+
+
+#[test]
+fn quiz_synthetic_usage_preserves_real_read_age() {
+    // why: budget extension prevents API-error placeholders from making a recent Skill load appear old.
+    // catches: use synthetic zero usage or clear the last real count at a synthetic row.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(150_000);
+    quiz_prompt(&rig);
+    append(&rig.transcript, json!({"type":"assistant", "message":{
+        "model":"<synthetic>", "usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}
+    }}));
+    let skill = rig.skill("quiz-synthetic-age");
+    rig.turn(200_000);
+    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows.last().unwrap()["outcome"], "empty");
+    let ledger: Value = serde_json::from_slice(&fs::read(rig.sandbox.state_root().join("hook-claims.json")).unwrap()).unwrap();
+    assert_eq!(ledger[format!("claude-code:{SESSION}")]["quiz"]["reads"][skill.parent().unwrap().to_str().unwrap()]["tokens"], 150_000);
+    rig.turn(300_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+}
