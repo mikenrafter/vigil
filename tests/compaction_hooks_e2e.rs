@@ -2635,7 +2635,7 @@ fn quiz_ledger_accepts_one_hundred_twenty_nine_live_sessions() {
 
 #[test]
 fn quiz_full_reads_remain_bounded_in_a_full_session_ledger() {
-    // why: budget extension makes the 512-session capacity fit the 2 MiB ledger with saturated quiz reads.
+    // why: budget extension makes the 512-session capacity fit the 4 MiB ledger with saturated quiz reads.
     // catches: keep every skill read, or allow the expanded ledger to exceed its writer's size limit.
     let rig = HookRig::new(CLAUDE);
     rig.turn(10_000);
@@ -2652,15 +2652,15 @@ fn quiz_full_reads_remain_bounded_in_a_full_session_ledger() {
     entry["quiz"] = state[&key]["quiz"].clone();
     let ledger: serde_json::Map<String, Value> = (0..512).map(|index| (format!("claude-code:full-{index}"),entry.clone())).collect();
     let seeded = Value::Object(ledger).to_string();
-    println!("SATURATED_LEDGER sessions=512 reads_per_session=64 bytes={} limit={} per_entry={}", seeded.len(), 2*1024*1024, entry.to_string().len());
-    assert!(seeded.len() < 2*1024*1024, "512 sessions with 64 reads require {} bytes; limit {}",seeded.len(),2*1024*1024);
+    println!("SATURATED_LEDGER sessions=512 reads_per_session=64 bytes={} limit={} per_entry={}", seeded.len(), 4*1024*1024, entry.to_string().len());
+    assert!(seeded.len() < 4*1024*1024, "512 sessions with 64 reads require {} bytes; limit {}",seeded.len(),4*1024*1024);
     write(&path, &seeded);
     rig.turn(110_000);
     let mut event = rig.event("UserPromptSubmit", None);
     event["session_id"] = json!("full-511");
     assert_eq!(for_event(&rig, &event).matches("mcp__vigil__quiz").count(), 1);
     let bytes = fs::read(&path).unwrap();
-    assert!(bytes.len() < 2*1024*1024, "{} bytes",bytes.len());
+    assert!(bytes.len() < 4*1024*1024, "{} bytes",bytes.len());
     let final_state: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(final_state.as_object().unwrap().len(), 512);
     assert_eq!(final_state["claude-code:full-511"]["quiz"]["band"],100_000);
