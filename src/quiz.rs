@@ -99,7 +99,7 @@ fn scope_enabled(root: &Path, claim: &Value) -> bool {
     };
     fs::read_to_string(root.join("quiz-scope")).is_ok_and(|scope| {
         scope.lines().map(str::trim).any(|line| {
-            !line.starts_with('#') && (line == "*" || line == thread)
+            !line.is_empty() && !line.starts_with('#') && (line == "*" || line == thread)
         })
     })
 }
