@@ -69,6 +69,9 @@ impl Quiz {
     }
 
     fn restart(&mut self, boundary: RestartRecord) {
+        if self.boundary.as_ref() == Some(&boundary) {
+            return;
+        }
         *self = Self {
             boundary: Some(boundary),
             ..Self::default()
