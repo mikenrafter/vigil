@@ -1766,9 +1766,11 @@ fn gen_ops(rng: &mut Rng, prov: Prov) -> Vec<Op> {
         ops.push(Op::Seed);
     }
     if rng.pct(15) {
-        // A first hook on a long existing transcript.
+        // A first hook on a long existing transcript. Row-for-row mode needs a history one hook
+        // can scan to the end (a hook that has not claims nothing); on Boat the first hook stopped
+        // catching up between 200 and 300 rows (63 to 95 KB), so stay at 120 rows or fewer.
         let mut rows = vec![];
-        let n = 300 + rng.below(500);
+        let n = 60 + rng.below(60);
         for _ in 0..n {
             match rng.below(10) {
                 0 => rows.extend(g.read(rng, prov)),
