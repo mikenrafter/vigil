@@ -500,6 +500,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                     }
                 }
             }
+            Ok(0)
         }
         Command::Hook { .. } => unreachable!("hook runs before the async runtime"),
         Command::Create { json } => {
