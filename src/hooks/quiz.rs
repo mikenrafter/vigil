@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_READS: usize = 8;
+const MAX_READS: usize = 64;
 
 /// Epoch-local quiz observations and durable crossing progress.
 /// Reads and usage reset at a confirmed compact boundary or cursor mismatch;
@@ -50,6 +50,15 @@ struct ReadRecord {
 }
 
 impl Quiz {
+    fn remove_oldest_read(&mut self) {
+        let oldest = self.reads.iter()
+            .min_by_key(|(path, read)| (read.at, *path))
+            .map(|(path, _)| path.clone());
+        if let Some(path) = oldest {
+            self.reads.remove(&path);
+        }
+    }
+
     pub(super) fn upgraded() -> Self {
         Self { skip_catchup: true, ..Self::default() }
     }
@@ -68,7 +77,7 @@ impl Quiz {
         dirs: &Directories,
     ) -> io::Result<()> {
         while self.reads.len() > MAX_READS {
-            self.reads.pop_last();
+            self.remove_oldest_read();
         }
         let mut file = File::open(path)?;
         let stat = file.metadata()?;
@@ -132,9 +141,10 @@ impl Quiz {
                 }
                 let tokens = self.tokens;
                 skills::read_paths(&row, cwd, dirs, &mut BTreeSet::new(), |path, at| {
-                    if self.reads.len() < MAX_READS || self.reads.contains_key(&path) {
-                        self.reads.insert(path, ReadRecord { at, tokens });
+                    if self.reads.len() == MAX_READS && !self.reads.contains_key(&path) {
+                        self.remove_oldest_read();
                     }
+                    self.reads.insert(path, ReadRecord { at, tokens });
                 });
             }
             if end == 0 && bytes.len() as u64 == SCAN_BYTES {
