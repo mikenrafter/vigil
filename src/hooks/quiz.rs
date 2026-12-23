@@ -64,11 +64,7 @@ impl Quiz {
     }
 
     fn restart(&mut self, boundary: RestartRecord) {
-        if self.epoch.boundary.as_ref().is_some_and(|old| {
-            old.device == boundary.device
-                && old.inode == boundary.inode
-                && boundary.offset <= old.offset
-        }) {
+        if self.epoch.boundary.as_ref().is_some_and(|old| boundary.offset <= old.offset) {
             return;
         }
         self.epoch = Epoch {
@@ -123,11 +119,7 @@ impl Quiz {
             .epoch
             .boundary
             .as_ref()
-            .filter(|record| {
-                record.device == stat.dev()
-                    && record.inode == stat.ino()
-                    && record.offset <= stat.len()
-            })
+            .filter(|record| record.offset <= stat.len())
             .map_or(0, |record| record.offset);
         let batch = Batch::read(path, self.cursor.as_ref(), fallback)?;
         if batch.rewound {
