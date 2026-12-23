@@ -188,7 +188,9 @@ pub fn run(
                 return Claim::Unavailable;
             };
             claim.last_seen = day;
-            if !fork { claim.quiz.get_or_insert_with(quiz::Quiz::default); }
+            if !fork {
+                claim.quiz.get_or_insert_with(quiz::Quiz::default);
+            }
             // CLAIM(restart-position): A compact SessionStart can claim delivery without
             // a PreCompact write. Replaying the latest compact record is quiet after
             // ordinary turns [unrelated_transcript_append_does_not_reopen_a_restart_claim].
@@ -212,7 +214,8 @@ pub fn run(
                 Vec::new()
             };
             let mut lines = Vec::new();
-            if !fork && matches!(event, Event::Prompt | Event::Tool)
+            if !fork
+                && matches!(event, Event::Prompt | Event::Tool)
                 && let Some(path) = &payload.transcript_path
             {
                 for advice in vigil.hook_thresholds(provider, session, path, &mut claim.bands) {
@@ -232,14 +235,13 @@ pub fn run(
                     }
                 }
             }
-            if !fork && matches!(provider, Provider::ClaudeCode | Provider::Codex)
+            if !fork
+                && matches!(provider, Provider::ClaudeCode | Provider::Codex)
                 && !payload.is_subagent()
                 && let Some(path) = &payload.transcript_path
             {
                 let quiz = claim.quiz.as_mut().expect("ordinary hook quiz state");
-                match quiz
-                    .observe(path, payload.cwd.as_deref(), &dirs, provider)
-                {
+                match quiz.observe(path, payload.cwd.as_deref(), &dirs, provider) {
                     Err(error) => quiz_error = Some(("observe", error)),
                     Ok(()) if matches!(event, Event::Prompt | Event::Tool) => {
                         match quiz.claim(vigil.store.root(), session, provider) {
