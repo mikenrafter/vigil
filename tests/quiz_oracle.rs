@@ -147,8 +147,8 @@ enum Row {
     /// carrying usage `n`. Not a read, still a usage record.
     ForeignRead(u64),
     Zero,
-    /// Claude: `<synthetic>` assistant row, zero usage. Codex: a `token_usage_record` row, which
-    /// is not a `token_count` observation and must be ignored.
+    /// Claude: `<synthetic>` assistant row, zero usage. Codex: a `token_usage_record` row. Neither
+    /// is a usage observation: both are ignored (Claude per the orchestrator's round 3 ruling).
     Synthetic,
     /// Codex: `token_count` with `info: null`.
     NullInfo,
@@ -253,7 +253,7 @@ fn fold(prov: Prov, rows: &[Row], boundary: Option<usize>) -> Fold {
             }
             (
                 Prov::Claude,
-                Row::Zero | Row::Synthetic | Row::Malformed | Row::Oversize(_) | Row::NullInfo,
+                Row::Zero | Row::Malformed | Row::Oversize(_) | Row::NullInfo,
             ) => {
                 last = Some(None);
                 f.cur = None; // the latest usage row is unusable: unknown (Q-40)
