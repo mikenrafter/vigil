@@ -159,16 +159,24 @@ pub fn results(root: &Path) -> io::Result<Vec<Value>> {
 
 /// Run the admitted fork (also callable directly), always retaining a terminal row.
 pub async fn run(root: &Path, id: &str) -> anyhow::Result<()> {
-    let claim = claim(root, id).ok_or_else(|| anyhow::anyhow!("unknown quiz id"))?;
-    let mut row = result_row(&claim, "failed");
-    if let Some(started) = rows(&root.join("quiz-results.jsonl"))?
-        .iter()
-        .rev()
-        .find(|r| r["quiz_id"] == id)
+    let claim = claim(root, id);
+    let fallback = json!({"quiz_id": id});
+    let mut row = result_row(claim.as_ref().unwrap_or(&fallback), "failed");
+    let previous = rows(&root.join("quiz-results.jsonl"));
+    if let Ok(previous) = &previous
+        && let Some(started) = previous.iter().rev().find(|r| r["quiz_id"] == id)
     {
+        if claim.is_none() {
+            row = result_row(started, "failed");
+        }
         row["started_at"] = started["started_at"].clone();
     }
-    match fork::execute(root, id, &claim).await {
+    let outcome = match (claim, previous) {
+        (None, _) => Err(anyhow::anyhow!("unknown quiz id")),
+        (Some(_), Err(error)) => Err(error.into()),
+        (Some(claim), Ok(_)) => fork::execute(root, id, &claim).await,
+    };
+    match outcome {
         Ok(fields) => {
             for (key, value) in fields.as_object().expect("fork fields") {
                 row[key] = value.clone();
