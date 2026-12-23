@@ -175,9 +175,7 @@ impl History {
                 let finish = hit + memchr::memchr(b'\n', &complete[hit..])?;
                 scanned_end = finish + 1;
                 let line = &complete[start..finish];
-                if line.len() > crate::cache::MAX_TRANSCRIPT_LINE_BYTES {
-                    self.limited = true;
-                } else if let Ok(row) = serde_json::from_slice::<Value>(line) {
+                if let Ok(row) = serde_json::from_slice::<Value>(line) {
                     self.record(&row, cwd, dirs, edits);
                 }
             }
