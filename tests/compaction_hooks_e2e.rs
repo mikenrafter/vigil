@@ -2663,3 +2663,86 @@ fn quiz_full_reads_remain_bounded_in_a_full_session_ledger() {
     assert_eq!(final_state["claude-code:full-511"]["quiz"]["band"],100_000);
     assert_eq!(quiz_eligible(quiz_claims(&rig).last().unwrap()).len(), 8);
 }
+
+#[test]
+fn quiz_partial_last_row_preserves_usage_until_completed() {
+    // why: budget extension prevents a writer's unfinished Skill row from clearing the preceding good usage.
+    // catches: clear tokens when a short unterminated final line is seen.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(10_000);
+    let skill = rig.skill("quiz-partial-load");
+    quiz_prompt(&rig);
+    let row = json!({"type":"user","message":{"content":format!("Base directory for this skill: {}",skill.parent().unwrap().display())}}).to_string();
+    let split = row.len()/2;
+    let mut file = OpenOptions::new().append(true).open(&rig.transcript).unwrap();
+    file.write_all(&row.as_bytes()[..split]).unwrap();
+    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+    assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
+    file.write_all(&row.as_bytes()[split..]).unwrap();
+    file.write_all(b"\n").unwrap();
+    rig.turn(110_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    assert_eq!(quiz_eligible(&quiz_claims(&rig)[0]), vec![(skill.parent().unwrap().display().to_string(),10_000)]);
+}
+
+#[test]
+fn quiz_log_append_separates_an_unterminated_fragment() {
+    // why: budget extension keeps a retry's durable row parseable after a partial disk-full append.
+    // proves: CLAIM(quiz-log-first)
+    // catches: append valid JSON directly onto the previous failed write's fragment.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(10_000);
+    rig.skill("quiz-log-retry");
+    quiz_prompt(&rig);
+    let path = rig.sandbox.state_root().join("quiz-claims.jsonl");
+    write(&path, "{\"incomplete\":");
+    rig.turn(110_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    let text = fs::read_to_string(&path).unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!(lines[0], "{\"incomplete\":");
+    let row: Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(row["outcome"], "triggered");
+    assert_eq!(row["band"], 100_000);
+}
+
+#[test]
+fn quiz_observe_and_claim_errors_reach_hook_stderr() {
+    // why: budget extension makes persistent missing-transcript and log-open failures diagnosable without breaking hooks.
+    // catches: suppress observe errors with is_ok or claim errors with if let Ok.
+    let rig = HookRig::new(CLAUDE);
+    let mut missing = rig.event("PostToolUse",None);
+    missing["transcript_path"] = json!(rig.sandbox.input("missing-transcript"));
+    let output = common::finish_within(rig.spawn_hook(&missing), Duration::from_secs(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("vigil: quiz observe:"));
+    successful_stdout(output, &missing);
+    rig.turn(10_000);
+    rig.skill("quiz-error-retry");
+    quiz_prompt(&rig);
+    let path = rig.sandbox.state_root().join("quiz-claims.jsonl");
+    fs::create_dir(&path).unwrap();
+    rig.turn(110_000);
+    let payload = rig.event("PostToolUse",None);
+    let output = common::finish_within(rig.spawn_hook(&payload), Duration::from_secs(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("vigil: quiz claim:"));
+    assert!(!successful_stdout(output, &payload).contains("mcp__vigil__quiz"));
+    fs::remove_dir(&path).unwrap();
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+}
+
+#[test]
+fn quiz_prefilter_preserves_unknown_after_malformed_non_candidate_row() {
+    // why: budget extension keeps the scan prefilter from carrying good usage across unclassifiable JSON.
+    // catches: skip malformed rows solely because their bytes contain no usage or skill needle.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(10_000);
+    let mut file = OpenOptions::new().append(true).open(&rig.transcript).unwrap();
+    file.write_all(b"{broken\n").unwrap();
+    rig.skill("quiz-after-unclassifiable-row");
+    rig.turn(9_000);
+    let control = rig.skill("quiz-prefilter-control");
+    rig.turn(110_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(),1);
+    assert_eq!(quiz_eligible(&quiz_claims(&rig)[0]),vec![(control.parent().unwrap().display().to_string(),9_000)]);
+}
