@@ -2479,3 +2479,55 @@ fn quiz_compact_waits_for_claims_lock_and_resets_epoch() {
     rig.turn(220_000);
     assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
 }
+
+#[test]
+fn quiz_scan_resumes_within_budget_and_waits_for_end() {
+    // why: budget extension prevents a partial scan from quizzing a skill reread in its unscanned tail.
+    // catches: scan all history under the lock or claim using stale usage and incomplete reads.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(10_000);
+    rig.skill("quiz-budget-reread");
+    quiz_prompt(&rig);
+    let ledger_path = rig.sandbox.state_root().join("hook-claims.json");
+    let offset = || {
+        let ledger: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+        ledger[format!("claude-code:{SESSION}")]["quiz"]["cursor"]["offset"].as_u64().unwrap()
+    };
+    let mut previous = offset();
+    for _ in 0..50 {
+        append(&rig.transcript, json!({"type":"user","message":{"content":"x".repeat(50_000)}}));
+    }
+    rig.turn(150_000);
+    rig.skill("quiz-budget-reread");
+    rig.turn(200_000);
+    let end = fs::metadata(&rig.transcript).unwrap().len();
+    let first = quiz_prompt(&rig);
+    let after = offset();
+    assert!(after - previous <= 2*1024*1024, "cursor advanced {} bytes", after - previous);
+    assert!(after < end, "fixture must need another hook");
+    assert!(!first.contains("mcp__vigil__quiz"));
+    assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
+    previous = after;
+    while previous < end {
+        let context = quiz_prompt(&rig);
+        let after = offset();
+        assert!(after > previous && after - previous <= 2*1024*1024);
+        if after < end {
+            assert!(!context.contains("mcp__vigil__quiz"));
+            assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
+        }
+        previous = after;
+    }
+    // Same transcript semantics without padding is the unbounded single-hook oracle.
+    let control = HookRig::new(CLAUDE);
+    control.turn(10_000);
+    control.skill("quiz-budget-reread");
+    quiz_prompt(&control);
+    control.turn(150_000);
+    control.skill("quiz-budget-reread");
+    control.turn(200_000);
+    quiz_prompt(&control);
+    let outcomes = |rig: &HookRig| quiz_claims(rig).iter().map(|row| (row["band"].clone(), row["outcome"].clone(), quiz_eligible(row).into_iter().map(|(_, tokens)| tokens).collect::<Vec<_>>())).collect::<Vec<_>>();
+    assert_eq!(outcomes(&rig), outcomes(&control));
+    assert_eq!(quiz_claims(&rig).last().unwrap()["outcome"], "empty");
+}
