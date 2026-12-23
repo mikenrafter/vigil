@@ -494,8 +494,13 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                     if json { print_json(&rows)?; } else {
                         for row in rows {
                             let scores: Vec<f64> = row["scores"].as_array().into_iter().flatten().filter_map(|s| s["score"].as_f64()).collect();
-                            let mean = if scores.is_empty() { "-".into() } else { (scores.iter().sum::<f64>() / scores.len() as f64).to_string() };
-                            println!("{} {} {} {} {}", row["quiz_id"].as_str().unwrap_or("-"), row["band"], row["provider"].as_str().unwrap_or("-"), row["state"].as_str().unwrap_or("-"), mean);
+                            let mean = if scores.is_empty() { "-".into() } else { format!("{:.1}", scores.iter().sum::<f64>() / scores.len() as f64) };
+                            let band = match &row["band"] {
+                                serde_json::Value::String(band) => band.clone(),
+                                serde_json::Value::Number(band) => band.to_string(),
+                                _ => "-".into(),
+                            };
+                            println!("{} {} {} {} {}", row["quiz_id"].as_str().unwrap_or("-"), band, row["provider"].as_str().unwrap_or("-"), row["state"].as_str().unwrap_or("-"), mean);
                         }
                     }
                 }
