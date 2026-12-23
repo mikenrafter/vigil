@@ -3884,3 +3884,40 @@ fn codex_quiz_configured_skill_root_adds_to_builtin_root() {
     expected.sort();
     assert_eq!(quiz_eligible(&rows[0]), expected);
 }
+
+#[test]
+fn quiz_copied_transcript_keeps_epoch_id_and_claimed_bands() {
+    // why: budget extension covers the copy-is-rewind contract after multiple compact rows.
+    // catches: mint an epoch from the new inode, replay old compact rows, or scan preboundary reads into the view.
+    for provider in [CLAUDE, CODEX] {
+        let rig = quiz_rig(provider);
+        quiz_turn(&rig, 10_000);
+        quiz_skill(&rig, "copied-preboundary");
+        for _ in 0..2 {
+            append(&rig.transcript, if provider == CODEX {
+                json!({"type":"compacted","message":"summary"})
+            } else { json!({"type":"user","isCompactSummary":true}) });
+        }
+        quiz_turn(&rig, 10_000);
+        let current = quiz_skill(&rig, "copied-current-epoch");
+        quiz_prompt(&rig);
+        quiz_turn(&rig, 200_000);
+        assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+        let before = quiz_claims(&rig);
+        assert_eq!(before.len(), 2);
+        assert_eq!(quiz_eligible(&before[1]), vec![(current.parent().unwrap().display().to_string(), 10_000)]);
+        let copy = rig.transcript.with_extension("copy");
+        fs::copy(&rig.transcript, &copy).unwrap();
+        fs::rename(copy, &rig.transcript).unwrap();
+        for _ in 0..2 {
+            assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+        }
+        assert_eq!(quiz_claims(&rig), before);
+        quiz_turn(&rig, 300_000);
+        assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+        let after = quiz_claims(&rig);
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[2]["epoch"], before[1]["epoch"]);
+        assert_eq!(quiz_eligible(&after[2]), vec![(current.parent().unwrap().display().to_string(), 10_000)]);
+    }
+}
