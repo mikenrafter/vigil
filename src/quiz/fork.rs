@@ -214,8 +214,14 @@ fn environment_names(command: &tokio::process::Command) -> Vec<String> {
             names.remove(name);
         }
     }
-    names.into_iter().map(|name| name.to_string_lossy().into_owned())
-        .filter(|name| ["CLAUDE", "CODEX", "T3", "ANTHROPIC"].iter().any(|prefix| name.starts_with(*prefix)))
+    names
+        .into_iter()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| {
+            ["CLAUDE", "CODEX", "T3", "ANTHROPIC"]
+                .iter()
+                .any(|prefix| name.starts_with(*prefix))
+        })
         .collect()
 }
 
@@ -264,7 +270,9 @@ fn parse_output(raw: &str, claim: &Value) -> anyhow::Result<Value> {
         if envelope["is_error"] == true {
             bail!("provider reported error");
         }
-        let turns = envelope["num_turns"].as_i64().context("missing num_turns")?;
+        let turns = envelope["num_turns"]
+            .as_i64()
+            .context("missing num_turns")?;
         if turns < 2 {
             bail!("no tool turn");
         }
