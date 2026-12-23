@@ -251,10 +251,7 @@ fn fold(prov: Prov, rows: &[Row], boundary: Option<usize>) -> Fold {
                 last = Some(Some(*n));
                 f.cur = Some(*n);
             }
-            (
-                Prov::Claude,
-                Row::Zero | Row::Malformed | Row::Oversize(_) | Row::NullInfo,
-            ) => {
+            (Prov::Claude, Row::Zero | Row::Malformed | Row::Oversize(_) | Row::NullInfo) => {
                 last = Some(None);
                 f.cur = None; // the latest usage row is unusable: unknown (Q-40)
             }
@@ -282,10 +279,7 @@ fn fold(prov: Prov, rows: &[Row], boundary: Option<usize>) -> Fold {
                 }
                 f.cur = Some(*n);
             }
-            (
-                Prov::Codex,
-                Row::Zero | Row::NullInfo | Row::Malformed | Row::Oversize(_),
-            ) => {
+            (Prov::Codex, Row::Zero | Row::NullInfo | Row::Malformed | Row::Oversize(_)) => {
                 for s in pending.drain(..) {
                     add_read(&mut f, &mut seq, s, None);
                 }
@@ -556,7 +550,10 @@ impl Env {
             "XDG_CONFIG_HOME".into(),
             h.join(".config").display().to_string(),
         );
-        m.insert("XDG_STATE_HOME".into(), self.xdg_state.display().to_string());
+        m.insert(
+            "XDG_STATE_HOME".into(),
+            self.xdg_state.display().to_string(),
+        );
         m.insert(
             "INSTALLED_SKILLS".into(),
             h.join(".claude/skills").display().to_string(),
@@ -752,7 +749,7 @@ impl Env {
     fn codex_read_lines(&mut self, form: &XForm) -> Vec<String> {
         let home = self.home.display().to_string();
         let abs = |s: usize| -> String {
-            if s % 2 == 0 {
+            if s.is_multiple_of(2) {
                 format!("{home}/.agents/skills/{}/SKILL.md", skill_name(s))
             } else {
                 format!("{home}/.codex/skills/{}/SKILL.md", skill_name(s))
@@ -866,8 +863,9 @@ impl Env {
         );
         let mut lines = vec![call];
         if emit_output {
-            let mut parts =
-                vec![json!({"type": "input_text", "text": "Script completed\nWall time 0.1 seconds\nOutput:\n"})];
+            let mut parts = vec![
+                json!({"type": "input_text", "text": "Script completed\nWall time 0.1 seconds\nOutput:\n"}),
+            ];
             for r in &results {
                 let body = match r {
                     Res::Ok => json!({"chunk_id": "a1b2c3", "wall_time_seconds": 0.01,
@@ -1220,9 +1218,19 @@ impl Runner {
                 self.hook(*k)?;
             }
             Op::Sub(k) => self.quiet("sub-agent hook", k_name(*k), true, true)?,
-            Op::Seed => self.quiet("seed hook without transcript_path", "UserPromptSubmit", false, false)?,
+            Op::Seed => self.quiet(
+                "seed hook without transcript_path",
+                "UserPromptSubmit",
+                false,
+                false,
+            )?,
             Op::SessionCompact => {
-                self.quiet("SessionStart(compact) without new rows", "SessionStart", false, true)?;
+                self.quiet(
+                    "SessionStart(compact) without new rows",
+                    "SessionStart",
+                    false,
+                    true,
+                )?;
                 let h = self.model.hook(&self.rows, false);
                 // It is an earlier caught-up hook for invariant 4, with no rows and no output.
                 self.hooks.push(HookRec {
@@ -1270,7 +1278,9 @@ impl Runner {
             self.epoch_ids.push(None);
         }
         if ord == 0 && id != "0" && self.epoch_ids[0].is_none() {
-            return Err(format!("epoch before the first compaction is {id:?}, spec says \"0\""));
+            return Err(format!(
+                "epoch before the first compaction is {id:?}, spec says \"0\""
+            ));
         }
         match self.epoch_ids[ord].clone() {
             Some(prev) if prev == id => Ok(()),
@@ -1327,10 +1337,17 @@ impl Runner {
         let thread = self.env.sid.clone();
         for o in &new_obs {
             if o.thread != thread {
-                return Err(format!("hook {no}: row thread {:?} != session id {thread:?}", o.thread));
+                return Err(format!(
+                    "hook {no}: row thread {:?} != session id {thread:?}",
+                    o.thread
+                ));
             }
             if o.provider != self.prov.name() {
-                return Err(format!("hook {no}: row provider {:?} != {:?}", o.provider, self.prov.name()));
+                return Err(format!(
+                    "hook {no}: row provider {:?} != {:?}",
+                    o.provider,
+                    self.prov.name()
+                ));
             }
             self.map_epoch(self.model.epoch_ord, &o.epoch)
                 .map_err(|e| format!("hook {no}: {e}"))?;
@@ -1363,7 +1380,10 @@ impl Runner {
             if seen.insert((o.epoch.clone(), o.band)) {
                 fresh.push(o);
             } else if o.outcome == "triggered" {
-                return Err(format!("hook {no}: second triggered row for ({}, {})", o.epoch, o.band));
+                return Err(format!(
+                    "hook {no}: second triggered row for ({}, {})",
+                    o.epoch, o.band
+                ));
             }
         }
         fresh.sort_by_key(|o| o.band);
@@ -1398,10 +1418,12 @@ impl Runner {
                 "hook {no}: instruction printed = {has}, but the top row triggered = {want}; output: {out}"
             ));
         }
-        if let Some(id) = triggered_id {
-            if !out.contains(&id) {
-                return Err(format!("hook {no}: instruction does not carry quiz id {id}: {out}"));
-            }
+        if let Some(id) = triggered_id
+            && !out.contains(&id)
+        {
+            return Err(format!(
+                "hook {no}: instruction does not carry quiz id {id}: {out}"
+            ));
         }
         Ok(())
     }
@@ -1419,7 +1441,10 @@ impl Runner {
                     return Err(format!("{tag}: row has band {}", o.band));
                 }
                 if o.measured < o.band {
-                    return Err(format!("{tag}: row for band {} measured only {}", o.band, o.measured));
+                    return Err(format!(
+                        "{tag}: row for band {} measured only {}",
+                        o.band, o.measured
+                    ));
                 }
                 bands.entry(o.epoch.clone()).or_default().insert(o.band);
                 if top.is_none_or(|t| o.band >= t.band) {
@@ -1460,15 +1485,19 @@ impl Runner {
                                 return Err(format!("{tag}: quiz id {q} reused"));
                             }
                         }
-                        other => return Err(format!("{tag}: triggered row quiz_id {other:?} is not 128-bit hex")),
+                        other => {
+                            return Err(format!(
+                                "{tag}: triggered row quiz_id {other:?} is not 128-bit hex"
+                            ));
+                        }
                     }
                     if o.skills.is_empty() {
                         return Err(format!("{tag}: triggered row with no eligible skills"));
                     }
                     // Invariant 4
-                    let ok = self.hooks[..i].iter().any(|p| {
-                        p.epoch_ord == h.epoch_ord && p.cur.is_some_and(|c| c < o.band)
-                    });
+                    let ok = self.hooks[..i]
+                        .iter()
+                        .any(|p| p.epoch_ord == h.epoch_ord && p.cur.is_some_and(|c| c < o.band));
                     if !ok {
                         return Err(format!(
                             "{tag}: triggered band {} with no earlier hook in this epoch that measured below it",
@@ -1586,10 +1615,10 @@ fn shrink(prov: Prov, ops: &[Op], nskills: usize) -> Vec<Op> {
                     if run_history(prov, &t, nskills).is_err() {
                         cur = t;
                         changed = true;
-                        if let Op::Rows(v) = &cur[i] {
-                            if j > v.len() {
-                                j = v.len();
-                            }
+                        if let Op::Rows(v) = &cur[i]
+                            && j > v.len()
+                        {
+                            j = v.len();
                         }
                     }
                 }
@@ -1604,7 +1633,9 @@ fn shrink(prov: Prov, ops: &[Op], nskills: usize) -> Vec<Op> {
 
 fn fail_exact(prov: Prov, seed: u64, case: usize, ops: &[Op], nskills: usize, err: &str) -> ! {
     let min = shrink(prov, ops, nskills);
-    let min_err = run_history(prov, &min, nskills).err().unwrap_or_else(|| err.to_string());
+    let min_err = run_history(prov, &min, nskills)
+        .err()
+        .unwrap_or_else(|| err.to_string());
     panic!(
         "\nquiz oracle FAILED ({}), seed={seed}, case={case}\nsmallest failing history ({} ops, was {}):\n{}\nfirst difference:\n{}\n(original error: {})\n",
         prov.name(),
@@ -1858,7 +1889,10 @@ fn check_fixed(prov: Prov, name: &str, ops: Vec<Op>, nskills: usize) {
 /// Invariant mode for histories that may be larger than one hook's scan budget.
 fn check_invariants_only(prov: Prov, name: &str, ops: Vec<Op>, nskills: usize) {
     let mut r = Runner::new(prov, nskills, false);
-    let res = ops.iter().try_for_each(|op| r.apply(op)).and_then(|_| r.invariants());
+    let res = ops
+        .iter()
+        .try_for_each(|op| r.apply(op))
+        .and_then(|_| r.invariants());
     if let Err(e) = res {
         panic!(
             "\nquiz oracle invariant scenario `{name}` FAILED ({})\nhistory:\n{}\n{e}\n",
@@ -2031,11 +2065,13 @@ fn sidechain_and_unusable_rows_do_not_count() {
 }
 
 #[test]
+// tq: allow no-assert asserts via exact_fuzz(), which panics through fail_exact() when run_history() finds a row that differs from the model
 fn claude_exact_vs_model() {
     exact_fuzz(Prov::Claude);
 }
 
 #[test]
+// tq: allow no-assert asserts via exact_fuzz(), which panics through fail_exact() when run_history() finds a row that differs from the model
 fn codex_exact_vs_model() {
     exact_fuzz(Prov::Codex);
 }
@@ -2054,7 +2090,11 @@ fn run_large(prov: Prov, seed: u64) -> Result<(), String> {
         v.extend(rd(prov, 1, 9));
         v
     });
-    while fs::metadata(&r.env.transcript).map_err(|e| e.to_string())?.len() < target {
+    while fs::metadata(&r.env.transcript)
+        .map_err(|e| e.to_string())?
+        .len()
+        < target
+    {
         let mut batch = vec![];
         for _ in 0..1500 {
             match rng.below(1000) {
@@ -2099,7 +2139,9 @@ fn run_large(prov: Prov, seed: u64) -> Result<(), String> {
         return Err(format!(
             "liveness: after {LIVENESS_MAX} hooks with no new rows no claim reached band {top} \
              (history: {} bytes, final measurement {final_cur})",
-            fs::metadata(&r.env.transcript).map(|m| m.len()).unwrap_or(0)
+            fs::metadata(&r.env.transcript)
+                .map(|m| m.len())
+                .unwrap_or(0)
         ));
     }
     // A few more steps over the big file: growth, a new read, a compaction, a copy.
@@ -2126,14 +2168,16 @@ fn run_large(prov: Prov, seed: u64) -> Result<(), String> {
             _ => {}
         }
         for _ in 0..(1 + rng.below(3)) {
-            r.hook(hk(&mut rng)).map_err(|e| format!("step {step}: {e}"))?;
+            r.hook(hk(&mut rng))
+                .map_err(|e| format!("step {step}: {e}"))?;
         }
         r.quiet("sub-agent hook", "PostToolUse", true, true)
             .map_err(|e| format!("step {step}: {e}"))?;
     }
     // After a copy or a compaction, keep delivering hooks until the scan is done, then check.
     for i in 0..LIVENESS_MAX {
-        r.hook(hk(&mut rng)).map_err(|e| format!("settle hook {i}: {e}"))?;
+        r.hook(hk(&mut rng))
+            .map_err(|e| format!("settle hook {i}: {e}"))?;
     }
     r.invariants()
 }
@@ -2154,11 +2198,13 @@ fn large(prov: Prov) {
 }
 
 #[test]
+// tq: allow no-assert asserts via large(), which panics when run_large() reports an invariant or liveness failure
 fn claude_large_history_invariants_and_liveness() {
     large(Prov::Claude);
 }
 
 #[test]
+// tq: allow no-assert asserts via large(), which panics when run_large() reports an invariant or liveness failure
 fn codex_large_history_invariants_and_liveness() {
     large(Prov::Codex);
 }
