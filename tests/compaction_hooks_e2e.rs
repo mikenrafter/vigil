@@ -2445,3 +2445,37 @@ fn quiz_synthetic_usage_preserves_real_read_age() {
     rig.turn(300_000);
     assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
 }
+
+#[test]
+fn quiz_compact_waits_for_claims_lock_and_resets_epoch() {
+    // why: budget extension makes the once-only compaction survive another session holding the global lock.
+    // catches: use the prompt/tool single try for compact and keep old-epoch skill ages.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(10_000);
+    rig.skill("quiz-before-contended-compact");
+    quiz_prompt(&rig);
+    append(&rig.transcript, json!({"type":"user","isCompactSummary":true}));
+    let locks = hook_ledger_locks(&rig);
+    let started = Instant::now();
+    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+    assert!(started.elapsed() < Duration::from_millis(200), "prompt waited for the claims lock");
+    let payload = rig.event("SessionStart", Some("compact"));
+    let mut command = rig.command(SESSION);
+    command.args(["hook", "--provider", CLAUDE]);
+    let mut child = start(command, &payload.to_string());
+    std::thread::sleep(Duration::from_millis(300));
+    let was_waiting = child.try_wait().unwrap().is_none();
+    drop(locks);
+    let output = common::finish_within(child, Duration::from_secs(3));
+    successful_stdout(output, &payload);
+    assert!(was_waiting, "compact returned Busy instead of waiting for the claims lock");
+    rig.turn(110_000);
+    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["outcome"], "empty");
+    assert_ne!(rows[0]["epoch"], "0");
+    rig.skill("quiz-post-contended-compact");
+    rig.turn(220_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+}
