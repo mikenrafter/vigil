@@ -1512,6 +1512,50 @@ fn compact_summary_is_not_skill_evidence() {
 }
 
 #[test]
+fn oversized_skill_load_is_reread_without_incomplete_history() {
+    // why: a real skill body can exceed the transcript cache's 64 KiB line limit.
+    // catches: skip complete skill-load records over 64 KiB, losing their rereads.
+    let rig = HookRig::new(CLAUDE);
+    let skill = rig
+        .sandbox
+        .home()
+        .join(".claude/skills/large-fixture/SKILL.md");
+    write(&skill, "# Large skill reread witness\n");
+    append(
+        &rig.transcript,
+        json!({"type":"user","message":{"content":format!(
+            "Base directory for this skill: {}\n{}",
+            skill.parent().unwrap().display(), "x".repeat(70_000)
+        )}}),
+    );
+    let context = rig.compact();
+    assert!(context.contains(skill.to_str().unwrap()), "{context}");
+    assert!(
+        !context.contains("Vigil could not establish the full skill history"),
+        "{context}"
+    );
+}
+
+#[test]
+fn oversized_harness_record_does_not_mark_skill_history_incomplete() {
+    // why: large harness bookkeeping mentions tool names without losing skill evidence.
+    // catches: mark history incomplete for any needle-matching record over 64 KiB.
+    let rig = HookRig::new(CLAUDE);
+    let record = format!(
+        "{{\"type\":\"api-request-shape\",\"body\":\"SKILL.md Edit {}\"}}\n",
+        "x".repeat(70_000)
+    );
+    write(&rig.transcript, &record);
+    let skill = rig.skill("normal-fixture");
+    let context = rig.compact();
+    assert!(context.contains(skill.to_str().unwrap()), "{context}");
+    assert!(
+        !context.contains("Vigil could not establish the full skill history"),
+        "{context}"
+    );
+}
+
+#[test]
 fn bounded_hold_scan_reports_incompleteness() {
     // why: a bounded directory scan cannot infer that the owner has no holds.
     // catches: M-1920 treat a capped scan as complete.
