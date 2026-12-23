@@ -2481,7 +2481,10 @@ fn quiz_scanner_resets_epoch_without_a_successful_compact_hook() {
         let row = json!({"isCompactSummary":true,"isSidechain":mode == "sidechain",
             "type":"user","message":{"content":if mode == "oversized" {"x".repeat(3 * 1024 * 1024)} else {String::new()}}});
         if mode == "malformed" {
-            let mut transcript = OpenOptions::new().append(true).open(&rig.transcript).unwrap();
+            let mut transcript = OpenOptions::new()
+                .append(true)
+                .open(&rig.transcript)
+                .unwrap();
             writeln!(transcript, "{{\"isCompactSummary\":true}} garbage").unwrap();
         } else {
             append(&rig.transcript, row);

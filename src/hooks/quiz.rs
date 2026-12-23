@@ -328,5 +328,7 @@ fn compact_prefix(line: &[u8], truncated: bool) -> bool {
     };
     let mut parser = serde_json::Deserializer::from_slice(line);
     let parsed = serde::de::Deserializer::deserialize_map(&mut parser, ReadHeader(&mut header));
-    (parsed.is_ok() || truncated) && header.compact && !header.sidechain
+    let complete = parsed.is_ok() && parser.end().is_ok();
+    let prefix = truncated && parsed.is_err_and(|error| error.is_eof());
+    (complete || prefix) && header.compact && !header.sidechain
 }
