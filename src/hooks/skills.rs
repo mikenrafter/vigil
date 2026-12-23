@@ -1,6 +1,9 @@
 //! Claude's installed skill reads are kept across compaction. The transcript
 //! cursor and file baselines advance in the same transaction as notice claims.
-use super::{protocol::{Event, Payload}, transcript::{Batch, Cursor}};
+use super::{
+    protocol::{Event, Payload},
+    transcript::{Batch, Cursor},
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -140,8 +143,14 @@ impl History {
             self.limited = true;
         }
         for (_, line) in batch.lines() {
-            if [b"Base directory for this skill:".as_slice(), b"SKILL.md", b"Edit", b"Write"]
-                .iter().any(|needle| memchr::memmem::find(line, needle).is_some())
+            if [
+                b"Base directory for this skill:".as_slice(),
+                b"SKILL.md",
+                b"Edit",
+                b"Write",
+            ]
+            .iter()
+            .any(|needle| memchr::memmem::find(line, needle).is_some())
                 && let Ok(row) = serde_json::from_slice::<Value>(line)
             {
                 self.record(&row, cwd, dirs, edits);

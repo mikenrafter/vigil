@@ -45,9 +45,12 @@ impl Batch {
         let mut discarding = false;
         let mut rewound = false;
         if let Some(old) = old {
-            if old.path == path && old.device == stat.dev() && old.inode == stat.ino()
+            if old.path == path
+                && old.device == stat.dev()
+                && old.inode == stat.ino()
                 && old.offset <= stat.len()
-                && witnesses(&mut file, old.offset).as_ref() == Some(&(old.head.clone(), old.tail.clone()))
+                && witnesses(&mut file, old.offset).as_ref()
+                    == Some(&(old.head.clone(), old.tail.clone()))
             {
                 offset = old.offset;
                 discarding = old.discarding;
@@ -58,33 +61,56 @@ impl Batch {
         file.seek(SeekFrom::Start(offset))?;
         let mut bytes = Vec::new();
         (&mut file).take(SCAN_BYTES).read_to_end(&mut bytes)?;
-        let end = memchr::memchr_iter(b'\n', &bytes).take(SCAN_ROWS).last().map_or(0, |i| i + 1);
+        let end = memchr::memchr_iter(b'\n', &bytes)
+            .take(SCAN_ROWS)
+            .last()
+            .map_or(0, |i| i + 1);
         let start = if discarding && end > 0 {
             discarding = false;
             memchr::memchr(b'\n', &bytes).expect("end contains a newline") + 1
-        } else { 0 };
+        } else {
+            0
+        };
         let oversized = end == 0 && bytes.len() as u64 == SCAN_BYTES;
         let prefix = oversized && !discarding;
         let next = if oversized {
             discarding = true;
             offset + bytes.len() as u64
-        } else { offset + end as u64 };
+        } else {
+            offset + end as u64
+        };
         let (head, tail) = witnesses(&mut file, next)
             .ok_or_else(|| io::Error::other("could not witness transcript cursor"))?;
         Ok(Self {
-            cursor: Cursor { path: path.into(), device: stat.dev(), inode: stat.ino(), offset: next, head, tail, discarding },
-            rewound, caught_up: next == stat.len() && !discarding,
-            oversized, offset, bytes, start, end, prefix,
+            cursor: Cursor {
+                path: path.into(),
+                device: stat.dev(),
+                inode: stat.ino(),
+                offset: next,
+                head,
+                tail,
+                discarding,
+            },
+            rewound,
+            caught_up: next == stat.len() && !discarding,
+            oversized,
+            offset,
+            bytes,
+            start,
+            end,
+            prefix,
         })
     }
 
     pub(super) fn lines(&self) -> impl Iterator<Item = (u64, &[u8])> {
         let mut offset = self.offset + self.start as u64;
-        self.bytes[self.start..self.end].split_inclusive(|byte| *byte == b'\n').map(move |line| {
-            let start = offset;
-            offset += line.len() as u64;
-            (start, line)
-        })
+        self.bytes[self.start..self.end]
+            .split_inclusive(|byte| *byte == b'\n')
+            .map(move |line| {
+                let start = offset;
+                offset += line.len() as u64;
+                (start, line)
+            })
     }
 
     pub(super) fn prefix(&self) -> Option<&[u8]> {

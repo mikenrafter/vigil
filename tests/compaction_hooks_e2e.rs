@@ -2509,7 +2509,13 @@ fn quiz_synthetic_usage_preserves_real_read_age() {
 fn quiz_scanner_resets_epoch_without_a_successful_compact_hook() {
     // why: O1 replaces S3: launcher timeout or lock contention must not merge epochs.
     // catches: rely on SessionStart to reset the quiz, or ignore an oversized compact prefix.
-    for mode in ["absent", "busy", "codex-style-key-order-oversized", "sidechain", "malformed"] {
+    for mode in [
+        "absent",
+        "busy",
+        "codex-style-key-order-oversized",
+        "sidechain",
+        "malformed",
+    ] {
         let rig = HookRig::new(CLAUDE);
         rig.turn(10_000);
         let old = rig.skill("quiz-before-scanned-compact");
@@ -2536,7 +2542,9 @@ fn quiz_scanner_resets_epoch_without_a_successful_compact_hook() {
             drop(locks);
         }
         rig.turn(10_000);
-        for _ in 0..3 { quiz_prompt(&rig); }
+        for _ in 0..3 {
+            quiz_prompt(&rig);
+        }
         rig.turn(110_000);
         // Oversized records can need multiple hooks; no claim until the cursor catches up.
         for _ in 0..3 {
@@ -3613,7 +3621,7 @@ fn codex_quiz_scanner_resets_without_compact_hook_and_ignores_echoed_boundary() 
     // catches: reset on quoted compact text or require SessionStart(compact) to recognize a new scanner boundary.
     let rig = quiz_rig(CODEX);
     quiz_turn(&rig, 10_000);
-        quiz_prompt(&rig);
+    quiz_prompt(&rig);
     let old = quiz_skill(&rig, "before-echo");
     quiz_turn(&rig, 110_000);
     quiz_prompt(&rig);
@@ -3690,7 +3698,7 @@ fn codex_quiz_same_skill_basename_replaces_age_across_known_roots() {
     // catches: key reads by full provider-specific path and quiz an old copy after rereading its other installation.
     let rig = quiz_rig(CODEX);
     quiz_turn(&rig, 10_000);
-        quiz_prompt(&rig);
+    quiz_prompt(&rig);
     quiz_skill(&rig, "shared-identity");
     let alternate = rig
         .sandbox
@@ -3751,11 +3759,19 @@ fn quiz_upgraded_compacted_entry_catches_up_for_both_providers() {
         quiz_prompt(&rig);
         let path = rig.sandbox.state_root().join("hook-claims.json");
         let mut ledger: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        ledger[format!("{provider}:{SESSION}")].as_object_mut().unwrap().remove("quiz");
+        ledger[format!("{provider}:{SESSION}")]
+            .as_object_mut()
+            .unwrap()
+            .remove("quiz");
         write(&path, &ledger.to_string());
-        append(&rig.transcript, if provider == CODEX {
-            json!({"type":"compacted","message":"summary"})
-        } else { json!({"type":"user","isCompactSummary":true}) });
+        append(
+            &rig.transcript,
+            if provider == CODEX {
+                json!({"type":"compacted","message":"summary"})
+            } else {
+                json!({"type":"user","isCompactSummary":true})
+            },
+        );
         quiz_turn(&rig, 10_000);
         quiz_skill(&rig, "upgrade-compact");
         quiz_turn(&rig, 300_000);
@@ -3777,7 +3793,10 @@ fn codex_quiz_two_compacts_rewind_keeps_claimed_band() {
     // catches: rewind Codex to zero and reset the claimed band at both compact rows.
     let rig = quiz_rig(CODEX);
     for index in 0..2 {
-        append(&rig.transcript, json!({"type":"compacted","message":format!("summary-{index}")}));
+        append(
+            &rig.transcript,
+            json!({"type":"compacted","message":format!("summary-{index}")}),
+        );
         quiz_turn(&rig, 10_000);
         quiz_skill(&rig, "rewind-epoch");
         quiz_prompt(&rig);
@@ -3786,7 +3805,10 @@ fn codex_quiz_two_compacts_rewind_keeps_claimed_band() {
     assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
     let before = quiz_claims(&rig);
     let mut bytes = fs::read(&rig.transcript).unwrap();
-    let position = bytes.windows(b"codex_vscode".len()).position(|part| part == b"codex_vscode").unwrap();
+    let position = bytes
+        .windows(b"codex_vscode".len())
+        .position(|part| part == b"codex_vscode")
+        .unwrap();
     assert!(position < 512);
     bytes[position] = b'C';
     fs::write(&rig.transcript, bytes).unwrap();

@@ -52,7 +52,8 @@ struct ReadRecord {
 impl Quiz {
     fn remove_oldest_read(&mut self) {
         let oldest = self
-            .view.reads
+            .view
+            .reads
             .iter()
             .min_by_key(|(path, read)| (read.at, *path))
             .map(|(path, _)| path.clone());
@@ -64,12 +65,16 @@ impl Quiz {
 
     fn restart(&mut self, boundary: RestartRecord) {
         if self.epoch.boundary.as_ref().is_some_and(|old| {
-            old.device == boundary.device && old.inode == boundary.inode
+            old.device == boundary.device
+                && old.inode == boundary.inode
                 && boundary.offset <= old.offset
         }) {
             return;
         }
-        self.epoch = Epoch { boundary: Some(boundary), band: 0 };
+        self.epoch = Epoch {
+            boundary: Some(boundary),
+            band: 0,
+        };
         self.rewind();
     }
 
@@ -114,86 +119,103 @@ impl Quiz {
                 self.session.observe(&row);
             }
         }
-        let fallback = self.epoch.boundary.as_ref()
-            .filter(|record| record.device == stat.dev() && record.inode == stat.ino() && record.offset <= stat.len())
+        let fallback = self
+            .epoch
+            .boundary
+            .as_ref()
+            .filter(|record| {
+                record.device == stat.dev()
+                    && record.inode == stat.ino()
+                    && record.offset <= stat.len()
+            })
             .map_or(0, |record| record.offset);
         let batch = Batch::read(path, self.cursor.as_ref(), fallback)?;
         if batch.rewound {
             self.rewind();
         }
         for (row_offset, line) in batch.lines() {
-                if compact_prefix(line, false, provider) {
-                    self.restart(RestartRecord {
-                        device: stat.dev(),
-                        inode: stat.ino(),
-                        offset: row_offset,
-                    });
-                    continue;
-                }
-                // Skip building a JSON tree for unrelated rows; malformed rows still break usage
-                // [quiz_prefilter_preserves_unknown_after_malformed_non_candidate_row].
-                if ![
-                    b"\"usage\"".as_slice(),
-                    b"SKILL.md",
-                    b"Base directory for this skill:",
-                    b"token_count",
-                    b"session_meta",
-                    b"custom_tool_call",
-                ]
-                .iter()
-                .any(|needle| memchr::memmem::find(line, needle).is_some())
-                {
-                    if serde_json::from_slice::<&serde_json::value::RawValue>(line).is_err() {
-                        self.view.tokens = None;
-                        self.view.codex.invalidate_usage();
-                    }
-                    continue;
-                }
-                let Ok(row) = serde_json::from_slice::<Value>(line) else {
+            if compact_prefix(line, false, provider) {
+                self.restart(RestartRecord {
+                    device: stat.dev(),
+                    inode: stat.ino(),
+                    offset: row_offset,
+                });
+                continue;
+            }
+            // Skip building a JSON tree for unrelated rows; malformed rows still break usage
+            // [quiz_prefilter_preserves_unknown_after_malformed_non_candidate_row].
+            if ![
+                b"\"usage\"".as_slice(),
+                b"SKILL.md",
+                b"Base directory for this skill:",
+                b"token_count",
+                b"session_meta",
+                b"custom_tool_call",
+            ]
+            .iter()
+            .any(|needle| memchr::memmem::find(line, needle).is_some())
+            {
+                if serde_json::from_slice::<&serde_json::value::RawValue>(line).is_err() {
                     self.view.tokens = None;
                     self.view.codex.invalidate_usage();
-                    continue;
-                };
-                if provider == Provider::Codex {
-                    if super::codex_quiz::is_usage(&row) {
-                        self.view.tokens = super::codex_quiz::usage_tokens(&row);
-                    }
-                    for (path, at, tokens) in self.view.codex.row(&row, &self.session, row_offset, cwd, dirs) {
-                        let identity = path.file_name();
-                        if self
-                            .view.reads
-                            .iter()
-                            .any(|(known, read)| known.file_name() == identity && read.at > at)
-                        {
-                            continue;
-                        }
-                        self.view.reads.retain(|known, _| known.file_name() != identity);
-                        if self.view.reads.len() == MAX_READS {
-                            self.remove_oldest_read();
-                        }
-                        self.view.reads.insert(path, ReadRecord { at, tokens });
-                    }
-                    continue;
                 }
-                if row["isSidechain"] == true
-                    || row["isCompactSummary"] == true
-                    || row["message"]["model"] == "<synthetic>"
+                continue;
+            }
+            let Ok(row) = serde_json::from_slice::<Value>(line) else {
+                self.view.tokens = None;
+                self.view.codex.invalidate_usage();
+                continue;
+            };
+            if provider == Provider::Codex {
+                if super::codex_quiz::is_usage(&row) {
+                    self.view.tokens = super::codex_quiz::usage_tokens(&row);
+                }
+                for (path, at, tokens) in
+                    self.view
+                        .codex
+                        .row(&row, &self.session, row_offset, cwd, dirs)
                 {
-                    continue;
-                }
-                if row["type"] == "assistant" && row["message"].get("usage").is_some() {
-                    self.view.tokens = usage_tokens(&row["message"]["usage"]);
-                }
-                let tokens = self.view.tokens;
-                skills::read_paths(&row, cwd, dirs, &mut BTreeSet::new(), |path, at| {
-                    if self.view.reads.len() == MAX_READS && !self.view.reads.contains_key(&path) {
+                    let identity = path.file_name();
+                    if self
+                        .view
+                        .reads
+                        .iter()
+                        .any(|(known, read)| known.file_name() == identity && read.at > at)
+                    {
+                        continue;
+                    }
+                    self.view
+                        .reads
+                        .retain(|known, _| known.file_name() != identity);
+                    if self.view.reads.len() == MAX_READS {
                         self.remove_oldest_read();
                     }
                     self.view.reads.insert(path, ReadRecord { at, tokens });
-                });
+                }
+                continue;
+            }
+            if row["isSidechain"] == true
+                || row["isCompactSummary"] == true
+                || row["message"]["model"] == "<synthetic>"
+            {
+                continue;
+            }
+            if row["type"] == "assistant" && row["message"].get("usage").is_some() {
+                self.view.tokens = usage_tokens(&row["message"]["usage"]);
+            }
+            let tokens = self.view.tokens;
+            skills::read_paths(&row, cwd, dirs, &mut BTreeSet::new(), |path, at| {
+                if self.view.reads.len() == MAX_READS && !self.view.reads.contains_key(&path) {
+                    self.remove_oldest_read();
+                }
+                self.view.reads.insert(path, ReadRecord { at, tokens });
+            });
         }
         if batch.oversized {
-            if batch.prefix().is_some_and(|bytes| compact_prefix(bytes, true, provider)) {
+            if batch
+                .prefix()
+                .is_some_and(|bytes| compact_prefix(bytes, true, provider))
+            {
                 self.restart(RestartRecord {
                     device: batch.cursor.device,
                     inode: batch.cursor.inode,
@@ -232,7 +254,8 @@ impl Quiz {
             return Ok(None);
         }
         let eligible: Vec<_> = self
-            .view.reads
+            .view
+            .reads
             .iter()
             .filter_map(|(path, read)| {
                 let count = read.tokens?;
@@ -240,7 +263,10 @@ impl Quiz {
                     .then(|| json!({"skill_dir": path, "read_tokens": count}))
             })
             .collect();
-        let catchup = !self.view.last_caught_up.is_some_and(|earlier| earlier < band);
+        let catchup = !self
+            .view
+            .last_caught_up
+            .is_some_and(|earlier| earlier < band);
         let id = if catchup || eligible.is_empty() {
             None
         } else {
