@@ -1642,7 +1642,7 @@ fn quiz_fork_scrubs_session_channels_and_logs_only_environment_names() {
         assert_eq!(entries.get("CLAUDE_CODE_OAUTH_TOKEN"), Some(&kept_secret));
         assert_eq!(entries.get("CODEX_PROBE_KEEP"), Some(&"fixture-codex"));
         assert_eq!(entries.get("ANTHROPIC_PROBE_KEEP"), Some(&"fixture-anthropic"));
-        let expected_names: Vec<_> = entries.keys().copied().filter(|name| ["CLAUDE", "CODEX", "T3", "ANTHROPIC"].iter().any(|prefix| name.starts_with(prefix))).collect();
+        let expected_names: Vec<_> = entries.keys().copied().filter(|name| ["CLAUDE", "CODEX", "T3", "ANTHROPIC"].iter().any(|prefix| name.starts_with(*prefix))).collect();
         let log_path = sandbox.state_root().join(format!("quiz-runs/{ID}.log"));
         let log = fs::read_to_string(&log_path).unwrap();
         assert_eq!(log.lines().filter(|line| line.starts_with("env-names:")).collect::<Vec<_>>(), [format!("env-names: {}", expected_names.join(" "))]);
