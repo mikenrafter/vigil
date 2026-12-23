@@ -5,6 +5,7 @@ mod launch;
 mod protocol;
 mod quiz;
 mod skills;
+mod transcript;
 mod workq;
 
 pub use launch::{Slot, launch};

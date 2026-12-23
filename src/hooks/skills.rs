@@ -1,6 +1,6 @@
 //! Claude's installed skill reads are kept across compaction. The transcript
 //! cursor and file baselines advance in the same transaction as notice claims.
-use super::protocol::{Event, Payload};
+use super::{protocol::{Event, Payload}, transcript::{Batch, Cursor}};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -28,17 +28,6 @@ pub(super) struct History {
     loaded: BTreeMap<PathBuf, i64>,
     baselines: BTreeMap<PathBuf, BTreeMap<PathBuf, Revision>>,
     limited: bool,
-}
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-struct Cursor {
-    path: PathBuf,
-    device: u64,
-    inode: u64,
-    offset: u64,
-    head: String,
-    tail: String,
-    discarding: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -146,84 +135,20 @@ impl History {
         dirs: &Directories,
         edits: &mut BTreeSet<PathBuf>,
     ) -> Option<bool> {
-        let mut file = open_regular(path).ok()?;
-        let stat = file.metadata().ok()?;
-        let mut offset = 0;
-        let mut discarding = false;
-        if let Some(old) = &self.cursor {
-            let same = old.path == path
-                && old.device == stat.dev()
-                && old.inode == stat.ino()
-                && old.offset <= stat.len()
-                && witnesses(&mut file, old.offset)? == (old.head.clone(), old.tail.clone());
-            if same {
-                offset = old.offset;
-                discarding = old.discarding;
-            } else {
-                // Keep prior observed skill paths for rereads. Only new
-                // transcript records can advance the cursor after a rewrite.
-                self.limited = true;
-            }
-        }
-        file.seek(SeekFrom::Start(offset)).ok()?;
-        let mut bytes = Vec::new();
-        (&mut file).take(SCAN_BYTES).read_to_end(&mut bytes).ok()?;
-        let end = memchr::memchr_iter(b'\n', &bytes)
-            .take(SCAN_ROWS)
-            .last()
-            .map_or(0, |i| i + 1);
-        if end > 0 {
-            let complete = &bytes[..end];
-            let mut scanned_end = if discarding {
-                discarding = false;
-                memchr::memchr(b'\n', complete)? + 1
-            } else {
-                0
-            };
-            let mut matches = Vec::new();
-            for needle in [
-                b"Base directory for this skill:".as_slice(),
-                b"SKILL.md",
-                b"Edit",
-                b"Write",
-            ] {
-                matches.extend(memchr::memmem::find_iter(complete, needle));
-            }
-            matches.sort_unstable();
-            for hit in matches {
-                if hit < scanned_end {
-                    continue;
-                }
-                let start = memchr::memrchr(b'\n', &complete[scanned_end..hit])
-                    .map_or(scanned_end, |i| scanned_end + i + 1);
-                let finish = hit + memchr::memchr(b'\n', &complete[hit..])?;
-                scanned_end = finish + 1;
-                let line = &complete[start..finish];
-                // Complete records here are bounded by SCAN_BYTES; longer records take the discard path.
-                if let Ok(row) = serde_json::from_slice::<Value>(line) {
-                    self.record(&row, cwd, dirs, edits);
-                }
-            }
-        }
-        if end == 0 && bytes.len() as u64 == SCAN_BYTES {
-            // Advance across an oversized record without parsing a fragment.
-            offset += SCAN_BYTES;
-            discarding = true;
+        let batch = Batch::read(path, self.cursor.as_ref(), 0).ok()?;
+        if batch.rewound || batch.oversized {
             self.limited = true;
-        } else {
-            offset += end as u64;
         }
-        let (head, tail) = witnesses(&mut file, offset)?;
-        self.cursor = Some(Cursor {
-            path: path.into(),
-            device: stat.dev(),
-            inode: stat.ino(),
-            offset,
-            head,
-            tail,
-            discarding,
-        });
-        Some(offset == stat.len())
+        for (_, line) in batch.lines() {
+            if [b"Base directory for this skill:".as_slice(), b"SKILL.md", b"Edit", b"Write"]
+                .iter().any(|needle| memchr::memmem::find(line, needle).is_some())
+                && let Ok(row) = serde_json::from_slice::<Value>(line)
+            {
+                self.record(&row, cwd, dirs, edits);
+            }
+        }
+        self.cursor = Some(batch.cursor);
+        Some(batch.caught_up)
     }
 
     fn record(

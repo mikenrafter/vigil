@@ -1,6 +1,7 @@
 use super::{
     protocol::{Provider, RestartRecord},
-    skills::{self, Directories, SCAN_BYTES, SCAN_ROWS},
+    skills::{self, Directories, SCAN_BYTES},
+    transcript::{Batch, Cursor},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,16 +41,6 @@ struct View {
     codex: super::codex_quiz::Observations,
     caught_up: bool,
     last_caught_up: Option<u64>,
-}
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-struct Cursor {
-    path: PathBuf,
-    device: u64,
-    inode: u64,
-    offset: u64,
-    witnesses: (String, String),
-    discarding: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -123,46 +114,14 @@ impl Quiz {
                 self.session.observe(&row);
             }
         }
-        let mut offset = self
-            .epoch.boundary
-            .as_ref()
+        let fallback = self.epoch.boundary.as_ref()
             .filter(|record| record.device == stat.dev() && record.inode == stat.ino() && record.offset <= stat.len())
             .map_or(0, |record| record.offset);
-        let mut discarding = false;
-        if let Some(cursor) = &self.cursor {
-            if cursor.path == path
-                && cursor.device == stat.dev()
-                && cursor.inode == stat.ino()
-                && cursor.offset <= stat.len()
-                && skills::witnesses(&mut file, cursor.offset).as_ref() == Some(&cursor.witnesses)
-            {
-                offset = cursor.offset;
-                discarding = cursor.discarding;
-            } else {
-                self.rewind();
-            }
+        let batch = Batch::read(path, self.cursor.as_ref(), fallback)?;
+        if batch.rewound {
+            self.rewind();
         }
-        file.seek(SeekFrom::Start(offset))?;
-        let mut bytes = Vec::new();
-        (&mut file).take(SCAN_BYTES).read_to_end(&mut bytes)?;
-        let end = memchr::memrchr(b'\n', &bytes).map_or(0, |index| index + 1);
-        let mut start = 0;
-        if discarding {
-            if let Some(newline) = memchr::memchr(b'\n', &bytes) {
-                start = newline + 1;
-                discarding = false;
-            } else {
-                offset += bytes.len() as u64;
-            }
-        }
-        if !discarding {
-            let mut consumed = start;
-            for line in bytes[start..end]
-                .split_inclusive(|byte| *byte == b'\n')
-                .take(SCAN_ROWS - usize::from(start != 0))
-            {
-                let row_offset = offset + consumed as u64;
-                consumed += line.len();
+        for (row_offset, line) in batch.lines() {
                 if compact_prefix(line, false, provider) {
                     self.restart(RestartRecord {
                         device: stat.dev(),
@@ -232,34 +191,20 @@ impl Quiz {
                     }
                     self.view.reads.insert(path, ReadRecord { at, tokens });
                 });
-            }
-            if end == 0 && bytes.len() as u64 == SCAN_BYTES {
-                if compact_prefix(&bytes, true, provider) {
-                    self.restart(RestartRecord {
-                        device: stat.dev(),
-                        inode: stat.ino(),
-                        offset,
-                    });
-                }
-                self.view.tokens = None;
-                self.view.codex.invalidate_usage();
-                offset += bytes.len() as u64;
-                discarding = true;
-            } else {
-                offset += consumed as u64;
-            }
         }
-        self.view.caught_up = offset == stat.len() && !discarding;
-        let witnesses = skills::witnesses(&mut file, offset)
-            .ok_or_else(|| io::Error::other("could not witness transcript cursor"))?;
-        self.cursor = Some(Cursor {
-            path: path.into(),
-            device: stat.dev(),
-            inode: stat.ino(),
-            offset,
-            witnesses,
-            discarding,
-        });
+        if batch.oversized {
+            if batch.prefix().is_some_and(|bytes| compact_prefix(bytes, true, provider)) {
+                self.restart(RestartRecord {
+                    device: batch.cursor.device,
+                    inode: batch.cursor.inode,
+                    offset: batch.offset,
+                });
+            }
+            self.view.tokens = None;
+            self.view.codex.invalidate_usage();
+        }
+        self.view.caught_up = batch.caught_up;
+        self.cursor = Some(batch.cursor);
         Ok(())
     }
 
