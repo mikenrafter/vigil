@@ -4097,7 +4097,7 @@ fn quiz_fork_hook(rig: &HookRig, payload: &Value) -> String {
 
 #[test]
 fn quiz_fork_hooks_preserve_other_output_without_observing_or_claiming_quizzes() {
-    // why: Behaviour 6; every supported hook in a quiz fork must preserve ordinary advice and leave quiz state alone.
+    // why: Amendment 2 S8 suppresses advice and notices in forks while quiz state remains unchanged.
     // proves: CLAIM(quiz-fork-hook-isolation)
     // catches: suppress the whole hook, skip only quiz instruction delivery, or continue advancing the quiz cursor.
     // reaches: when a real eligible crossing is observed in a fork, a matching ordinary session still triggers.
@@ -4126,10 +4126,21 @@ fn quiz_fork_hooks_preserve_other_output_without_observing_or_claiming_quizzes()
             let saved = fs::read(&ledger_path).unwrap();
             let before: Value = serde_json::from_slice(&saved).unwrap();
             let key = format!("{provider}:{SESSION}");
+            let low_transcript = fs::read(&rig.transcript).unwrap();
             quiz_turn(&rig, 210_000);
+            let high_transcript = fs::read(&rig.transcript).unwrap();
             let payload = rig.event(event, (event == "SessionStart").then_some("compact"));
             let ordinary = rig.hook(&payload);
             let ordinary_rows = quiz_claims(&rig);
+            let expected = if matches!(event, "UserPromptSubmit" | "PostToolUse") {
+                fs::write(&ledger_path, &saved).unwrap();
+                fs::write(&rig.transcript, &low_transcript).unwrap();
+                let non_advice = rig.hook(&payload);
+                fs::write(&rig.transcript, &high_transcript).unwrap();
+                non_advice
+            } else {
+                ordinary
+            };
             fs::write(&ledger_path, &saved).unwrap();
             let log_path = rig.sandbox.state_root().join("quiz-claims.jsonl");
             fs::write(&log_path, "").unwrap();
@@ -4144,7 +4155,7 @@ fn quiz_fork_hooks_preserve_other_output_without_observing_or_claiming_quizzes()
                 Vec::<Value>::new(),
                 "{provider}/{event}: no quiz log rows"
             );
-            let mut expected: Value = serde_json::from_str(&ordinary).unwrap();
+            let expected: Value = serde_json::from_str(&expected).unwrap();
             let forked: Value = serde_json::from_str(&forked).unwrap();
             if matches!(event, "UserPromptSubmit" | "PostToolUse") {
                 assert_eq!(
@@ -4152,22 +4163,10 @@ fn quiz_fork_hooks_preserve_other_output_without_observing_or_claiming_quizzes()
                     "triggered",
                     "positive control"
                 );
-                let context = expected["hookSpecificOutput"]["additionalContext"]
-                    .as_str()
-                    .unwrap();
-                let cleaned = context
-                    .lines()
-                    .filter(|line| !line.starts_with("Call mcp__vigil__quiz with quiz_id "))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                expected["hookSpecificOutput"]["additionalContext"] = json!(cleaned);
-                if expected["hookSpecificOutput"]["additionalContext"] == "" {
-                    expected = json!({});
-                }
             }
             assert_eq!(
                 forked, expected,
-                "{provider}/{event}: all other hook output preserved"
+                "{provider}/{event}: advice and quiz suppressed; other output preserved"
             );
         }
     }
@@ -4232,5 +4231,53 @@ fn quiz_results_never_correct_or_disclose_grades_to_main_hooks() {
                 "main hooks leave results intact"
             );
         }
+    }
+}
+
+#[test]
+fn quiz_fresh_fork_copied_transcript_creates_no_quiz_state_or_advice() {
+    // why: budget extension for Amendment 2 S8; --fork-session creates a new identity carrying a copied transcript.
+    // proves: CLAIM(quiz-fresh-fork-isolation)
+    // catches: suppress only an existing parent's quiz key or leak context advice in a newly copied fork.
+    // reaches: when a fork has a new id and copied high-context history, neither identity acquires quiz effects.
+    for provider in [CODEX, CLAUDE] {
+        let rig = HookRig::new(provider);
+        if provider == CODEX {
+            codex_meta(&rig, json!("vscode"), "main", "t3");
+        }
+        quiz_turn(&rig, 10_000);
+        quiz_prompt(&rig);
+        let ledger_path = rig.sandbox.state_root().join("hook-claims.json");
+        let before: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+        quiz_turn(&rig, 900_000);
+        let copied = rig.sandbox.input("fork-copy.jsonl");
+        fs::copy(&rig.transcript, &copied).unwrap();
+        let mut payload = rig.event("PostToolUse", None);
+        payload["session_id"] = json!(FOREIGN);
+        payload["transcript_path"] = json!(copied);
+        let ordinary = rig.hook(&payload);
+        assert_ne!(
+            ordinary, "{}",
+            "positive control: ordinary high-context copy emits advice"
+        );
+        fs::write(&ledger_path, before.to_string()).unwrap();
+        fs::write(rig.sandbox.state_root().join("quiz-claims.jsonl"), "").unwrap();
+        assert_eq!(
+            quiz_fork_hook(&rig, &payload),
+            "{}",
+            "fresh fork receives no advice or quiz instruction"
+        );
+        let after: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+        let parent = format!("{provider}:{SESSION}");
+        let fork = format!("{provider}:{FOREIGN}");
+        assert_eq!(after[&parent]["quiz"], before[&parent]["quiz"]);
+        assert!(
+            after
+                .get(&fork)
+                .and_then(|entry| entry.get("quiz"))
+                .is_none_or(Value::is_null),
+            "fresh fork must not create ledger quiz state"
+        );
+        assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
     }
 }

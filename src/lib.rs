@@ -113,3 +113,5 @@ mod quiet_overdue_tests;
 
 #[cfg(test)]
 mod pipeline_tests;
+
+pub mod quiz;

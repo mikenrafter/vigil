@@ -4,15 +4,16 @@ mod common;
 use common::{Sandbox, finish_within, output_within};
 use rmcp::{ServiceExt, model::CallToolRequestParams, transport::TokioChildProcess};
 use serde_json::{Value, json};
+use std::os::unix::process::CommandExt;
 use std::{
-    fs,
+    fs::{self, File},
     io::Write,
     path::Path,
     process::{Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
-use vigil::testing::{ScriptedJudge, default_config, write_script};
+use vigil::testing::{ScriptedJudge, blocked_flock_waiters, default_config, write_script};
 
 const ID: &str = "0123456789abcdef0123456789abcdef";
 const THREAD: &str = "00000000-0000-4000-8000-000000000042";
@@ -47,28 +48,65 @@ fn claim(provider: &str) -> Value {
                            {"skill_dir":"/fixture/a-first","read_tokens":17345}]})
 }
 
+fn encode_project(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+fn recorded_transcript(sandbox: &Sandbox) -> std::path::PathBuf {
+    let ledger: Value = serde_json::from_str(
+        &fs::read_to_string(sandbox.state_root().join("hook-claims.json")).unwrap(),
+    )
+    .unwrap();
+    ledger.as_object().unwrap().values().next().unwrap()["quiz"]["cursor"]["path"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
 fn fixture(provider: &str) -> Sandbox {
     let sandbox = Sandbox::new();
-    let transcript = sandbox.input("session.jsonl");
+    for name in ["first-cwd", "last-cwd", "meta-cwd", "hook-cwd"] {
+        fs::create_dir_all(sandbox.input(name)).unwrap();
+    }
+    let transcript = if provider == "claude" {
+        sandbox
+            .home()
+            .join(".claude/projects")
+            .join(encode_project(&sandbox.cwd2()))
+            .join(format!("{THREAD}.jsonl"))
+    } else {
+        sandbox.input("session.jsonl")
+    };
     let entries = if provider == "claude" {
         vec![
-            json!({"type":"assistant","cwd":sandbox.cwd2(),"message":{"role":"assistant",
-            "model":"old-model","usage":{"input_tokens":1000},"content":[]}}),
-            json!({"type":"assistant","cwd":sandbox.cwd2(),"message":{"role":"assistant",
-            "model":"fixture-latest-model","usage":{"input_tokens":5000},"content":[]}}),
-            json!({"type":"user","cwd":sandbox.cwd2(),"message":{"content":"fixture"}}),
+            json!({"type":"assistant","cwd":sandbox.input("first-cwd"),"message":{"role":"assistant","model":"old-model","usage":{"input_tokens":1000},"content":[]}}),
+            json!({"type":"assistant","cwd":sandbox.cwd2(),"message":{"role":"assistant","model":"fixture-latest-model","usage":{"input_tokens":5000},"content":[]}}),
+            json!({"type":"user","cwd":sandbox.input("last-cwd"),"message":{"content":"fixture"}}),
+            json!({"type":"assistant","isSidechain":true,"cwd":sandbox.input("last-cwd"),"message":{"role":"assistant","model":"sidechain-decoy","content":[]}}),
+            json!({"type":"assistant","cwd":sandbox.input("last-cwd"),"message":{"role":"assistant","model":"<synthetic>","content":[]}}),
         ]
     } else {
+        write(
+            &sandbox.home().join(".codex/config.toml"),
+            r#"model = "configured-decoy"
+[mcp_servers.zulu]
+command = "false"
+[mcp_servers.alpha]
+command = "false"
+"#,
+        );
         vec![
-            json!({"type":"session_meta","payload":{"id":THREAD,"cwd":sandbox.cwd2(),
-            "source":"vscode","originator":"t3"}}),
-            json!({"type":"event_msg","payload":{"type":"token_count","info":{
-                "last_token_usage":{"input_tokens":5000}}}}),
+            json!({"type":"session_meta","payload":{"id":THREAD,"cwd":sandbox.input("meta-cwd"),"source":"vscode","originator":"t3"}}),
+            json!({"type":"turn_context","payload":{"cwd":sandbox.input("last-cwd"),"model":"old-codex-model","effort":"low"}}),
+            json!({"type":"turn_context","payload":{"cwd":sandbox.input("last-cwd"),"model":"fixture-codex-last","effort":"high"}}),
+            json!({"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":5000}}}}),
         ]
     };
     save_rows(&transcript, &entries);
-    let payload = json!({"session_id":THREAD,"transcript_path":transcript,"cwd":sandbox.cwd2(),
-        "hook_event_name":"UserPromptSubmit"});
+    let payload = json!({"session_id":THREAD,"transcript_path":transcript,"cwd":sandbox.input("hook-cwd"),"hook_event_name":"UserPromptSubmit"});
     let mut command = sandbox.command();
     command
         .args([
@@ -95,6 +133,12 @@ fn fixture(provider: &str) -> Sandbox {
         output.status.success(),
         "record real hook session: {output:?}"
     );
+    if provider == "codex" {
+        let path = sandbox.state_root().join("hook-claims.json");
+        let mut ledger: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        ledger[format!("codex:{THREAD}")]["quiz"]["session"]["cwd"] = json!(sandbox.cwd2());
+        write(&path, &ledger.to_string());
+    }
     save_rows(
         &sandbox.state_root().join("quiz-claims.jsonl"),
         &[claim(provider)],
@@ -103,19 +147,38 @@ fn fixture(provider: &str) -> Sandbox {
 }
 
 fn install_stub(sandbox: &Sandbox, mode: &str) {
+    let bin = sandbox.input("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let readlink = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("readlink"))
+        .find(|path| path.is_file())
+        .expect("host readlink");
+    std::os::unix::fs::symlink(readlink, bin.join("readlink")).unwrap();
     let script = r#"
 printf '%s\0' "$@" > "$QUIZ_CAPTURE/argv"
 printf '%s\n' "$VIGIL_QUIZ_FORK" > "$QUIZ_CAPTURE/fork-env"
 pwd > "$QUIZ_CAPTURE/cwd"
 printf 'launch\n' >> "$QUIZ_CAPTURE/launches"
 ps -o pid=,pgid=,sid= -p $$ > "$QUIZ_CAPTURE/process"
+ps -o pid=,pgid=,sid= -p "$PPID" > "$QUIZ_CAPTURE/runner-process"
+for fd in 0 1 2; do
+    readlink "/proc/$$/fd/$fd" > "$QUIZ_CAPTURE/provider-fd$fd"
+    readlink "/proc/$PPID/fd/$fd" > "$QUIZ_CAPTURE/runner-fd$fd"
+done
+env > "$QUIZ_CAPTURE/environment"
 cat "$QUIZ_RESULTS" > "$QUIZ_CAPTURE/before"
+printf 'captured\n' > "$QUIZ_CAPTURE/ready"
 if read -r line; then printf 'input\n' > "$QUIZ_CAPTURE/stdin"; else printf 'stdin-eof\n' > "$QUIZ_CAPTURE/stdin"; fi
 printf 'fork-stderr\n' >&2
 case "$QUIZ_MODE" in
  gate) while ! test -e "$QUIZ_CAPTURE/release"; do sleep 0.05; done; cat "$QUIZ_CAPTURE/canned" ;;
- hang) (sleep 3; printf 'escaped\n' > "$QUIZ_CAPTURE/escaped") &
-       printf '%s\n' "$!" > "$QUIZ_CAPTURE/descendant"; sleep 30 ;;
+ hang) (trap '' TERM
+       trap 'printf "term-descendant\n" >> "$QUIZ_CAPTURE/descendant-terms"' USR1
+       printf 'ready\n' > "$QUIZ_CAPTURE/descendant-ready"
+       while :; do sleep 0.05; done) &
+       printf '%s\n' "$!" > "$QUIZ_CAPTURE/descendant"
+       trap 'date +%s%N > "$QUIZ_CAPTURE/term-at"' TERM
+       while :; do sleep 0.05; done ;;
  invalid) cat "$QUIZ_CAPTURE/canned" ;;
  garbage) printf 'not a fenced quiz result\n' ;;
  nonzero) cat "$QUIZ_CAPTURE/canned"; exit 23 ;;
@@ -136,6 +199,17 @@ esac
 
 fn command(sandbox: &Sandbox) -> Command {
     let mut command = sandbox.command();
+    for name in IDENTITY_ENV {
+        command.env(name, format!("parent-{name}"));
+    }
+    command.env("QUIZ_KEEP", "keep-me").env(
+        "PATH",
+        format!(
+            "{}:{}",
+            sandbox.input("bin").display(),
+            common::sandbox_path()
+        ),
+    );
     command
         .env("VIGIL_QUIZ_CLAUDE", sandbox.input("provider-stub"))
         .env("VIGIL_QUIZ_CODEX", sandbox.input("provider-stub"))
@@ -162,7 +236,7 @@ fn command(sandbox: &Sandbox) -> Command {
 fn run(sandbox: &Sandbox) -> std::process::Output {
     let mut command = command(sandbox);
     command.args(["quiz", "run", ID]);
-    output_within(command, Duration::from_secs(8))
+    output_within(command, Duration::from_secs(12))
 }
 
 fn terminal(sandbox: &Sandbox) -> Value {
@@ -257,12 +331,60 @@ async fn quiz_tool_in_process_uses_latest_claim_and_durable_started_state() {
     }
 }
 
-async fn connect(sandbox: &Sandbox) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
-    let mut spawn = tokio::process::Command::from(command(sandbox));
-    spawn.arg("mcp");
-    ().serve(TokioChildProcess::new(spawn).unwrap())
-        .await
-        .unwrap()
+type Client = rmcp::service::RunningService<rmcp::RoleClient, ()>;
+
+async fn connect_command(mut command: Command) -> (Client, u32) {
+    command.arg("mcp").process_group(0);
+    let transport = TokioChildProcess::new(tokio::process::Command::from(command)).unwrap();
+    let pid = transport.id().unwrap();
+    (().serve(transport).await.unwrap(), pid)
+}
+
+async fn connect(sandbox: &Sandbox) -> Client {
+    connect_command(command(sandbox)).await.0
+}
+
+fn process_ids(pid: u32) -> Vec<u32> {
+    String::from_utf8(
+        Command::new("ps")
+            .args(["-o", "pid=,pgid=,sid=", "-p", &pid.to_string()])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .split_whitespace()
+    .map(|n| n.parse().unwrap())
+    .collect()
+}
+
+async fn wait_for_lock(path: &Path, pids: &[u32]) {
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        let waiters = blocked_flock_waiters(path);
+        if pids.iter().all(|pid| waiters.contains(pid)) {
+            return;
+        }
+        assert!(
+            Instant::now() < until,
+            "W4: both owners must block on {}: expected {pids:?}, saw {waiters:?}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+fn results_lock(sandbox: &Sandbox) -> (File, std::path::PathBuf) {
+    let path = sandbox.state_root().join("quiz-results.jsonl.lock");
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    lock.lock().unwrap();
+    (lock, path)
 }
 
 async fn wait_for(path: &Path) {
@@ -275,19 +397,34 @@ async fn wait_for(path: &Path) {
 
 #[tokio::test]
 async fn quiz_tool_two_servers_launch_once_detached_and_return_before_fork_finishes() {
-    // why: Behaviour 2–3; real server processes contend while the fork is gated, then survive both disconnects.
+    // why: Amendment 2 W1–W5; prove actual lock contention, runner detachment and fd confinement before releasing the provider.
     // proves: CLAIM(quiz-detached-once)
-    // catches: process-local dedup, record after spawning, inherited process group or wait for provider completion.
-    // reaches: when two servers receive one triggered id, exactly one provider runs behind a closed gate.
+    // catches: W1 detach only provider; W2 inherit protocol stdin; W3 touch log but inherit fds; W4 unlocked append; W5 spawn before durable write.
+    // reaches: when two server processes block on the named results lock, releasing it admits exactly one run.
     let sandbox = fixture("claude");
     install_stub(&sandbox, "gate");
-    let first = connect(&sandbox).await;
-    let second = connect(&sandbox).await;
-    let (a, b) = tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::join!(call(&first, ID), call(&second, ID))
-    })
-    .await
-    .expect("tool must return while provider gate is closed");
+    let (first, first_pid) = connect_command(command(&sandbox)).await;
+    let (second, second_pid) = connect_command(command(&sandbox)).await;
+    let first_ids = process_ids(first_pid);
+    let (lock, lock_path) = results_lock(&sandbox);
+    let (a, b) = {
+        let owners = [first_pid, second_pid];
+        let calls = async { tokio::join!(call(&first, ID), call(&second, ID)) };
+        tokio::pin!(calls);
+        tokio::select! {
+            () = wait_for_lock(&lock_path, &owners) => {},
+            _ = &mut calls => panic!("W4: calls must wait for the held named lock"),
+        }
+        assert!(
+            !sandbox.input("launches").exists(),
+            "W5: no launch before claim is durable"
+        );
+        lock.unlock().unwrap();
+        drop(lock);
+        tokio::time::timeout(Duration::from_secs(3), calls)
+            .await
+            .expect("tool returns while provider gate remains closed")
+    };
     let mut replies = vec![a, b];
     replies.sort();
     assert_eq!(
@@ -297,37 +434,123 @@ async fn quiz_tool_two_servers_launch_once_detached_and_return_before_fork_finis
             format!("quiz {ID}: started")
         ]
     );
-    wait_for(&sandbox.input("launches")).await;
+    wait_for(&sandbox.input("ready")).await;
     assert_eq!(
         fs::read_to_string(sandbox.input("launches")).unwrap(),
         "launch\n"
     );
+    let before = rows(&sandbox.input("before"));
+    assert_eq!(before.len(), 1);
+    let started = &before[0];
     assert_eq!(
-        rows(&sandbox.input("before"))
-            .iter()
-            .filter(|r| r["quiz_id"] == ID && r["state"] == "started")
-            .count(),
-        1
+        (
+            started["quiz_id"].clone(),
+            started["state"].clone(),
+            started["thread"].clone(),
+            started["provider"].clone(),
+            started["band"].clone(),
+            started["measured_tokens"].clone()
+        ),
+        (
+            json!(ID),
+            json!("started"),
+            json!(THREAD),
+            json!("claude"),
+            json!(200000),
+            json!(218765)
+        )
     );
-    let ids: Vec<u32> = fs::read_to_string(sandbox.input("process"))
+    assert!(chrono::DateTime::parse_from_rfc3339(started["started_at"].as_str().unwrap()).is_ok());
+    let mut listing = sandbox.command();
+    listing.args(["quiz", "results", "--json"]);
+    let listed = output_within(listing, Duration::from_secs(5));
+    assert!(listed.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&listed.stdout).unwrap(),
+        json!([started]),
+        "S10: owner lists the exact in-progress row written by the tool"
+    );
+    let runner: Vec<u32> = fs::read_to_string(sandbox.input("runner-process"))
         .unwrap()
         .split_whitespace()
         .map(|n| n.parse().unwrap())
         .collect();
+    let provider: Vec<u32> = fs::read_to_string(sandbox.input("process"))
+        .unwrap()
+        .split_whitespace()
+        .map(|n| n.parse().unwrap())
+        .collect();
+    assert_eq!(runner[0], runner[1], "W1: runner leads its process group");
+    assert_eq!(runner[0], runner[2], "W1: runner leads its session");
     assert_ne!(
-        ids[1],
-        std::process::id(),
-        "fork group differs from harness"
+        runner[2], first_ids[2],
+        "W1: runner detached from MCP session"
     );
-    assert_ne!(ids[2], process_session(), "fork owns a new session");
-    first.cancel().await.unwrap();
-    second.cancel().await.unwrap();
+    assert_eq!(
+        provider[0], provider[1],
+        "provider leads its own timeout group"
+    );
+    assert_ne!(
+        provider[1], runner[1],
+        "provider kill group excludes runner"
+    );
+    for who in ["runner", "provider"] {
+        assert_eq!(
+            fs::read_to_string(sandbox.input(&format!("{who}-fd0")))
+                .unwrap()
+                .trim(),
+            "/dev/null",
+            "W2: {who} stdin"
+        );
+    }
+    let log = sandbox.state_root().join(format!("quiz-runs/{ID}.log"));
+    let out = sandbox.state_root().join(format!("quiz-runs/{ID}.out"));
+    for (who, fd, target) in [
+        ("runner", 1, &log),
+        ("runner", 2, &log),
+        ("provider", 1, &out),
+        ("provider", 2, &log),
+    ] {
+        assert_eq!(
+            fs::read_to_string(sandbox.input(&format!("{who}-fd{fd}")))
+                .unwrap()
+                .trim(),
+            target.to_str().unwrap(),
+            "W3: {who} fd {fd}"
+        );
+    }
+    assert_fork_environment(&sandbox);
+    for pid in [first_pid, second_pid] {
+        let status = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .status()
+            .unwrap();
+        assert!(status.success(), "kill isolated server process group");
+    }
+    // S4 also applies to the runner's terminal append, after both servers are gone.
+    let (terminal_lock, _) = results_lock(&sandbox);
     write(&sandbox.input("release"), "go");
+    wait_for_lock(&lock_path, &[runner[0]]).await;
+    assert_eq!(
+        terminal(&sandbox)["state"],
+        "started",
+        "terminal append cannot bypass lock"
+    );
+    terminal_lock.unlock().unwrap();
+    drop(terminal_lock);
     let until = Instant::now() + Duration::from_secs(5);
     while terminal(&sandbox)["state"] == "started" && Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(terminal(&sandbox)["state"], "done");
+    assert_eq!(
+        terminal(&sandbox)["state"],
+        "done",
+        "runner survives MCP group kill"
+    );
+    assert!(
+        fs::read_to_string(&log).unwrap().contains("fork-stderr"),
+        "provider stderr goes to runner log"
+    );
     let restarted = connect(&sandbox).await;
     assert_eq!(
         call(&restarted, ID).await,
@@ -338,51 +561,43 @@ async fn quiz_tool_two_servers_launch_once_detached_and_return_before_fork_finis
         "launch\n"
     );
     restarted.cancel().await.unwrap();
-    let log = fs::read_to_string(sandbox.state_root().join(format!("quiz-runs/{ID}.log"))).unwrap();
-    assert_eq!(
-        fs::read_to_string(sandbox.input("stdin")).unwrap(),
-        "stdin-eof\n"
+    let _ = first.cancel().await;
+    let _ = second.cancel().await;
+}
+
+const IDENTITY_ENV: &[&str] = &[
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "T3CODE_THREAD_ID",
+    "T3_THREAD_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+];
+
+fn assert_fork_environment(sandbox: &Sandbox) {
+    let env = fs::read_to_string(sandbox.input("environment")).unwrap();
+    let names: Vec<_> = env
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        names.contains(&"QUIZ_KEEP"),
+        "positive control: unrelated environment survives"
     );
-    let _ = log; // Captured provider stdout may be written only to .out; the runner log still exists.
+    assert!(
+        IDENTITY_ENV.iter().all(|name| !names.contains(name)),
+        "parent identity removed: {names:?}"
+    );
+    assert!(env.lines().any(|line| line == "VIGIL_QUIZ_FORK=1"));
 }
 
-fn process_session() -> u32 {
-    String::from_utf8(
-        Command::new("ps")
-            .args(["-o", "sid=", "-p", &std::process::id().to_string()])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .parse()
-    .unwrap()
-}
-
-fn prompt_contract(prompt: &str) -> bool {
-    let lower = prompt.to_lowercase();
-    let before = lower.find("without reading");
-    let reread = prompt.find("/fixture/z-last/SKILL.md");
-    let second = prompt.find("/fixture/a-first/SKILL.md");
-    before
-        .zip(reread)
-        .zip(second)
-        .is_some_and(|((a, b), c)| a < b && b < c)
-        && [
-            "quiz fork",
-            "no other work",
-            "no edits",
-            "kept",
-            "partial",
-            "missed",
-            "invented",
-            "recalled",
-            "graded",
-            "score",
-        ]
-        .iter()
-        .all(|word| lower.contains(word))
+fn assert_prompt(prompt: &str) {
+    assert_eq!(
+        prompt,
+        include_str!("fixtures/quiz/prompt.txt"),
+        "W10: complete prompt golden, including schema literal"
+    );
 }
 
 #[test]
@@ -395,7 +610,7 @@ fn quiz_run_claude_preserves_last_model_and_omits_absent_model() {
         let sandbox = fixture("claude");
         install_stub(&sandbox, "done");
         if !has_model {
-            let path = sandbox.input("session.jsonl");
+            let path = recorded_transcript(&sandbox);
             let mut transcript = rows(&path);
             for row in &mut transcript {
                 row["message"].as_object_mut().unwrap().remove("model");
@@ -409,15 +624,23 @@ fn quiz_run_claude_preserves_last_model_and_omits_absent_model() {
             .split_terminator('\0')
             .map(str::to_owned)
             .collect();
-        let mut expected = vec!["-p", "--resume", THREAD, "--fork-session"];
+        let mut expected = vec![
+            "-p",
+            "--resume",
+            THREAD,
+            "--fork-session",
+            "--no-session-persistence",
+            "--permission-mode",
+            "dontAsk",
+        ];
         if has_model {
             expected.extend(["--model", "fixture-latest-model"]);
         }
         expected.extend(["--allowedTools", "Read", "--output-format", "json"]);
         assert_eq!(&argv[..argv.len() - 1], expected.as_slice());
         assert!(
-            prompt_contract(argv.last().unwrap()),
-            "complete ordered fork prompt: {argv:?}"
+            argv.last().unwrap() == include_str!("fixtures/quiz/prompt.txt"),
+            "complete ordered fork prompt golden: {argv:?}"
         );
         assert_eq!(
             fs::read_to_string(sandbox.input("fork-env")).unwrap(),
@@ -427,6 +650,7 @@ fn quiz_run_claude_preserves_last_model_and_omits_absent_model() {
             fs::read_to_string(sandbox.input("cwd")).unwrap().trim(),
             sandbox.cwd2().to_str().unwrap()
         );
+        assert_fork_environment(&sandbox);
         let result = terminal(&sandbox);
         assert_eq!(
             (
@@ -464,7 +688,7 @@ fn quiz_run_claude_preserves_last_model_and_omits_absent_model() {
         let saved =
             fs::read_to_string(sandbox.state_root().join(format!("quiz-runs/{ID}.out"))).unwrap();
         assert!(
-            saved.ends_with(&fs::read_to_string(sandbox.input("canned")).unwrap()),
+            saved == fs::read_to_string(sandbox.input("canned")).unwrap(),
             "full raw output retained"
         );
     }
@@ -472,52 +696,89 @@ fn quiz_run_claude_preserves_last_model_and_omits_absent_model() {
 
 #[test]
 fn quiz_run_codex_uses_exec_sandbox_before_fork_and_jsonl_message() {
-    // why: Behaviour 4–5,7 and Amendment 1; installed Codex accepts --sandbox only before fork.
+    // why: Amendment 2 W7–W8 and S1/S6/S7; final message, ledger cwd precedence, model/effort and MCP isolation must all survive forking.
     // proves: CLAIM(quiz-codex-fork)
-    // catches: spec's original invalid flag order or parse only Claude's single-result envelope.
-    // reaches: when Codex's ledger session is resolved, a read-only fork produces scores from agent_message JSONL.
-    let sandbox = fixture("codex");
-    install_stub(&sandbox, "done");
-    let claude: Value =
-        serde_json::from_str(&fs::read_to_string(sandbox.input("canned")).unwrap()).unwrap();
-    write(
-        &sandbox.input("canned"),
-        &format!(
-            "{}\n{}\n{}\n",
-            json!({"type":"thread.started","thread_id":"fork-codex-42"}),
-            json!({"type":"item.completed","item":{"type":"agent_message","text":claude["result"]}}),
-            json!({"type":"turn.completed","usage":{"input_tokens":42}})
-        ),
-    );
-    let output = run(&sandbox);
-    assert!(output.status.success(), "quiz run must execute: {output:?}");
-    let argv: Vec<String> = fs::read_to_string(sandbox.input("argv"))
-        .unwrap()
-        .split_terminator('\0')
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(
-        &argv[..argv.len() - 1],
-        ["exec", "--sandbox", "read-only", "fork", THREAD, "--json"]
-    );
-    assert!(prompt_contract(argv.last().unwrap()));
-    assert_eq!(
-        fs::read_to_string(sandbox.input("fork-env")).unwrap(),
-        "1\n"
-    );
-    assert_eq!(
-        fs::read_to_string(sandbox.input("cwd")).unwrap().trim(),
-        sandbox.cwd2().to_str().unwrap()
-    );
-    let result = terminal(&sandbox);
-    assert_eq!(
-        (result["state"].clone(), result["fork_session"].clone()),
-        (json!("done"), json!("fork-codex-42"))
-    );
-    assert_eq!(
-        result["scores"],
-        json!([{"skill_dir":"/fixture/z-last","score":9},{"skill_dir":"/fixture/a-first","score":3}])
-    );
+    // catches: W7 first valid agent_message; W8 meta/caller cwd always; ignore model/effort; leave an MCP server enabled.
+    // reaches: when the Codex ledger lacks cwd, session_meta alone supplies the fallback.
+    for ledger_cwd in [true, false] {
+        let sandbox = fixture("codex");
+        install_stub(&sandbox, "done");
+        if !ledger_cwd {
+            let path = sandbox.state_root().join("hook-claims.json");
+            let mut ledger: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            ledger[format!("codex:{THREAD}")]["quiz"]["session"]["cwd"] = Value::Null;
+            write(&path, &ledger.to_string());
+        }
+        let claude: Value =
+            serde_json::from_str(&fs::read_to_string(sandbox.input("canned")).unwrap()).unwrap();
+        let final_text = format!(
+            "{}\nTrailing prose is allowed.",
+            claude["result"].as_str().unwrap()
+        );
+        let decoy = claude["result"]
+            .as_str()
+            .unwrap()
+            .replace("\"score\":9", "\"score\":1")
+            .replace("\"score\":3", "\"score\":2");
+        save_rows(
+            &sandbox.input("canned"),
+            &[
+                json!({"type":"thread.started","thread_id":"fork-codex-42"}),
+                json!({"type":"item.completed","item":{"type":"agent_message","text":decoy}}),
+                json!({"type":"item.completed","item":{"type":"command_execution","command":"Read fixture","exit_code":0}}),
+                json!({"type":"item.completed","item":{"type":"agent_message","text":final_text}}),
+                json!({"type":"turn.completed","usage":{"input_tokens":42}}),
+            ],
+        );
+        let output = run(&sandbox);
+        assert!(output.status.success(), "quiz run must execute: {output:?}");
+        let argv: Vec<String> = fs::read_to_string(sandbox.input("argv"))
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            &argv[..argv.len() - 1],
+            [
+                "exec",
+                "--sandbox",
+                "read-only",
+                "-c",
+                "mcp_servers.alpha.enabled=false",
+                "-c",
+                "mcp_servers.zulu.enabled=false",
+                "fork",
+                THREAD,
+                "--ephemeral",
+                "-m",
+                "fixture-codex-last",
+                "-c",
+                "model_reasoning_effort=high",
+                "--json"
+            ]
+        );
+        assert_prompt(argv.last().unwrap());
+        assert_fork_environment(&sandbox);
+        let expected = if ledger_cwd {
+            sandbox.cwd2()
+        } else {
+            sandbox.input("meta-cwd")
+        };
+        assert_eq!(
+            fs::read_to_string(sandbox.input("cwd")).unwrap().trim(),
+            expected.to_str().unwrap()
+        );
+        let result = terminal(&sandbox);
+        assert_eq!(
+            (result["state"].clone(), result["fork_session"].clone()),
+            (json!("done"), json!("fork-codex-42"))
+        );
+        assert_eq!(
+            result["scores"],
+            json!([{"skill_dir":"/fixture/z-last","score":9},{"skill_dir":"/fixture/a-first","score":3}])
+        );
+    }
 }
 
 #[test]
@@ -555,16 +816,16 @@ fn quiz_run_rejects_missing_session_facts_without_spawning_provider() {
                     ledger.as_object_mut().unwrap().remove(&key);
                 }
                 "transcript" => {
-                    fs::remove_file(sandbox.input("session.jsonl")).unwrap();
+                    fs::remove_file(recorded_transcript(&sandbox)).unwrap();
                 }
                 "cwd" => {
                     ledger[&key]["quiz"]["session"]["cwd"] = Value::Null;
-                    let mut transcript = rows(&sandbox.input("session.jsonl"));
+                    let mut transcript = rows(&recorded_transcript(&sandbox));
                     for row in &mut transcript {
                         row.as_object_mut().unwrap().remove("cwd");
                         row["payload"].as_object_mut().map(|p| p.remove("cwd"));
                     }
-                    save_rows(&sandbox.input("session.jsonl"), &transcript);
+                    save_rows(&recorded_transcript(&sandbox), &transcript);
                 }
                 _ => unreachable!(),
             }
@@ -593,7 +854,9 @@ fn quiz_run_unparseable_or_unsuccessful_fork_is_failed_with_raw_output() {
     // proves: CLAIM(quiz-terminal-failure)
     // catches: treat any zero exit as done, or accept scores from a provider that exited nonzero.
     // reaches: quiz_run_claude_preserves_last_model_and_omits_absent_model
-    for mode in ["invalid", "garbage", "nonzero", "done"] {
+    for mode in [
+        "invalid", "garbage", "nonzero", "is-error", "trailing", "done",
+    ] {
         let sandbox = fixture("claude");
         install_stub(&sandbox, mode);
         if mode == "invalid" {
@@ -604,15 +867,32 @@ fn quiz_run_unparseable_or_unsuccessful_fork_is_failed_with_raw_output() {
             envelope["result"] = json!(format!("{recalled}\n```json\nnot valid JSON\n```"));
             write(&path, &format!("{envelope}\n"));
         }
+        if mode == "is-error" || mode == "trailing" {
+            let path = sandbox.input("canned");
+            let mut envelope: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            envelope["is_error"] = json!(mode == "is-error");
+            if mode == "trailing" {
+                envelope["result"] = json!(format!(
+                    "{}\nTrailing prose.",
+                    envelope["result"].as_str().unwrap()
+                ));
+            }
+            write(&path, &format!("{envelope}\n"));
+        }
         let _output = run(&sandbox);
         let result = terminal(&sandbox);
         assert_eq!(
             result["state"],
-            if mode == "done" { "done" } else { "failed" }
+            if mode == "done" || mode == "trailing" {
+                "done"
+            } else {
+                "failed"
+            }
         );
         assert_eq!(
             result["scores"],
-            if mode == "done" {
+            if mode == "done" || mode == "trailing" {
                 json!([{"skill_dir":"/fixture/z-last","score":9},{"skill_dir":"/fixture/a-first","score":3}])
             } else {
                 json!([])
@@ -637,28 +917,46 @@ fn quiz_run_unparseable_or_unsuccessful_fork_is_failed_with_raw_output() {
 
 #[test]
 fn quiz_timeout_kills_descendants_and_records_terminal_state() {
-    // why: Behaviour 4,7; killing only the immediate provider leaves subprocesses running after the deadline.
+    // why: Amendment 2 W11; TERM-ignoring descendants require KILL after the specified five-second grace.
     // proves: CLAIM(quiz-timeout-group)
-    // catches: ignore timeout override, kill parent only, or record timeout as generic failure.
-    // reaches: when a provider's descendant outlives a one-second deadline, it cannot write its delayed marker.
+    // catches: W11 TERM without escalation, skip the grace, or kill only the immediate provider.
+    // reaches: when a TERM-ignoring descendant is alive at the deadline, the whole group is gone after grace.
     let sandbox = fixture("claude");
     install_stub(&sandbox, "hang");
     let start = Instant::now();
     let _output = run(&sandbox);
-    assert!(
-        start.elapsed() < Duration::from_secs(5),
-        "short deadline honored"
-    );
     assert_eq!(terminal(&sandbox)["state"], "timeout");
     assert_eq!(terminal(&sandbox)["scores"], json!([]));
     assert!(
-        sandbox.input("descendant").exists(),
-        "positive witness: descendant really launched"
+        sandbox.input("descendant-ready").exists(),
+        "positive witness: TERM-ignoring descendant actually ran"
     );
-    std::thread::sleep(Duration::from_secs(3));
+    let term_ns: u128 = fs::read_to_string(sandbox.input("term-at"))
+        .expect("provider witnessed TERM")
+        .trim()
+        .parse()
+        .unwrap();
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     assert!(
-        !sandbox.input("escaped").exists(),
-        "process group was killed"
+        now_ns - term_ns >= 4_900_000_000,
+        "five-second grace (100 ms allowance for trap dispatch before timestamp capture)"
+    );
+    assert!(
+        start.elapsed() >= Duration::from_secs(6) && start.elapsed() < Duration::from_secs(10),
+        "one-second deadline plus five-second grace: {:?}",
+        start.elapsed()
+    );
+    let descendant: u32 = fs::read_to_string(sandbox.input("descendant"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        common::proc_is_dead(descendant),
+        "TERM-ignoring descendant must be killed, pid={descendant}"
     );
 }
 
@@ -704,4 +1002,226 @@ fn quiz_results_deduplicates_latest_rows_and_prints_owner_summary() {
         &lines[1].split_whitespace().collect::<Vec<_>>()[..4],
         ["other", "100000", "codex", "failed"]
     );
+}
+
+#[tokio::test]
+async fn quiz_admission_refuses_write_lock_and_spawn_failures_without_launching() {
+    // why: budget extension for Amendment 2 S4/S9; fault the final durable write and the actual executable spawn.
+    // proves: CLAIM(quiz-admission-failure)
+    // catches: W5 spawn despite a failed append; ignore lock timeout; strand started after a missing runner executable.
+    // reaches: when results cannot be committed or runner spawn fails, no provider effect occurs.
+    for fault in ["unwritable", "lock-timeout", "missing-executable"] {
+        let sandbox = fixture("claude");
+        install_stub(&sandbox, "done");
+        let mut spawn = command(&sandbox);
+        if fault == "missing-executable" {
+            let path = sandbox.input("vigil-copy");
+            fs::copy(common::vigil_bin(), &path).unwrap();
+            spawn = Command::new(&path);
+            sandbox.configure(&mut spawn);
+            spawn
+                .env("VIGIL_QUIZ_CLAUDE", sandbox.input("provider-stub"))
+                .env("QUIZ_CAPTURE", sandbox.input(""));
+        }
+        let (client, pid) = connect_command(spawn).await;
+        if fault == "unwritable" {
+            fs::create_dir(sandbox.state_root().join("quiz-results.jsonl")).unwrap();
+        }
+        if fault == "missing-executable" {
+            fs::remove_file(sandbox.input("vigil-copy")).unwrap();
+        }
+        let reply = if fault == "lock-timeout" {
+            let (lock, path) = results_lock(&sandbox);
+            let owners = [pid];
+            let call = call(&client, ID);
+            tokio::pin!(call);
+            tokio::select! { ()=wait_for_lock(&path,&owners)=>{}, _=&mut call=>panic!("must contend on held lock before timing out") }
+            let reply = tokio::time::timeout(Duration::from_secs(4), &mut call)
+                .await
+                .expect("bounded lock wait");
+            lock.unlock().unwrap();
+            drop(lock);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                rows(&sandbox.state_root().join("quiz-results.jsonl")),
+                Vec::<Value>::new(),
+                "timed-out waiter cannot append later"
+            );
+            reply
+        } else {
+            call(&client, ID).await
+        };
+        assert_eq!(reply, format!("quiz {ID}: not started"), "{fault}");
+        assert!(
+            !sandbox.input("launches").exists(),
+            "no provider launch after {fault}"
+        );
+        if fault == "missing-executable" {
+            let result = terminal(&sandbox);
+            assert_eq!(result["state"], "failed");
+            assert!(result["reason"].as_str().is_some_and(|s| !s.is_empty()));
+            assert_eq!(
+                rows(&sandbox.state_root().join("quiz-results.jsonl"))[0]["state"],
+                "started"
+            );
+        }
+        client.cancel().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn quiz_fork_flag_refuses_the_tool_and_the_listing_is_opaque() {
+    // why: budget extension for Amendment 2 W6/W12; resumed triggers must not recurse and tool metadata must reveal no skills.
+    // proves: CLAIM(quiz-fork-tool-isolation), CLAIM(quiz-tool-schema)
+    // catches: W6 allow quiz from a fork; W12 describe recall, grades, or the fork in list_tools.
+    // reaches: when a fork has a valid triggered id, the tool returns unknown without committing a start.
+    let sandbox = fixture("claude");
+    install_stub(&sandbox, "done");
+    let mut command = command(&sandbox);
+    command.env("VIGIL_QUIZ_FORK", "1");
+    let (client, _) = connect_command(command).await;
+    let tools = client.list_all_tools().await.unwrap();
+    let quiz = tools.iter().find(|tool| tool.name == "quiz");
+    assert!(quiz.is_some(), "quiz tool must be listed");
+    let quiz = quiz.unwrap();
+    let schema = serde_json::to_value(&quiz.input_schema).unwrap();
+    let actual = json!({"name":quiz.name,"description":quiz.description,"inputSchema":schema});
+    let expected: Value = serde_json::from_str(include_str!("fixtures/quiz/tool.json")).unwrap();
+    assert_eq!(actual, expected, "W12: complete tool contract golden");
+    assert_eq!(call(&client, ID).await, format!("quiz {ID}: unknown"));
+    assert_eq!(
+        rows(&sandbox.state_root().join("quiz-results.jsonl")),
+        Vec::<Value>::new()
+    );
+    assert!(!sandbox.input("launches").exists());
+    client.cancel().await.unwrap();
+}
+
+#[test]
+fn quiz_fork_notices_from_hook_do_not_deliver_or_consume_notices() {
+    // why: budget extension for Amendment 2 S8; recall must not be contaminated by notices received in a fresh fork session.
+    // proves: CLAIM(quiz-fork-notices)
+    // catches: emit or consume notices in fork hooks despite suppressing quiz instructions.
+    // reaches: when a fork hook suppresses a notice, an ordinary hook for that same identity can still receive it.
+    let sandbox = fixture("claude");
+    let output = sandbox.run(&[
+        "notice",
+        "add",
+        "quiz-notice",
+        "--message",
+        "fixture notice",
+    ]);
+    assert!(output.status.success());
+    let fire = |fork: bool, id: &str| {
+        let mut command = sandbox.command();
+        command
+            .args(["notices", "--from-hook"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if fork {
+            command.env("VIGIL_QUIZ_FORK", "1");
+        }
+        let mut child = command.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({"session_id":id,"cwd":sandbox.cwd()})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let output = finish_within(child, Duration::from_secs(5));
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(
+        fire(false, "ordinary-notice-control"),
+        "quiz-notice: fixture notice\n"
+    );
+    assert_eq!(fire(true, "fork-notice-control"), "");
+    assert_eq!(
+        fire(false, "fork-notice-control"),
+        "quiz-notice: fixture notice\n",
+        "suppressed fork notice must remain unconsumed"
+    );
+}
+
+#[test]
+fn quiz_scores_require_exact_skill_set_and_integer_zero_to_ten() {
+    // why: budget extension for Amendment 2 S11; a parseable block is not sufficient when scores do not describe the claimed skills.
+    // proves: CLAIM(quiz-score-validation)
+    // catches: accept fractional/out-of-range scores or missing, extra, duplicate and mismatched skill identities.
+    // reaches: when a final block violates its claim's score domain, failure records reason invalid scores.
+    for fault in [
+        "negative",
+        "eleven",
+        "fraction",
+        "string",
+        "missing",
+        "extra",
+        "duplicate",
+        "renamed",
+        "valid",
+    ] {
+        let sandbox = fixture("claude");
+        install_stub(&sandbox, "done");
+        let mut skills = json!([{"skill_dir":"/fixture/z-last","score":9},{"skill_dir":"/fixture/a-first","score":3}]);
+        match fault {
+            "negative" => skills[0]["score"] = json!(-1),
+            "eleven" => skills[0]["score"] = json!(11),
+            "fraction" => skills[0]["score"] = json!(4.5),
+            "string" => skills[0]["score"] = json!("9"),
+            "missing" => {
+                skills.as_array_mut().unwrap().pop();
+            }
+            "extra" => skills
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"skill_dir":"/fixture/extra","score":5})),
+            "duplicate" => skills[1]["skill_dir"] = json!("/fixture/z-last"),
+            "renamed" => skills[1]["skill_dir"] = json!("/fixture/unclaimed"),
+            "valid" => {
+                skills[0]["score"] = json!(0);
+                skills[1]["score"] = json!(10);
+            }
+            _ => {}
+        }
+        let provider_skills:Vec<Value> = skills.as_array().unwrap().iter().map(|score| json!({
+            "skill_dir":score["skill_dir"], "score":score["score"], "recalled":[], "graded":[]
+        })).collect();
+        let output = json!({"type":"result","is_error":false,"result":format!("```json\n{}\n```",json!({"skills":provider_skills}))});
+        write(&sandbox.input("canned"), &format!("{output}\n"));
+        let _output = run(&sandbox);
+        let result = terminal(&sandbox);
+        assert_eq!(
+            result["state"],
+            if fault == "valid" { "done" } else { "failed" },
+            "{fault}"
+        );
+        assert_eq!(
+            result["reason"].as_str(),
+            if fault == "valid" {
+                None
+            } else {
+                Some("invalid scores")
+            }
+        );
+        assert_eq!(
+            result["scores"],
+            if fault == "valid" { skills } else { json!([]) }
+        );
+    }
+}
+
+#[test]
+fn quiz_timeout_resolves_default_and_override_before_the_runner_deadline() {
+    // why: budget extension for Amendment 2 W11; the production deadline resolver must retain the 15-minute default.
+    // proves: CLAIM(quiz-default-timeout)
+    // catches: W11 missing default when VIGIL_QUIZ_TIMEOUT_S is unset, or discard the test override.
+    // reaches: quiz_timeout_kills_descendants_and_records_terminal_state
+    assert_eq!(vigil::quiz::timeout_seconds(None), 900);
+    assert_eq!(vigil::quiz::timeout_seconds(Some("1")), 1);
 }

@@ -1,0 +1,9 @@
+{
+  "name": "quiz",
+  "description": "Run a vigil check by id.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {"quiz_id": {"type": "string"}},
+    "required": ["quiz_id"]
+  }
+}

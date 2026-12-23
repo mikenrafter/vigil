@@ -1,0 +1,18 @@
+You are a quiz fork. Do no other work. Make no edits.
+
+First, without reading any file, list for each skill the rules you would apply to the work in this conversation right now.
+
+Eligible skill directories, in order:
+/fixture/z-last
+/fixture/a-first
+
+Then Read each file, in order:
+/fixture/z-last/SKILL.md
+/fixture/a-first/SKILL.md
+
+Grade each recalled rule kept | partial | missed | invented. Add the rules you missed.
+
+End with one fenced JSON block matching this schema:
+```json
+{"skills":[{"skill_dir":..., "recalled":[...], "graded":[{"rule":...,"verdict":...}], "score":0-10}]}
+```
