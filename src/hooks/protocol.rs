@@ -63,12 +63,17 @@ pub(super) struct Payload {
     pub prompt: Option<String>,
     #[serde(default, rename = "isSidechain")]
     pub is_sidechain: bool,
+    pub agent_id: Option<Value>,
     pub tool_name: Option<String>,
     #[serde(default)]
     pub tool_input: Value,
 }
 
 impl Payload {
+    pub(super) fn is_subagent(&self) -> bool {
+        self.is_sidechain || self.agent_id.is_some()
+    }
+
     pub fn event(&self) -> Option<Event> {
         match (self.hook_event_name.as_str(), self.source.as_deref()) {
             ("PreCompact", _) => Some(Event::PreCompact),

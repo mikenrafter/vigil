@@ -195,7 +195,7 @@ pub fn run(
                 if claim.restart_record.as_ref() == Some(&record) {
                     return Claim::Duplicate;
                 }
-                if provider == Provider::ClaudeCode && !payload.is_sidechain {
+                if provider == Provider::ClaudeCode && !payload.is_subagent() {
                     claim.quiz.restart(record.clone());
                 }
                 claim.restart_record = Some(record);
@@ -229,7 +229,7 @@ pub fn run(
                     }
                 }
             }
-            if provider == Provider::ClaudeCode && !payload.is_sidechain
+            if provider == Provider::ClaudeCode && !payload.is_subagent()
                 && let Some(path) = &payload.transcript_path
                 && claim.quiz.observe(path, payload.cwd.as_deref(), &dirs).is_ok()
                 && matches!(event, Event::Prompt | Event::Tool)
