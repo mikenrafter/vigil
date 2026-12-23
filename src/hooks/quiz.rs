@@ -1,6 +1,6 @@
 use super::{
     protocol::RestartRecord,
-    skills::{self, Directories, SCAN_BYTES},
+    skills::{self, Directories, SCAN_BYTES, SCAN_ROWS},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ const MAX_READS: usize = 64;
 /// Epoch-local quiz observations and durable crossing progress.
 /// Reads and usage reset at a confirmed compact boundary or cursor mismatch;
 /// the claimed band only rises within an epoch, including after cursor resets.
-/// Observation resumes within SCAN_BYTES and claims wait until EOF. Log writes
+/// Observation resumes within SCAN_BYTES and SCAN_ROWS and claims wait until EOF. Log writes
 /// precede band advancement; I/O failures propagate to the hook error stream.
 /// Pre-quiz session entries suppress their first caught-up crossing.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -68,7 +68,7 @@ impl Quiz {
         }
     }
 
-    pub(super) fn restart(&mut self, boundary: RestartRecord) {
+    fn restart(&mut self, boundary: RestartRecord) {
         *self = Self {
             boundary: Some(boundary),
             ..Self::default()
@@ -123,7 +123,21 @@ impl Quiz {
             }
         }
         if !discarding {
-            for line in bytes[start..end].split_inclusive(|byte| *byte == b'\n') {
+            let mut consumed = start;
+            for line in bytes[start..end]
+                .split_inclusive(|byte| *byte == b'\n')
+                .take(SCAN_ROWS - usize::from(start != 0))
+            {
+                let row_offset = offset + consumed as u64;
+                consumed += line.len();
+                if compact_prefix(line, false) {
+                    self.restart(RestartRecord {
+                        device: stat.dev(),
+                        inode: stat.ino(),
+                        offset: row_offset,
+                    });
+                    continue;
+                }
                 // Skip building a JSON tree for unrelated rows; malformed rows still break usage
                 // [quiz_prefilter_preserves_unknown_after_malformed_non_candidate_row].
                 if ![
@@ -161,11 +175,18 @@ impl Quiz {
                 });
             }
             if end == 0 && bytes.len() as u64 == SCAN_BYTES {
+                if compact_prefix(&bytes, true) {
+                    self.restart(RestartRecord {
+                        device: stat.dev(),
+                        inode: stat.ino(),
+                        offset,
+                    });
+                }
                 self.tokens = None;
                 offset += bytes.len() as u64;
                 discarding = true;
             } else {
-                offset += end as u64;
+                offset += consumed as u64;
             }
         }
         self.caught_up = offset == stat.len() && !discarding;
@@ -269,4 +290,43 @@ fn random_id() -> io::Result<String> {
     let mut bytes = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Read compact metadata before a potentially truncated summary body. Complete
+/// rows use the same recognizer, including main-session filtering [O1].
+fn compact_prefix(line: &[u8], truncated: bool) -> bool {
+    use serde::de::{IgnoredAny, MapAccess, Visitor};
+    struct Header {
+        compact: bool,
+        sidechain: bool,
+    }
+    struct ReadHeader<'a>(&'a mut Header);
+    impl<'de> Visitor<'de> for ReadHeader<'_> {
+        type Value = ();
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("transcript row")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<&str>()? {
+                match key {
+                    "isCompactSummary" => self.0.compact = map.next_value::<bool>()?,
+                    "isSidechain" => self.0.sidechain = map.next_value::<bool>()?,
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+    if memchr::memmem::find(line, b"\"isCompactSummary\"").is_none() {
+        return false;
+    }
+    let mut header = Header {
+        compact: false,
+        sidechain: false,
+    };
+    let mut parser = serde_json::Deserializer::from_slice(line);
+    let parsed = serde::de::Deserializer::deserialize_map(&mut parser, ReadHeader(&mut header));
+    (parsed.is_ok() || truncated) && header.compact && !header.sidechain
 }

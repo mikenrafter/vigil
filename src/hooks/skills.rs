@@ -15,6 +15,7 @@ use std::{
 };
 
 pub(super) const SCAN_BYTES: u64 = 2 * 1024 * 1024;
+pub(super) const SCAN_ROWS: usize = 256;
 const MAX_SKILLS: usize = 64;
 const MAX_FILES: usize = 192;
 const FILE_BYTES: u64 = 128 * 1024;
@@ -144,9 +145,9 @@ impl History {
         file.seek(SeekFrom::Start(offset)).ok()?;
         let mut bytes = Vec::new();
         (&mut file).take(SCAN_BYTES).read_to_end(&mut bytes).ok()?;
-        let end = bytes
-            .iter()
-            .rposition(|&byte| byte == b'\n')
+        let end = memchr::memchr_iter(b'\n', &bytes)
+            .take(SCAN_ROWS)
+            .last()
             .map_or(0, |i| i + 1);
         if end > 0 {
             let complete = &bytes[..end];

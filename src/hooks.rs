@@ -177,11 +177,7 @@ pub fn run(
     let outcome = vigil.store.update_ledger(
         CLAIMS_FILE,
         LEDGER_LIMIT,
-        if event == Event::Restart && payload.restart_record(provider).is_some() {
-            Duration::from_secs(2)
-        } else {
-            Duration::ZERO
-        },
+        Duration::ZERO,
         |claims: &mut BTreeMap<String, Claims>| {
             let Some(claim) = session_entry(claims, &key, now) else {
                 return Claim::Unavailable;
@@ -198,9 +194,6 @@ pub fn run(
                 // | if false {
                 if claim.restart_record.as_ref() == Some(&record) {
                     return Claim::Duplicate;
-                }
-                if provider == Provider::ClaudeCode && !payload.is_subagent() {
-                    claim.quiz.restart(record.clone());
                 }
                 claim.restart_record = Some(record);
             }

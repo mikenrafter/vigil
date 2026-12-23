@@ -2416,7 +2416,6 @@ fn quiz_trigger_instruction_golden() {
     );
 }
 
-
 #[test]
 fn quiz_subagent_payload_cannot_consume_main_crossing() {
     // why: budget extension pins G10 against Claude's native agent_id payload and legacy sidechain flag.
@@ -2486,29 +2485,53 @@ fn quiz_scanner_resets_epoch_without_a_successful_compact_hook() {
             let locks = hook_ledger_locks(&rig);
             let started = Instant::now();
             rig.hook(&rig.event("SessionStart", Some("compact")));
-            assert!(started.elapsed() < Duration::from_millis(200), "compact waited for lock");
+            assert!(
+                started.elapsed() < Duration::from_millis(200),
+                "compact waited for lock"
+            );
             drop(locks);
         }
         rig.turn(110_000);
         // Oversized records can need multiple hooks; no claim until the cursor catches up.
-        for _ in 0..3 { quiz_prompt(&rig); }
+        for _ in 0..3 {
+            quiz_prompt(&rig);
+        }
         let rows = quiz_claims(&rig);
         assert_eq!(rows.len(), 1, "{mode}");
         if mode == "sidechain" {
             assert_eq!(rows[0]["epoch"], "0");
-            assert_eq!(quiz_eligible(&rows[0]), vec![(old.parent().unwrap().to_str().unwrap().to_owned(), 10_000)]);
+            assert_eq!(
+                quiz_eligible(&rows[0]),
+                vec![(old.parent().unwrap().to_str().unwrap().to_owned(), 10_000)]
+            );
             continue;
         }
         assert_ne!(rows[0]["epoch"], "0", "{mode}");
         assert_eq!(rows[0]["outcome"], "empty", "{mode}");
-        let ledger: Value = serde_json::from_slice(&fs::read(rig.sandbox.state_root().join("hook-claims.json")).unwrap()).unwrap();
-        assert!(ledger[format!("claude-code:{SESSION}")]["quiz"]["reads"].as_object().unwrap().is_empty());
+        let ledger: Value = serde_json::from_slice(
+            &fs::read(rig.sandbox.state_root().join("hook-claims.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            ledger[format!("claude-code:{SESSION}")]["quiz"]["reads"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
         rig.hook(&rig.event("SessionStart", Some("compact")));
         quiz_prompt(&rig);
-        assert_eq!(quiz_claims(&rig), rows, "replayed compact rearmed epoch: {mode}");
+        assert_eq!(
+            quiz_claims(&rig),
+            rows,
+            "replayed compact rearmed epoch: {mode}"
+        );
         rig.skill("quiz-after-scanned-compact");
         rig.turn(220_000);
-        assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1, "{mode}");
+        assert_eq!(
+            quiz_prompt(&rig).matches("mcp__vigil__quiz").count(),
+            1,
+            "{mode}"
+        );
         assert_eq!(quiz_claims(&rig).last().unwrap()["epoch"], rows[0]["epoch"]);
     }
 }
@@ -2919,10 +2942,19 @@ fn quiz_dense_scan_saves_progress_and_matches_a_single_scan() {
     let ledger_path = rig.sandbox.state_root().join("hook-claims.json");
     let offset = || {
         let ledger: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
-        ledger[format!("claude-code:{SESSION}")]["quiz"]["cursor"]["offset"].as_u64().unwrap()
+        ledger[format!("claude-code:{SESSION}")]["quiz"]["cursor"]["offset"]
+            .as_u64()
+            .unwrap()
     };
     let mut previous = offset();
-    for _ in 0..2048 { rig.turn(150_000); }
+    for _ in 0..1024 {
+        rig.turn(150_000);
+        append(
+            &rig.transcript,
+            json!({"type":"assistant","timestamp":Utc::now().to_rfc3339(),
+            "message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":rig.sandbox.home().join(".claude/skills/quiz-dense-old/SKILL.md")}}]}}),
+        );
+    }
     rig.skill("quiz-dense-old");
     rig.turn(200_000);
     let end = fs::metadata(&rig.transcript).unwrap().len();
@@ -2930,8 +2962,17 @@ fn quiz_dense_scan_saves_progress_and_matches_a_single_scan() {
     while previous < end {
         let context = quiz_prompt(&rig);
         let after = offset();
+        let ledger: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+        assert_eq!(
+            ledger[format!("claude-code:{SESSION}")]["skills"]["cursor"]["offset"],
+            after,
+            "legacy scan must honor the same dense-row budget"
+        );
         let bytes = fs::read(&rig.transcript).unwrap();
-        let rows = bytes[previous as usize..after as usize].iter().filter(|byte| **byte == b'\n').count();
+        let rows = bytes[previous as usize..after as usize]
+            .iter()
+            .filter(|byte| **byte == b'\n')
+            .count();
         assert!(rows <= 256, "dense hook consumed {rows} rows");
         assert!(after > previous && after - previous <= 2 * 1024 * 1024);
         if after < end {
@@ -2951,7 +2992,21 @@ fn quiz_dense_scan_saves_progress_and_matches_a_single_scan() {
     control.skill("quiz-dense-old");
     control.turn(200_000);
     quiz_prompt(&control);
-    let outcomes = |rig: &HookRig| quiz_claims(rig).into_iter().map(|row| (row["band"].clone(), row["outcome"].clone(), quiz_eligible(&row).into_iter().map(|(_, tokens)| tokens).collect::<Vec<_>>())).collect::<Vec<_>>();
+    let outcomes = |rig: &HookRig| {
+        quiz_claims(rig)
+            .into_iter()
+            .map(|row| {
+                (
+                    row["band"].clone(),
+                    row["outcome"].clone(),
+                    quiz_eligible(&row)
+                        .into_iter()
+                        .map(|(_, tokens)| tokens)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
     assert_eq!(outcomes(&rig), outcomes(&control));
     assert_eq!(quiz_claims(&rig).last().unwrap()["outcome"], "empty");
 }
