@@ -147,8 +147,8 @@ enum Row {
     /// carrying usage `n`. Not a read, still a usage record.
     ForeignRead(u64),
     Zero,
-    /// Claude: `<synthetic>` assistant row, zero usage. Codex: a `token_usage_record` row, which
-    /// is not a `token_count` observation and must be ignored.
+    /// Claude: `<synthetic>` assistant row, zero usage. Codex: a `token_usage_record` row. Neither
+    /// is a usage observation: both are ignored (Claude per the orchestrator's round 3 ruling).
     Synthetic,
     /// Codex: `token_count` with `info: null`.
     NullInfo,
@@ -253,15 +253,21 @@ fn fold(prov: Prov, rows: &[Row], boundary: Option<usize>) -> Fold {
             }
             (
                 Prov::Claude,
-                Row::Zero | Row::Synthetic | Row::Malformed | Row::Oversize(_) | Row::NullInfo,
-            ) => last = Some(None),
+                Row::Zero | Row::Malformed | Row::Oversize(_) | Row::NullInfo,
+            ) => {
+                last = Some(None);
+                f.cur = None; // the latest usage row is unusable: unknown (Q-40)
+            }
             (Prov::Claude, Row::ReadC { skill, usage, .. }) => {
                 match usage {
                     ReadUse::N(n) => {
                         last = Some(Some(*n));
                         f.cur = Some(*n);
                     }
-                    ReadUse::Zero => last = Some(None),
+                    ReadUse::Zero => {
+                        last = Some(None);
+                        f.cur = None;
+                    }
                     ReadUse::Absent => {}
                 }
                 let count = match last {
@@ -283,6 +289,7 @@ fn fold(prov: Prov, rows: &[Row], boundary: Option<usize>) -> Fold {
                 for s in pending.drain(..) {
                     add_read(&mut f, &mut seq, s, None);
                 }
+                f.cur = None; // the latest usage row is unusable: unknown (Q-40)
             }
             (Prov::Codex, Row::ReadX(form)) => pending.extend(form.accepted()),
             _ => {}
@@ -343,7 +350,9 @@ impl Model {
         self.prev = None;
     }
 
-    fn hook(&mut self, rows: &[Row]) -> HookOut {
+    /// `claim` is false for SessionStart(compact): it records its caught-up measurement like any
+    /// hook but claims nothing.
+    fn hook(&mut self, rows: &[Row], claim: bool) -> HookOut {
         let b = last_main_compact(rows);
         if b != self.boundary {
             if b.is_some() {
@@ -365,7 +374,7 @@ impl Model {
         let elig: BTreeMap<String, u64> = elig_all.iter().cloned().collect();
         let top = (cur / BAND).min(TOP / BAND) * BAND;
         let mut exp = vec![];
-        if top > self.claimed {
+        if claim && top > self.claimed {
             let top_has_prev = self.prev.is_some_and(|p| p < top);
             let catchup = !top_has_prev;
             let mut band = self.claimed + BAND;
@@ -1127,15 +1136,10 @@ fn parse_obs(v: &Value) -> Result<Obs, String> {
         skills.push((base, rt));
     }
     skills.sort();
-    // QUIZ_ORACLE_LENIENT_KEYS=1 is a diagnostic for code that predates the State model: a missing
-    // `catchup` reads as false and a missing `evicted_reads` as 0, so the rest of the comparison
-    // still runs. The default is strict, and strict is what an implementation must pass.
-    let lenient = std::env::var("QUIZ_ORACLE_LENIENT_KEYS").is_ok_and(|v| v == "1");
-    let catchup = match v.get("catchup").and_then(Value::as_bool) {
-        Some(b) => b,
-        None if lenient => false,
-        None => return Err(format!("log row lacks boolean `catchup`: {v}")),
-    };
+    let catchup = v
+        .get("catchup")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| format!("log row lacks boolean `catchup`: {v}"))?;
     let quiz_id = match v.get("quiz_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
@@ -1150,10 +1154,7 @@ fn parse_obs(v: &Value) -> Result<Obs, String> {
         skills,
         outcome: s("outcome")?,
         catchup,
-        evicted: match v.get("evicted_reads") {
-            None if lenient => 0,
-            _ => u("evicted_reads")?,
-        },
+        evicted: u("evicted_reads")?,
         quiz_id,
     })
 }
@@ -1220,7 +1221,19 @@ impl Runner {
             }
             Op::Sub(k) => self.quiet("sub-agent hook", k_name(*k), true, true)?,
             Op::Seed => self.quiet("seed hook without transcript_path", "UserPromptSubmit", false, false)?,
-            Op::SessionCompact => self.quiet("SessionStart(compact) without new rows", "SessionStart", false, true)?,
+            Op::SessionCompact => {
+                self.quiet("SessionStart(compact) without new rows", "SessionStart", false, true)?;
+                let h = self.model.hook(&self.rows, false);
+                // It is an earlier caught-up hook for invariant 4, with no rows and no output.
+                self.hooks.push(HookRec {
+                    no: self.hook_no,
+                    epoch_ord: self.model.epoch_ord,
+                    cur: h.cur,
+                    elig: h.elig,
+                    obs: vec![],
+                    out: String::new(),
+                });
+            }
             Op::Copy => {
                 self.env.copy_new_inode();
                 self.model.rewind();
@@ -1310,7 +1323,7 @@ impl Runner {
             new_obs.push(parse_obs(row)?);
         }
         self.seen_log = log.len();
-        let h = self.model.hook(&self.rows);
+        let h = self.model.hook(&self.rows, true);
         let thread = self.env.sid.clone();
         for o in &new_obs {
             if o.thread != thread {
@@ -1762,9 +1775,11 @@ fn gen_ops(rng: &mut Rng, prov: Prov) -> Vec<Op> {
         ops.push(Op::Seed);
     }
     if rng.pct(15) {
-        // A first hook on a long existing transcript.
+        // A first hook on a long existing transcript. Row-for-row mode needs a history one hook
+        // can scan to the end (a hook that has not claims nothing); on Boat the first hook stopped
+        // catching up between 200 and 300 rows (63 to 95 KB), so stay at 120 rows or fewer.
         let mut rows = vec![];
-        let n = 300 + rng.below(500);
+        let n = 60 + rng.below(60);
         for _ in 0..n {
             match rng.below(10) {
                 0 => rows.extend(g.read(rng, prov)),
@@ -1834,6 +1849,19 @@ fn check_fixed(prov: Prov, name: &str, ops: Vec<Op>, nskills: usize) {
     if let Err(e) = run_history(prov, &ops, nskills) {
         panic!(
             "\nquiz oracle fixed scenario `{name}` FAILED ({})\nhistory:\n{}\n{e}\n",
+            prov.name(),
+            show_ops(&ops)
+        );
+    }
+}
+
+/// Invariant mode for histories that may be larger than one hook's scan budget.
+fn check_invariants_only(prov: Prov, name: &str, ops: Vec<Op>, nskills: usize) {
+    let mut r = Runner::new(prov, nskills, false);
+    let res = ops.iter().try_for_each(|op| r.apply(op)).and_then(|_| r.invariants());
+    if let Err(e) = res {
+        panic!(
+            "\nquiz oracle invariant scenario `{name}` FAILED ({})\nhistory:\n{}\n{e}\n",
             prov.name(),
             show_ops(&ops)
         );
@@ -1945,7 +1973,9 @@ fn long_first_hook_and_copied_file_skip() {
             Op::Rows(vec![Row::Usage(420_000)]),
             Op::Hook(Hk::Tool),
         ];
-        check_fixed(p, "long_first_hook_and_copied_file_skip", ops, NSK);
+        // Over 1,600 rows can exceed one hook's scan budget, and a hook that has not reached the
+        // end of the file claims nothing, so row-for-row expectations do not apply: invariants only.
+        check_invariants_only(p, "long_first_hook_and_copied_file_skip", ops, NSK);
     });
 }
 
