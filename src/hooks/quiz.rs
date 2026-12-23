@@ -65,7 +65,9 @@ impl Quiz {
 
     fn record_read(&mut self, path: PathBuf, at: i64, tokens: Option<u64>) {
         let identity = path.file_name();
-        self.view.reads.retain(|known, _| known.file_name() != identity);
+        self.view
+            .reads
+            .retain(|known, _| known.file_name() != identity);
         if self.view.reads.len() == MAX_READS {
             self.remove_oldest_read();
         }
