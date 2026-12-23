@@ -2471,46 +2471,46 @@ fn quiz_synthetic_usage_preserves_real_read_age() {
 }
 
 #[test]
-fn quiz_compact_waits_for_claims_lock_and_resets_epoch() {
-    // why: budget extension makes the once-only compaction survive another session holding the global lock.
-    // catches: use the prompt/tool single try for compact and keep old-epoch skill ages.
-    let rig = HookRig::new(CLAUDE);
-    rig.turn(10_000);
-    rig.skill("quiz-before-contended-compact");
-    quiz_prompt(&rig);
-    append(
-        &rig.transcript,
-        json!({"type":"user","isCompactSummary":true}),
-    );
-    let locks = hook_ledger_locks(&rig);
-    let started = Instant::now();
-    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
-    assert!(
-        started.elapsed() < Duration::from_millis(200),
-        "prompt waited for the claims lock"
-    );
-    let payload = rig.event("SessionStart", Some("compact"));
-    let mut command = rig.command(SESSION);
-    command.args(["hook", "--provider", CLAUDE]);
-    let mut child = start(command, &payload.to_string());
-    std::thread::sleep(Duration::from_millis(300));
-    let was_waiting = child.try_wait().unwrap().is_none();
-    drop(locks);
-    let output = common::finish_within(child, Duration::from_secs(3));
-    successful_stdout(output, &payload);
-    assert!(
-        was_waiting,
-        "compact returned Busy instead of waiting for the claims lock"
-    );
-    rig.turn(110_000);
-    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
-    let rows = quiz_claims(&rig);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["outcome"], "empty");
-    assert_ne!(rows[0]["epoch"], "0");
-    rig.skill("quiz-post-contended-compact");
-    rig.turn(220_000);
-    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+fn quiz_scanner_resets_epoch_without_a_successful_compact_hook() {
+    // why: O1 replaces S3: launcher timeout or lock contention must not merge epochs.
+    // catches: rely on SessionStart to reset the quiz, or ignore an oversized compact prefix.
+    for mode in ["absent", "busy", "oversized", "sidechain"] {
+        let rig = HookRig::new(CLAUDE);
+        rig.turn(10_000);
+        let old = rig.skill("quiz-before-scanned-compact");
+        quiz_prompt(&rig);
+        let row = json!({"isCompactSummary":true,"isSidechain":mode == "sidechain",
+            "type":"user","message":{"content":if mode == "oversized" {"x".repeat(3 * 1024 * 1024)} else {String::new()}}});
+        append(&rig.transcript, row);
+        if mode == "busy" {
+            let locks = hook_ledger_locks(&rig);
+            let started = Instant::now();
+            rig.hook(&rig.event("SessionStart", Some("compact")));
+            assert!(started.elapsed() < Duration::from_millis(200), "compact waited for lock");
+            drop(locks);
+        }
+        rig.turn(110_000);
+        // Oversized records can need multiple hooks; no claim until the cursor catches up.
+        for _ in 0..3 { quiz_prompt(&rig); }
+        let rows = quiz_claims(&rig);
+        assert_eq!(rows.len(), 1, "{mode}");
+        if mode == "sidechain" {
+            assert_eq!(rows[0]["epoch"], "0");
+            assert_eq!(quiz_eligible(&rows[0]), vec![(old.parent().unwrap().to_str().unwrap().to_owned(), 10_000)]);
+            continue;
+        }
+        assert_ne!(rows[0]["epoch"], "0", "{mode}");
+        assert_eq!(rows[0]["outcome"], "empty", "{mode}");
+        let ledger: Value = serde_json::from_slice(&fs::read(rig.sandbox.state_root().join("hook-claims.json")).unwrap()).unwrap();
+        assert!(ledger[format!("claude-code:{SESSION}")]["quiz"]["reads"].as_object().unwrap().is_empty());
+        rig.hook(&rig.event("SessionStart", Some("compact")));
+        quiz_prompt(&rig);
+        assert_eq!(quiz_claims(&rig), rows, "replayed compact rearmed epoch: {mode}");
+        rig.skill("quiz-after-scanned-compact");
+        rig.turn(220_000);
+        assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1, "{mode}");
+        assert_eq!(quiz_claims(&rig).last().unwrap()["epoch"], rows[0]["epoch"]);
+    }
 }
 
 #[test]
@@ -2906,4 +2906,52 @@ fn quiz_read_cap_keeps_newest_and_evicts_oldest_with_path_ties() {
     assert_eq!(state.len(), 64);
     assert!(!state.contains_key(tied.parent().unwrap().to_str().unwrap()));
     assert!(state.contains_key(newest.parent().unwrap().to_str().unwrap()));
+}
+
+#[test]
+fn quiz_dense_scan_saves_progress_and_matches_a_single_scan() {
+    // why: O2 bounds dense parse/read work and persists progress before the launcher deadline.
+    // catches: ignore the dense-row budget, lose a partial cursor, or claim from a partial scan.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(10_000);
+    rig.skill("quiz-dense-old");
+    quiz_prompt(&rig);
+    let ledger_path = rig.sandbox.state_root().join("hook-claims.json");
+    let offset = || {
+        let ledger: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+        ledger[format!("claude-code:{SESSION}")]["quiz"]["cursor"]["offset"].as_u64().unwrap()
+    };
+    let mut previous = offset();
+    for _ in 0..2048 { rig.turn(150_000); }
+    rig.skill("quiz-dense-old");
+    rig.turn(200_000);
+    let end = fs::metadata(&rig.transcript).unwrap().len();
+    let mut hooks = 0;
+    while previous < end {
+        let context = quiz_prompt(&rig);
+        let after = offset();
+        let bytes = fs::read(&rig.transcript).unwrap();
+        let rows = bytes[previous as usize..after as usize].iter().filter(|byte| **byte == b'\n').count();
+        assert!(rows <= 256, "dense hook consumed {rows} rows");
+        assert!(after > previous && after - previous <= 2 * 1024 * 1024);
+        if after < end {
+            assert!(!context.contains("mcp__vigil__quiz"));
+            assert!(quiz_claims(&rig).is_empty());
+        }
+        previous = after;
+        hooks += 1;
+        assert!(hooks < 32);
+    }
+    assert!(hooks > 1);
+    let control = HookRig::new(CLAUDE);
+    control.turn(10_000);
+    control.skill("quiz-dense-old");
+    quiz_prompt(&control);
+    control.turn(150_000);
+    control.skill("quiz-dense-old");
+    control.turn(200_000);
+    quiz_prompt(&control);
+    let outcomes = |rig: &HookRig| quiz_claims(rig).into_iter().map(|row| (row["band"].clone(), row["outcome"].clone(), quiz_eligible(&row).into_iter().map(|(_, tokens)| tokens).collect::<Vec<_>>())).collect::<Vec<_>>();
+    assert_eq!(outcomes(&rig), outcomes(&control));
+    assert_eq!(quiz_claims(&rig).last().unwrap()["outcome"], "empty");
 }
