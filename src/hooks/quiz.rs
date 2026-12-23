@@ -51,7 +51,9 @@ struct ReadRecord {
 
 impl Quiz {
     fn remove_oldest_read(&mut self) {
-        let oldest = self.reads.iter()
+        let oldest = self
+            .reads
+            .iter()
             .min_by_key(|(path, read)| (read.at, *path))
             .map(|(path, _)| path.clone());
         if let Some(path) = oldest {
@@ -60,7 +62,10 @@ impl Quiz {
     }
 
     pub(super) fn upgraded() -> Self {
-        Self { skip_catchup: true, ..Self::default() }
+        Self {
+            skip_catchup: true,
+            ..Self::default()
+        }
     }
 
     pub(super) fn restart(&mut self, boundary: RestartRecord) {
@@ -121,8 +126,14 @@ impl Quiz {
             for line in bytes[start..end].split_inclusive(|byte| *byte == b'\n') {
                 // Skip building a JSON tree for unrelated rows; malformed rows still break usage
                 // [quiz_prefilter_preserves_unknown_after_malformed_non_candidate_row].
-                if ![b"\"usage\"".as_slice(), b"SKILL.md", b"Base directory for this skill:"]
-                    .iter().any(|needle| memchr::memmem::find(line, needle).is_some()) {
+                if ![
+                    b"\"usage\"".as_slice(),
+                    b"SKILL.md",
+                    b"Base directory for this skill:",
+                ]
+                .iter()
+                .any(|needle| memchr::memmem::find(line, needle).is_some())
+                {
                     if serde_json::from_slice::<&serde_json::value::RawValue>(line).is_err() {
                         self.tokens = None;
                     }
@@ -132,8 +143,10 @@ impl Quiz {
                     self.tokens = None;
                     continue;
                 };
-                if row["isSidechain"] == true || row["isCompactSummary"] == true
-                    || row["message"]["model"] == "<synthetic>" {
+                if row["isSidechain"] == true
+                    || row["isCompactSummary"] == true
+                    || row["message"]["model"] == "<synthetic>"
+                {
                     continue;
                 }
                 if row["type"] == "assistant" && row["message"].get("usage").is_some() {

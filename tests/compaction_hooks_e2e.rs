@@ -2428,14 +2428,16 @@ fn quiz_subagent_payload_cannot_consume_main_crossing() {
         quiz_prompt(&rig);
         rig.turn(110_000);
         let mut payload = rig.event("PostToolUse", None);
-        payload.as_object_mut().unwrap().extend(signal.as_object().unwrap().clone());
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(signal.as_object().unwrap().clone());
         assert!(!for_event(&rig, &payload).contains("mcp__vigil__quiz"));
         assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
         assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
         assert_eq!(quiz_claims(&rig).len(), 1);
     }
 }
-
 
 #[test]
 fn quiz_synthetic_usage_preserves_real_read_age() {
@@ -2444,16 +2446,26 @@ fn quiz_synthetic_usage_preserves_real_read_age() {
     let rig = HookRig::new(CLAUDE);
     rig.turn(150_000);
     quiz_prompt(&rig);
-    append(&rig.transcript, json!({"type":"assistant", "message":{
-        "model":"<synthetic>", "usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}
-    }}));
+    append(
+        &rig.transcript,
+        json!({"type":"assistant", "message":{
+            "model":"<synthetic>", "usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}
+        }}),
+    );
     let skill = rig.skill("quiz-synthetic-age");
     rig.turn(200_000);
     assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
     let rows = quiz_claims(&rig);
     assert_eq!(rows.last().unwrap()["outcome"], "empty");
-    let ledger: Value = serde_json::from_slice(&fs::read(rig.sandbox.state_root().join("hook-claims.json")).unwrap()).unwrap();
-    assert_eq!(ledger[format!("claude-code:{SESSION}")]["quiz"]["reads"][skill.parent().unwrap().to_str().unwrap()]["tokens"], 150_000);
+    let ledger: Value = serde_json::from_slice(
+        &fs::read(rig.sandbox.state_root().join("hook-claims.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        ledger[format!("claude-code:{SESSION}")]["quiz"]["reads"]
+            [skill.parent().unwrap().to_str().unwrap()]["tokens"],
+        150_000
+    );
     rig.turn(300_000);
     assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
 }
@@ -2466,11 +2478,17 @@ fn quiz_compact_waits_for_claims_lock_and_resets_epoch() {
     rig.turn(10_000);
     rig.skill("quiz-before-contended-compact");
     quiz_prompt(&rig);
-    append(&rig.transcript, json!({"type":"user","isCompactSummary":true}));
+    append(
+        &rig.transcript,
+        json!({"type":"user","isCompactSummary":true}),
+    );
     let locks = hook_ledger_locks(&rig);
     let started = Instant::now();
     assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
-    assert!(started.elapsed() < Duration::from_millis(200), "prompt waited for the claims lock");
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "prompt waited for the claims lock"
+    );
     let payload = rig.event("SessionStart", Some("compact"));
     let mut command = rig.command(SESSION);
     command.args(["hook", "--provider", CLAUDE]);
@@ -2480,7 +2498,10 @@ fn quiz_compact_waits_for_claims_lock_and_resets_epoch() {
     drop(locks);
     let output = common::finish_within(child, Duration::from_secs(3));
     successful_stdout(output, &payload);
-    assert!(was_waiting, "compact returned Busy instead of waiting for the claims lock");
+    assert!(
+        was_waiting,
+        "compact returned Busy instead of waiting for the claims lock"
+    );
     rig.turn(110_000);
     assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
     let rows = quiz_claims(&rig);
@@ -2503,11 +2524,16 @@ fn quiz_scan_resumes_within_budget_and_waits_for_end() {
     let ledger_path = rig.sandbox.state_root().join("hook-claims.json");
     let offset = || {
         let ledger: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
-        ledger[format!("claude-code:{SESSION}")]["quiz"]["cursor"]["offset"].as_u64().unwrap()
+        ledger[format!("claude-code:{SESSION}")]["quiz"]["cursor"]["offset"]
+            .as_u64()
+            .unwrap()
     };
     let mut previous = offset();
     for _ in 0..50 {
-        append(&rig.transcript, json!({"type":"user","message":{"content":"x".repeat(50_000)}}));
+        append(
+            &rig.transcript,
+            json!({"type":"user","message":{"content":"x".repeat(50_000)}}),
+        );
     }
     rig.turn(150_000);
     rig.skill("quiz-budget-reread");
@@ -2515,7 +2541,11 @@ fn quiz_scan_resumes_within_budget_and_waits_for_end() {
     let end = fs::metadata(&rig.transcript).unwrap().len();
     let first = quiz_prompt(&rig);
     let after = offset();
-    assert!(after - previous <= 2*1024*1024, "cursor advanced {} bytes", after - previous);
+    assert!(
+        after - previous <= 2 * 1024 * 1024,
+        "cursor advanced {} bytes",
+        after - previous
+    );
     assert!(after < end, "fixture must need another hook");
     assert!(!first.contains("mcp__vigil__quiz"));
     assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
@@ -2523,7 +2553,7 @@ fn quiz_scan_resumes_within_budget_and_waits_for_end() {
     while previous < end {
         let context = quiz_prompt(&rig);
         let after = offset();
-        assert!(after > previous && after - previous <= 2*1024*1024);
+        assert!(after > previous && after - previous <= 2 * 1024 * 1024);
         if after < end {
             assert!(!context.contains("mcp__vigil__quiz"));
             assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
@@ -2539,7 +2569,21 @@ fn quiz_scan_resumes_within_budget_and_waits_for_end() {
     control.skill("quiz-budget-reread");
     control.turn(200_000);
     quiz_prompt(&control);
-    let outcomes = |rig: &HookRig| quiz_claims(rig).iter().map(|row| (row["band"].clone(), row["outcome"].clone(), quiz_eligible(row).into_iter().map(|(_, tokens)| tokens).collect::<Vec<_>>())).collect::<Vec<_>>();
+    let outcomes = |rig: &HookRig| {
+        quiz_claims(rig)
+            .iter()
+            .map(|row| {
+                (
+                    row["band"].clone(),
+                    row["outcome"].clone(),
+                    quiz_eligible(row)
+                        .into_iter()
+                        .map(|(_, tokens)| tokens)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
     assert_eq!(outcomes(&rig), outcomes(&control));
     assert_eq!(quiz_claims(&rig).last().unwrap()["outcome"], "empty");
 }
@@ -2552,7 +2596,10 @@ fn quiz_upgraded_entry_skips_catchup_then_triggers_new_band() {
     quiz_prompt(&rig);
     let path = rig.sandbox.state_root().join("hook-claims.json");
     let mut ledger: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    ledger[format!("claude-code:{SESSION}")].as_object_mut().unwrap().remove("quiz");
+    ledger[format!("claude-code:{SESSION}")]
+        .as_object_mut()
+        .unwrap()
+        .remove("quiz");
     write(&path, &ledger.to_string());
     rig.turn(10_000);
     let skill = rig.skill("quiz-before-upgrade");
@@ -2570,7 +2617,10 @@ fn quiz_upgraded_entry_skips_catchup_then_triggers_new_band() {
     assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
     let rows = quiz_claims(&rig);
     assert_eq!(rows.len(), 4);
-    assert_eq!(quiz_eligible(rows.last().unwrap()), vec![(skill.parent().unwrap().display().to_string(), 10_000)]);
+    assert_eq!(
+        quiz_eligible(rows.last().unwrap()),
+        vec![(skill.parent().unwrap().display().to_string(), 10_000)]
+    );
 }
 
 #[test]
@@ -2580,16 +2630,22 @@ fn quiz_read_rows_own_usage_precedes_its_skill_record() {
     let rig = HookRig::new(CLAUDE);
     rig.turn(10_000);
     let path = rig.skill("quiz-own-row-usage");
-    append(&rig.transcript, json!({"type":"assistant","message":{
-        "model":MODEL,"usage":{"input_tokens":90_000},
-        "content":[{"type":"tool_use","name":"Read","input":{"file_path":path}}]
-    }}));
+    append(
+        &rig.transcript,
+        json!({"type":"assistant","message":{
+            "model":MODEL,"usage":{"input_tokens":90_000},
+            "content":[{"type":"tool_use","name":"Read","input":{"file_path":path}}]
+        }}),
+    );
     rig.turn(180_000);
     assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
     assert_eq!(quiz_claims(&rig).last().unwrap()["outcome"], "empty");
     rig.turn(200_000);
     assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
-    assert_eq!(quiz_eligible(quiz_claims(&rig).last().unwrap()), vec![(path.parent().unwrap().display().to_string(),90_000)]);
+    assert_eq!(
+        quiz_eligible(quiz_claims(&rig).last().unwrap()),
+        vec![(path.parent().unwrap().display().to_string(), 90_000)]
+    );
 }
 
 #[test]
@@ -2599,17 +2655,23 @@ fn quiz_sidechain_transcript_usage_and_reads_are_ignored() {
     let rig = HookRig::new(CLAUDE);
     rig.turn(150_000);
     let path = rig.skill("quiz-main-transcript-age");
-    append(&rig.transcript, json!({"type":"assistant","isSidechain":true,"message":{
-        "model":MODEL,"usage":{"input_tokens":1_000},
-        "content":[{"type":"tool_use","name":"Read","input":{"file_path":path}}]
-    }}));
+    append(
+        &rig.transcript,
+        json!({"type":"assistant","isSidechain":true,"message":{
+            "model":MODEL,"usage":{"input_tokens":1_000},
+            "content":[{"type":"tool_use","name":"Read","input":{"file_path":path}}]
+        }}),
+    );
     let main = rig.skill("quiz-after-sidechain-row");
     rig.turn(200_000);
     assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
     assert_eq!(quiz_claims(&rig).last().unwrap()["outcome"], "empty");
     rig.turn(300_000);
     assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
-    let mut expected = vec![(path.parent().unwrap().display().to_string(),150_000),(main.parent().unwrap().display().to_string(),150_000)];
+    let mut expected = vec![
+        (path.parent().unwrap().display().to_string(), 150_000),
+        (main.parent().unwrap().display().to_string(), 150_000),
+    ];
     expected.sort();
     assert_eq!(quiz_eligible(quiz_claims(&rig).last().unwrap()), expected);
 }
@@ -2627,7 +2689,10 @@ fn quiz_ledger_accepts_one_hundred_twenty_nine_live_sessions() {
     }
     let rows = quiz_claims(&rig);
     assert_eq!(rows.len(), 129);
-    let ledger: Value = serde_json::from_slice(&fs::read(rig.sandbox.state_root().join("hook-claims.json")).unwrap()).unwrap();
+    let ledger: Value = serde_json::from_slice(
+        &fs::read(rig.sandbox.state_root().join("hook-claims.json")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(ledger.as_object().unwrap().len(), 129);
     assert!(ledger.get("claude-code:capacity-0").is_some());
     assert!(ledger.get("claude-code:capacity-128").is_some());
@@ -2642,7 +2707,9 @@ fn quiz_full_reads_remain_bounded_in_a_full_session_ledger() {
     quiz_prompt(&rig);
     let path = rig.sandbox.state_root().join("hook-claims.json");
     let baseline: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    for index in 0..64 { rig.skill(&format!("quiz-cap-{index:02}")); }
+    for index in 0..64 {
+        rig.skill(&format!("quiz-cap-{index:02}"));
+    }
     quiz_prompt(&rig);
     let state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let key = format!("claude-code:{SESSION}");
@@ -2650,20 +2717,35 @@ fn quiz_full_reads_remain_bounded_in_a_full_session_ledger() {
     assert_eq!(reads.len(), 64, "quiz read cap");
     let mut entry = baseline[&key].clone();
     entry["quiz"] = state[&key]["quiz"].clone();
-    let ledger: serde_json::Map<String, Value> = (0..512).map(|index| (format!("claude-code:full-{index}"),entry.clone())).collect();
+    let ledger: serde_json::Map<String, Value> = (0..512)
+        .map(|index| (format!("claude-code:full-{index}"), entry.clone()))
+        .collect();
     let seeded = Value::Object(ledger).to_string();
-    println!("SATURATED_LEDGER sessions=512 reads_per_session=64 bytes={} limit={} per_entry={}", seeded.len(), 4*1024*1024, entry.to_string().len());
-    assert!(seeded.len() < 4*1024*1024, "512 sessions with 64 reads require {} bytes; limit {}",seeded.len(),4*1024*1024);
+    println!(
+        "SATURATED_LEDGER sessions=512 reads_per_session=64 bytes={} limit={} per_entry={}",
+        seeded.len(),
+        4 * 1024 * 1024,
+        entry.to_string().len()
+    );
+    assert!(
+        seeded.len() < 4 * 1024 * 1024,
+        "512 sessions with 64 reads require {} bytes; limit {}",
+        seeded.len(),
+        4 * 1024 * 1024
+    );
     write(&path, &seeded);
     rig.turn(110_000);
     let mut event = rig.event("UserPromptSubmit", None);
     event["session_id"] = json!("full-511");
-    assert_eq!(for_event(&rig, &event).matches("mcp__vigil__quiz").count(), 1);
+    assert_eq!(
+        for_event(&rig, &event).matches("mcp__vigil__quiz").count(),
+        1
+    );
     let bytes = fs::read(&path).unwrap();
-    assert!(bytes.len() < 4*1024*1024, "{} bytes",bytes.len());
+    assert!(bytes.len() < 4 * 1024 * 1024, "{} bytes", bytes.len());
     let final_state: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(final_state.as_object().unwrap().len(), 512);
-    assert_eq!(final_state["claude-code:full-511"]["quiz"]["band"],100_000);
+    assert_eq!(final_state["claude-code:full-511"]["quiz"]["band"], 100_000);
     assert_eq!(quiz_eligible(quiz_claims(&rig).last().unwrap()).len(), 64);
 }
 
@@ -2676,8 +2758,11 @@ fn quiz_partial_last_row_preserves_usage_until_completed() {
     let skill = rig.skill("quiz-partial-load");
     quiz_prompt(&rig);
     let row = json!({"type":"user","message":{"content":format!("Base directory for this skill: {}",skill.parent().unwrap().display())}}).to_string();
-    let split = row.len()/2;
-    let mut file = OpenOptions::new().append(true).open(&rig.transcript).unwrap();
+    let split = row.len() / 2;
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(&rig.transcript)
+        .unwrap();
     file.write_all(&row.as_bytes()[..split]).unwrap();
     assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
     assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
@@ -2685,7 +2770,10 @@ fn quiz_partial_last_row_preserves_usage_until_completed() {
     file.write_all(b"\n").unwrap();
     rig.turn(110_000);
     assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
-    assert_eq!(quiz_eligible(&quiz_claims(&rig)[0]), vec![(skill.parent().unwrap().display().to_string(),10_000)]);
+    assert_eq!(
+        quiz_eligible(&quiz_claims(&rig)[0]),
+        vec![(skill.parent().unwrap().display().to_string(), 10_000)]
+    );
 }
 
 #[test]
@@ -2715,7 +2803,7 @@ fn quiz_observe_and_claim_errors_reach_hook_stderr() {
     // why: budget extension makes persistent missing-transcript and log-open failures diagnosable without breaking hooks.
     // catches: suppress observe errors with is_ok or claim errors with if let Ok.
     let rig = HookRig::new(CLAUDE);
-    let mut missing = rig.event("PostToolUse",None);
+    let mut missing = rig.event("PostToolUse", None);
     missing["transcript_path"] = json!(rig.sandbox.input("missing-transcript"));
     let output = common::finish_within(rig.spawn_hook(&missing), Duration::from_secs(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("vigil: quiz observe:"));
@@ -2726,7 +2814,7 @@ fn quiz_observe_and_claim_errors_reach_hook_stderr() {
     let path = rig.sandbox.state_root().join("quiz-claims.jsonl");
     fs::create_dir(&path).unwrap();
     rig.turn(110_000);
-    let payload = rig.event("PostToolUse",None);
+    let payload = rig.event("PostToolUse", None);
     let output = common::finish_within(rig.spawn_hook(&payload), Duration::from_secs(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("vigil: quiz claim:"));
     assert!(!successful_stdout(output, &payload).contains("mcp__vigil__quiz"));
@@ -2740,14 +2828,20 @@ fn quiz_prefilter_preserves_unknown_after_malformed_non_candidate_row() {
     // catches: skip malformed rows solely because their bytes contain no usage or skill needle.
     let rig = HookRig::new(CLAUDE);
     rig.turn(10_000);
-    let mut file = OpenOptions::new().append(true).open(&rig.transcript).unwrap();
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(&rig.transcript)
+        .unwrap();
     file.write_all(b"{broken\n").unwrap();
     rig.skill("quiz-after-unclassifiable-row");
     rig.turn(9_000);
     let control = rig.skill("quiz-prefilter-control");
     rig.turn(110_000);
-    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(),1);
-    assert_eq!(quiz_eligible(&quiz_claims(&rig)[0]),vec![(control.parent().unwrap().display().to_string(),9_000)]);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    assert_eq!(
+        quiz_eligible(&quiz_claims(&rig)[0]),
+        vec![(control.parent().unwrap().display().to_string(), 9_000)]
+    );
 }
 
 #[test]
@@ -2760,26 +2854,40 @@ fn quiz_read_cap_keeps_newest_and_evicts_oldest_with_path_ties() {
     let mut oldest = PathBuf::new();
     let mut tied = PathBuf::new();
     for index in 0..64 {
-        let name = match index { 0 => "quiz-m-oldest".to_owned(), 1 => "quiz-n-tied".to_owned(), _ => format!("quiz-z-later-{index:02}") };
+        let name = match index {
+            0 => "quiz-m-oldest".to_owned(),
+            1 => "quiz-n-tied".to_owned(),
+            _ => format!("quiz-z-later-{index:02}"),
+        };
         let path = rig.skill(&name);
-        if index == 0 { oldest = path.clone(); }
-        if index == 1 { tied = path.clone(); }
+        if index == 0 {
+            oldest = path.clone();
+        }
+        if index == 1 {
+            tied = path.clone();
+        }
         let at = base + TimeDelta::seconds(if index < 2 { 0 } else { index });
-        append(&rig.transcript, json!({"type":"assistant","timestamp":at.to_rfc3339(),"message":{
-            "content":[{"type":"tool_use","name":"Read","input":{"file_path":path}}]
-        }}));
+        append(
+            &rig.transcript,
+            json!({"type":"assistant","timestamp":at.to_rfc3339(),"message":{
+                "content":[{"type":"tool_use","name":"Read","input":{"file_path":path}}]
+            }}),
+        );
     }
     quiz_prompt(&rig);
     let ledger_path = rig.sandbox.state_root().join("hook-claims.json");
     let reads = || {
         let state: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
-        state[format!("claude-code:{SESSION}")]["quiz"]["reads"].as_object().unwrap().clone()
+        state[format!("claude-code:{SESSION}")]["quiz"]["reads"]
+            .as_object()
+            .unwrap()
+            .clone()
     };
-    assert_eq!(reads().len(),64);
+    assert_eq!(reads().len(), 64);
     let newest = rig.skill("quiz-a-newest");
     quiz_prompt(&rig);
     let state = reads();
-    assert_eq!(state.len(),64);
+    assert_eq!(state.len(), 64);
     assert!(!state.contains_key(oldest.parent().unwrap().to_str().unwrap()));
     assert!(state.contains_key(tied.parent().unwrap().to_str().unwrap()));
     assert!(state.contains_key(newest.parent().unwrap().to_str().unwrap()));
@@ -2787,12 +2895,15 @@ fn quiz_read_cap_keeps_newest_and_evicts_oldest_with_path_ties() {
     rig.skill("quiz-a-newest");
     quiz_prompt(&rig);
     let state = reads();
-    assert_eq!(state.len(),64);
-    assert_eq!(state[newest.parent().unwrap().to_str().unwrap()]["tokens"],150_000);
+    assert_eq!(state.len(), 64);
+    assert_eq!(
+        state[newest.parent().unwrap().to_str().unwrap()]["tokens"],
+        150_000
+    );
     rig.skill("quiz-b-next-newest");
     quiz_prompt(&rig);
     let state = reads();
-    assert_eq!(state.len(),64);
+    assert_eq!(state.len(), 64);
     assert!(!state.contains_key(tied.parent().unwrap().to_str().unwrap()));
     assert!(state.contains_key(newest.parent().unwrap().to_str().unwrap()));
 }

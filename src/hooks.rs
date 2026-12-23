@@ -29,7 +29,7 @@ use std::{
 
 const CLAIMS_FILE: &str = "hook-claims.json";
 const SUMMARY: &str = include_str!("hooks/copy/summary.txt");
-const LEDGER_LIMIT: u64 = 2 * 1024 * 1024;
+const LEDGER_LIMIT: u64 = 4 * 1024 * 1024;
 const MAX_SESSIONS: usize = 512;
 const RESUME_DAYS: i64 = 30;
 
@@ -233,7 +233,8 @@ pub fn run(
                     }
                 }
             }
-            if provider == Provider::ClaudeCode && !payload.is_subagent()
+            if provider == Provider::ClaudeCode
+                && !payload.is_subagent()
                 && let Some(path) = &payload.transcript_path
             {
                 match claim.quiz.observe(path, payload.cwd.as_deref(), &dirs) {
@@ -241,11 +242,11 @@ pub fn run(
                     Ok(()) if matches!(event, Event::Prompt | Event::Tool) => {
                         match claim.quiz.claim(vigil.store.root(), session) {
                             Ok(Some(instruction)) => lines.push(instruction),
-                            Ok(None) => {},
+                            Ok(None) => {}
                             Err(error) => eprintln!("vigil: quiz claim: {error}"),
                         }
                     }
-                    Ok(()) => {},
+                    Ok(()) => {}
                 }
             }
             lines.extend(skills);
