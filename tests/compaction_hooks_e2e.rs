@@ -2613,3 +2613,53 @@ fn quiz_sidechain_transcript_usage_and_reads_are_ignored() {
     expected.sort();
     assert_eq!(quiz_eligible(quiz_claims(&rig).last().unwrap()), expected);
 }
+
+#[test]
+fn quiz_ledger_accepts_one_hundred_twenty_nine_live_sessions() {
+    // why: budget extension pins P1 at the old hard limit through real hook claims.
+    // catches: retain the 128-session cap or evict a live session to admit the 129th.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(100_000);
+    for index in 0..129 {
+        let mut event = rig.event("UserPromptSubmit", None);
+        event["session_id"] = json!(format!("capacity-{index}"));
+        for_event(&rig, &event);
+    }
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows.len(), 129);
+    let ledger: Value = serde_json::from_slice(&fs::read(rig.sandbox.state_root().join("hook-claims.json")).unwrap()).unwrap();
+    assert_eq!(ledger.as_object().unwrap().len(), 129);
+    assert!(ledger.get("claude-code:capacity-0").is_some());
+    assert!(ledger.get("claude-code:capacity-128").is_some());
+}
+
+#[test]
+fn quiz_full_reads_remain_bounded_in_a_full_session_ledger() {
+    // why: budget extension makes the 512-session capacity fit the 2 MiB ledger with saturated quiz reads.
+    // catches: keep every skill read, or allow the expanded ledger to exceed its writer's size limit.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(10_000);
+    quiz_prompt(&rig);
+    let path = rig.sandbox.state_root().join("hook-claims.json");
+    let baseline: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for index in 0..24 { rig.skill(&format!("quiz-cap-{index:02}")); }
+    quiz_prompt(&rig);
+    let state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let key = format!("claude-code:{SESSION}");
+    let reads = state[&key]["quiz"]["reads"].as_object().unwrap();
+    assert_eq!(reads.len(), 8, "quiz read cap");
+    let mut entry = baseline[&key].clone();
+    entry["quiz"] = state[&key]["quiz"].clone();
+    let ledger: serde_json::Map<String, Value> = (0..512).map(|index| (format!("claude-code:full-{index}"),entry.clone())).collect();
+    write(&path, &Value::Object(ledger).to_string());
+    rig.turn(110_000);
+    let mut event = rig.event("UserPromptSubmit", None);
+    event["session_id"] = json!("full-511");
+    assert_eq!(for_event(&rig, &event).matches("mcp__vigil__quiz").count(), 1);
+    let bytes = fs::read(&path).unwrap();
+    assert!(bytes.len() < 2*1024*1024, "{} bytes",bytes.len());
+    let final_state: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(final_state.as_object().unwrap().len(), 512);
+    assert_eq!(final_state["claude-code:full-511"]["quiz"]["band"],100_000);
+    assert_eq!(quiz_eligible(quiz_claims(&rig).last().unwrap()).len(), 8);
+}
