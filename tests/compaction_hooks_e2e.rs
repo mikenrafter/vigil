@@ -520,7 +520,10 @@ fn hook_claims_use_native_identity_and_reject_missing_identity() {
     assert_eq!(json_output(&rig.hook(&missing)), json!({}));
     assert_eq!(common::list_files(&rig.sandbox.state_root()), before);
     rig.hook(&pre);
-    append(&rig.transcript, json!({"type":"user", "isCompactSummary":true}));
+    append(
+        &rig.transcript,
+        json!({"type":"user", "isCompactSummary":true}),
+    );
     let first = hook_context(&rig.hook(&restart), "SessionStart");
     assert_eq!(
         first.contains("hold-native-one") && !first.contains("hold-native-two"),
@@ -1382,7 +1385,10 @@ fn restart_recovers_after_precompact_claim_contention() {
             .contains("Carry forward")
     );
     drop(lock);
-    append(&rig.transcript, json!({"type":"user", "isCompactSummary":true}));
+    append(
+        &rig.transcript,
+        json!({"type":"user", "isCompactSummary":true}),
+    );
     assert!(for_event(&rig, &restart).contains("next-compaction-hold"));
     assert_eq!(json_output(&rig.hook(&restart)), json!({}));
 }
@@ -1406,8 +1412,14 @@ fn confirmed_restarts_deliver_each_transcript_position_once() {
         .open(&obsolete_lock)
         .unwrap();
     let _lock = lock_file(&obsolete_lock);
-    assert!(rig.hook(&rig.event("PreCompact", None)).contains("Carry forward"));
-    append(&rig.transcript, json!({"type":"user", "isCompactSummary":true}));
+    assert!(
+        rig.hook(&rig.event("PreCompact", None))
+            .contains("Carry forward")
+    );
+    append(
+        &rig.transcript,
+        json!({"type":"user", "isCompactSummary":true}),
+    );
     rig.hold(SESSION, "second-restart-hold");
     let context = for_event(&rig, &restart);
     assert_eq!(context.contains("second-restart-hold"), true, "{context}");
@@ -1583,11 +1595,29 @@ fn oversized_owned_hold_marks_the_restart_scan_incomplete() {
     let hold = "large-owned-hold";
     let a = format!("a={}", "a".repeat(70_000));
     let b = format!("b={}", "b".repeat(70_000));
-    rig.cli(SESSION, &[
-        "hold", "--id", hold, "--orchestrator", "false",
-        "--for", "none", "--label", "active", "--meta", &a, "--meta", &b,
-    ]);
-    let path = rig.sandbox.state_root().join("watches").join(format!("{hold}.json"));
+    rig.cli(
+        SESSION,
+        &[
+            "hold",
+            "--id",
+            hold,
+            "--orchestrator",
+            "false",
+            "--for",
+            "none",
+            "--label",
+            "active",
+            "--meta",
+            &a,
+            "--meta",
+            &b,
+        ],
+    );
+    let path = rig
+        .sandbox
+        .state_root()
+        .join("watches")
+        .join(format!("{hold}.json"));
     assert!(fs::metadata(path).unwrap().len() > 128 * 1024);
     let listed = rig.cli(SESSION, &["list"]);
     assert!(listed.to_string().contains(hold));
@@ -1826,7 +1856,10 @@ fn staged_claude_hooks_leave_workq_to_the_legacy_hook() {
     assert_eq!(actions, [json!("capture"), json!("snapshot")]);
 
     fs::write(&calls, "").unwrap();
-    append(&rig.transcript, json!({"type":"user", "isCompactSummary":true}));
+    append(
+        &rig.transcript,
+        json!({"type":"user", "isCompactSummary":true}),
+    );
     deliver("prompt", &prompt, "0");
     deliver("compact", &restart, "0");
     assert_eq!(fs::read_to_string(&calls).unwrap(), "");
@@ -1924,13 +1957,13 @@ fn quiz_read_uses_preceding_usage_across_incremental_hooks() {
     let recent = rig.skill("quiz-recent");
     rig.turn(131_000); // 131000 - (7000 + 11000 + 13000) = exactly 100000.
     let context = quiz_prompt(&rig);
-    assert_eq!(context.matches("mcp__vigil__quiz").count(), 1, "{context}");
     let rows = quiz_claims(&rig);
-    assert_eq!(rows.len(), 1);
     assert_eq!(
-        quiz_eligible(&rows[0]),
+        rows.iter().flat_map(quiz_eligible).collect::<Vec<_>>(),
         vec![(old.parent().unwrap().display().to_string(), 31_000)]
     );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(context.matches("mcp__vigil__quiz").count(), 1, "{context}");
     assert!(!context.contains(recent.parent().unwrap().to_str().unwrap()));
 }
 
@@ -1949,13 +1982,13 @@ fn quiz_unknown_reads_are_not_zero_and_reread_replaces_age() {
     rig.skill("quiz-one-token-too-young");
     rig.turn(120_000);
     let context = quiz_prompt(&rig);
-    assert_eq!(context.matches("mcp__vigil__quiz").count(), 1, "{context}");
     let rows = quiz_claims(&rig);
-    assert_eq!(rows.len(), 1);
     assert_eq!(
-        quiz_eligible(&rows[0]),
+        rows.iter().flat_map(quiz_eligible).collect::<Vec<_>>(),
         vec![(control.parent().unwrap().display().to_string(), 20_000)]
     );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(context.matches("mcp__vigil__quiz").count(), 1, "{context}");
 }
 
 #[test]
@@ -1982,6 +2015,9 @@ fn quiz_jump_logs_each_skipped_band_and_opaque_trigger() {
         assert_eq!(row["measured_tokens"], 300_000);
         assert_eq!(row["outcome"], outcome);
     }
+    assert_eq!(quiz_eligible(&rows[0]), vec![]);
+    assert_eq!(quiz_eligible(&rows[1]), vec![]);
+    assert_eq!(rows[0]["epoch"], "0");
     assert!(rows[0]["quiz_id"].is_null());
     assert!(rows[1]["quiz_id"].is_null());
     assert_eq!(
@@ -2113,7 +2149,7 @@ fn quiz_unconfirmed_restart_preserves_claims_and_read_ages() {
 
 #[test]
 fn quiz_unusable_usage_keeps_read_unknown_until_a_known_reread() {
-    // why: Behaviour 1 treats missing, oversized and truncated usage as unknown rather than an ancient zero count.
+    // why: Behaviour 1 treats missing, oversized and malformed usage as unknown rather than an ancient zero count.
     // catches: manufacture zero tokens for unreadable history or silently discard a later known reread.
     for prefix in [
         String::new(),
@@ -2156,16 +2192,214 @@ fn quiz_bands_start_at_exact_boundaries_and_stop_at_four_hundred_k() {
     rig.turn(3_000);
     rig.skill("quiz-boundaries");
     for (tokens, count, triggers) in [
-        (99_999, 0, 0), (100_000, 1, 0), (199_999, 1, 0),
-        (200_000, 2, 1), (299_999, 2, 0), (300_000, 3, 1),
-        (399_999, 3, 0), (400_000, 4, 1), (500_000, 4, 0),
+        (99_999, 0, 0),
+        (100_000, 1, 0),
+        (199_999, 1, 0),
+        (200_000, 2, 1),
+        (299_999, 2, 0),
+        (300_000, 3, 1),
+        (399_999, 3, 0),
+        (400_000, 4, 1),
+        (500_000, 4, 0),
     ] {
         rig.turn(tokens);
         let context = quiz_prompt(&rig);
-        assert_eq!(context.matches("mcp__vigil__quiz").count(), triggers, "at {tokens}: {context}");
+        assert_eq!(
+            context.matches("mcp__vigil__quiz").count(),
+            triggers,
+            "at {tokens}: {context}"
+        );
         assert_eq!(quiz_claims(&rig).len(), count, "at {tokens}");
     }
     let rows = quiz_claims(&rig);
-    assert_eq!(rows.iter().map(|row| row["band"].as_u64().unwrap()).collect::<Vec<_>>(),
-        vec![100_000,200_000,300_000,400_000]);
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["band"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![100_000, 200_000, 300_000, 400_000]
+    );
+}
+
+#[test]
+fn quiz_skill_tool_load_uses_its_preceding_usage() {
+    // why: budget extension closes G16: the usual Skill-tool path must carry a read count.
+    // catches: attach usage only to Read tool_use records, leaving Skill-tool reads unknown.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(17_000);
+    let path = rig.sandbox.home().join(".claude/skills/quiz-skill-tool");
+    write(&path.join("SKILL.md"), "# Skill-tool fixture\n");
+    append(
+        &rig.transcript,
+        json!({"type":"user", "timestamp":Utc::now().to_rfc3339(),
+        "message":{"role":"user","content":format!("Base directory for this skill: {}\n\n# Skill-tool fixture", path.display())}}),
+    );
+    rig.turn(117_000);
+    quiz_prompt(&rig);
+    assert_eq!(
+        quiz_claims(&rig)
+            .iter()
+            .flat_map(quiz_eligible)
+            .collect::<Vec<_>>(),
+        vec![(path.display().to_string(), 17_000)]
+    );
+}
+
+#[test]
+fn quiz_unknown_reread_replaces_known_age() {
+    // why: budget extension closes G17: preserving a known count on an unknown reread mis-quizzes a fresh skill.
+    // catches: merge unknown rereads by retaining the previous known count.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(10_000);
+    rig.skill("quiz-unknown-reread");
+    quiz_prompt(&rig);
+    append(
+        &rig.transcript,
+        json!({"type":"assistant","padding":"x".repeat(2*1024*1024+1),
+        "message":{"usage":{"input_tokens":50_000}}}),
+    );
+    rig.skill("quiz-unknown-reread");
+    rig.turn(20_000);
+    let control = rig.skill("quiz-reread-positive-control");
+    rig.turn(200_000);
+    quiz_prompt(&rig);
+    let rows = quiz_claims(&rig);
+    assert_eq!(
+        rows.iter().flat_map(quiz_eligible).collect::<Vec<_>>(),
+        vec![(control.parent().unwrap().display().to_string(), 20_000)]
+    );
+    assert_eq!(rows.last().unwrap()["outcome"], "triggered");
+}
+
+#[test]
+fn quiz_bad_usage_breaks_the_last_good_count() {
+    // why: budget extension closes G18 with the same oracle for malformed and oversize records after good usage.
+    // catches: carry the last good usage across an unusable line instead of recording unknown.
+    for bad in [
+        "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":10000\n".to_owned(),
+        format!(
+            "{}\n",
+            json!({"type":"assistant","padding":"x".repeat(2*1024*1024+1),
+            "message":{"usage":{"input_tokens":10_000}}})
+        ),
+    ] {
+        let rig = HookRig::new(CLAUDE);
+        rig.turn(5_000);
+        OpenOptions::new()
+            .append(true)
+            .open(&rig.transcript)
+            .unwrap()
+            .write_all(bad.as_bytes())
+            .unwrap();
+        rig.skill("quiz-bad-usage");
+        rig.turn(9_000);
+        let control = rig.skill("quiz-good-usage-control");
+        rig.turn(110_000);
+        quiz_prompt(&rig);
+        assert_eq!(
+            quiz_claims(&rig)
+                .iter()
+                .flat_map(quiz_eligible)
+                .collect::<Vec<_>>(),
+            vec![(control.parent().unwrap().display().to_string(), 9_000)],
+            "bad bytes: {}",
+            bad.len()
+        );
+    }
+}
+
+#[test]
+fn quiz_unscanned_pre_summary_read_stays_in_old_epoch() {
+    // why: budget extension closes G19: a delayed scan cannot move a pre-summary read into the new epoch.
+    // catches: reset the epoch before scanning the unobserved prefix ending at the compact summary.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(10_000);
+    rig.skill("quiz-unscanned-old");
+    rig.compact(); // No earlier prompt/tool hook has scanned this read.
+    rig.turn(140_001);
+    let fresh = rig.skill("quiz-new-epoch-control");
+    rig.turn(240_000); // fresh is 99,999 old, so this band must be empty.
+    quiz_prompt(&rig);
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["outcome"], "empty");
+    assert_eq!(quiz_eligible(&rows[1]), vec![]);
+    rig.turn(300_000);
+    quiz_prompt(&rig);
+    assert_eq!(
+        quiz_eligible(quiz_claims(&rig).last().unwrap()),
+        vec![(fresh.parent().unwrap().display().to_string(), 140_001)]
+    );
+}
+
+#[test]
+fn quiz_first_post_compact_prompt_cannot_claim_from_old_usage() {
+    // why: budget extension closes G20 before any feature-presence assertion can mask stale measurement.
+    // catches: use the pre-summary usage for the first prompt after a confirmed compaction.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(10_000);
+    rig.skill("quiz-old-measurement");
+    rig.turn(250_000);
+    quiz_prompt(&rig);
+    let before = quiz_claims(&rig);
+    rig.compact();
+    quiz_prompt(&rig);
+    assert_eq!(
+        quiz_claims(&rig),
+        before,
+        "no post-summary usage: no new epoch band claims"
+    );
+    rig.turn(100_000);
+    quiz_prompt(&rig);
+    let after = quiz_claims(&rig);
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(after.last().unwrap()["band"], 100_000);
+    assert_eq!(after.last().unwrap()["outcome"], "empty");
+}
+
+#[test]
+fn quiz_ids_are_fresh_hex_across_sessions_at_the_same_band() {
+    // why: budget extension closes G21: equal bands and epoch numbers must still get independent 128-bit ids.
+    // catches: constant, band-derived, or epoch-and-band-derived ids; use a non-hex identifier.
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let rig = HookRig::new(CLAUDE);
+        rig.turn(10_000);
+        rig.skill("quiz-id");
+        rig.turn(110_000);
+        quiz_prompt(&rig);
+        let rows = quiz_claims(&rig);
+        assert_eq!(rows.len(), 1);
+        let id = rows[0]["quiz_id"].as_str().expect("triggered claim id");
+        assert_eq!(id.len(), 32, "128-bit hex id");
+        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()), "{id}");
+        ids.push(id.to_owned());
+    }
+    ids.sort();
+    ids.dedup();
+    assert_eq!(
+        ids.len(),
+        3,
+        "fresh random ids even for the same band and session id"
+    );
+}
+
+#[test]
+fn quiz_trigger_instruction_golden() {
+    // why: budget extension closes G14: whole model-visible instruction pins privacy and the tool contract.
+    // catches: add a question or skill name, omit the quiz call, or change the complete trigger copy.
+    let rig = HookRig::new(CLAUDE);
+    set_threshold(&rig, 900_000); // Keep unrelated advice out of the golden.
+    rig.turn(10_000);
+    rig.skill("quiz-private-name");
+    rig.turn(110_000);
+    let context = for_event(&rig, &rig.event("PostToolUse", None));
+    let rows = quiz_claims(&rig);
+    let id = rows
+        .first()
+        .and_then(|row| row["quiz_id"].as_str())
+        .unwrap_or("<absent-id>");
+    assert_eq!(
+        context.replace(id, "<quiz-id>"),
+        "Call mcp__vigil__quiz with quiz_id \"<quiz-id>\"."
+    );
 }
