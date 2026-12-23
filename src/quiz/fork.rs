@@ -227,6 +227,12 @@ fn parse_output(raw: &str, claim: &Value) -> anyhow::Result<Value> {
     let mut fields = json!({"state":"done"});
     let text = if claim["provider"] == "claude" {
         let envelope: Value = serde_json::from_str(raw)?;
+        if envelope["permission_denials"]
+            .as_array()
+            .is_some_and(|denials| denials.iter().any(|denial| denial["tool_name"] == "Read"))
+        {
+            bail!("read denied");
+        }
         if envelope["is_error"] == true {
             bail!("provider reported error");
         }
