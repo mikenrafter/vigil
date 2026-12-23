@@ -3894,9 +3894,14 @@ fn quiz_copied_transcript_keeps_epoch_id_and_claimed_bands() {
         quiz_turn(&rig, 10_000);
         quiz_skill(&rig, "copied-preboundary");
         for _ in 0..2 {
-            append(&rig.transcript, if provider == CODEX {
-                json!({"type":"compacted","message":"summary"})
-            } else { json!({"type":"user","isCompactSummary":true}) });
+            append(
+                &rig.transcript,
+                if provider == CODEX {
+                    json!({"type":"compacted","message":"summary"})
+                } else {
+                    json!({"type":"user","isCompactSummary":true})
+                },
+            );
         }
         quiz_turn(&rig, 10_000);
         let current = quiz_skill(&rig, "copied-current-epoch");
@@ -3905,7 +3910,10 @@ fn quiz_copied_transcript_keeps_epoch_id_and_claimed_bands() {
         assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
         let before = quiz_claims(&rig);
         assert_eq!(before.len(), 2);
-        assert_eq!(quiz_eligible(&before[1]), vec![(current.parent().unwrap().display().to_string(), 10_000)]);
+        assert_eq!(
+            quiz_eligible(&before[1]),
+            vec![(current.parent().unwrap().display().to_string(), 10_000)]
+        );
         let copy = rig.transcript.with_extension("copy");
         fs::copy(&rig.transcript, &copy).unwrap();
         fs::rename(copy, &rig.transcript).unwrap();
@@ -3918,6 +3926,9 @@ fn quiz_copied_transcript_keeps_epoch_id_and_claimed_bands() {
         let after = quiz_claims(&rig);
         assert_eq!(after.len(), 3);
         assert_eq!(after[2]["epoch"], before[1]["epoch"]);
-        assert_eq!(quiz_eligible(&after[2]), vec![(current.parent().unwrap().display().to_string(), 10_000)]);
+        assert_eq!(
+            quiz_eligible(&after[2]),
+            vec![(current.parent().unwrap().display().to_string(), 10_000)]
+        );
     }
 }

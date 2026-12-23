@@ -64,7 +64,12 @@ impl Quiz {
     }
 
     fn restart(&mut self, boundary: RestartRecord) {
-        if self.epoch.boundary.as_ref().is_some_and(|old| boundary.offset <= old.offset) {
+        if self
+            .epoch
+            .boundary
+            .as_ref()
+            .is_some_and(|old| boundary.offset <= old.offset)
+        {
             return;
         }
         self.epoch = Epoch {
