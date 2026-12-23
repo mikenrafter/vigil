@@ -1514,7 +1514,7 @@ fn compact_summary_is_not_skill_evidence() {
 #[test]
 fn oversized_skill_load_is_reread_without_incomplete_history() {
     // why: a real skill body can exceed the transcript cache's 64 KiB line limit.
-    // catches: skip complete skill-load records over 64 KiB, losing their rereads.
+    // catches: raise the line cap to 128 KiB instead of removing it, losing large skill rereads.
     let rig = HookRig::new(CLAUDE);
     let skill = rig
         .sandbox
@@ -1525,7 +1525,7 @@ fn oversized_skill_load_is_reread_without_incomplete_history() {
         &rig.transcript,
         json!({"type":"user","message":{"content":format!(
             "Base directory for this skill: {}\n{}",
-            skill.parent().unwrap().display(), "x".repeat(70_000)
+            skill.parent().unwrap().display(), "x".repeat(300_000)
         )}}),
     );
     let context = rig.compact();
@@ -1539,11 +1539,11 @@ fn oversized_skill_load_is_reread_without_incomplete_history() {
 #[test]
 fn oversized_harness_record_does_not_mark_skill_history_incomplete() {
     // why: large harness bookkeeping mentions tool names without losing skill evidence.
-    // catches: mark history incomplete for any needle-matching record over 64 KiB.
+    // catches: raise the line cap to 128 KiB and mark larger harness records incomplete.
     let rig = HookRig::new(CLAUDE);
     let record = format!(
         "{{\"type\":\"api-request-shape\",\"body\":\"SKILL.md Edit {}\"}}\n",
-        "x".repeat(70_000)
+        "x".repeat(300_000)
     );
     write(&rig.transcript, &record);
     let skill = rig.skill("normal-fixture");
@@ -1830,4 +1830,46 @@ fn staged_claude_hooks_leave_workq_to_the_legacy_hook() {
     deliver("prompt", &prompt, "0");
     deliver("compact", &restart, "0");
     assert_eq!(fs::read_to_string(&calls).unwrap(), "");
+}
+
+#[test]
+fn record_over_scan_budget_marks_skill_history_incomplete() {
+    // why: discarding an oversized record loses evidence even after later hooks reach EOF.
+    // catches: omit the limited flag when discarding a record over SCAN_BYTES.
+    let rig = HookRig::new(CLAUDE);
+    let record = format!(
+        "{{\"type\":\"user\",\"message\":{{\"content\":\"Base directory for this skill: /nowhere {}\"}}}}\n",
+        "x".repeat(2 * 1024 * 1024 + 10)
+    );
+    write(&rig.transcript, &record);
+    let skill = rig.skill("normal-fixture");
+    let tool = rig.event("PostToolUse", None);
+    rig.hook(&tool);
+    rig.hook(&tool);
+    let context = rig.compact();
+    assert!(context.contains(skill.to_str().unwrap()), "{context}");
+    assert!(
+        context.contains("Vigil could not establish the full skill history"),
+        "{context}"
+    );
+}
+
+#[test]
+fn rewritten_transcript_preserves_rereads_and_marks_skill_history_incomplete() {
+    // why: a rewrite can erase skill evidence already observed by an earlier hook.
+    // catches: omit the limited flag when a transcript no longer matches its cursor.
+    let rig = HookRig::new(CLAUDE);
+    let skill = rig.skill("before-rewrite-fixture");
+    let tool = rig.event("PostToolUse", None);
+    rig.hook(&tool);
+    write(&rig.transcript, "");
+    let new_skill = rig.skill("after-rewrite-fixture");
+    rig.hook(&tool);
+    let context = rig.compact();
+    assert!(context.contains(skill.to_str().unwrap()), "{context}");
+    assert!(context.contains(new_skill.to_str().unwrap()), "{context}");
+    assert!(
+        context.contains("Vigil could not establish the full skill history"),
+        "{context}"
+    );
 }

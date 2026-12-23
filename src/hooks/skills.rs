@@ -175,6 +175,7 @@ impl History {
                 let finish = hit + memchr::memchr(b'\n', &complete[hit..])?;
                 scanned_end = finish + 1;
                 let line = &complete[start..finish];
+                // Complete records here are bounded by SCAN_BYTES; longer records take the discard path.
                 if let Ok(row) = serde_json::from_slice::<Value>(line) {
                     self.record(&row, cwd, dirs, edits);
                 }
