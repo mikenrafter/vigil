@@ -40,7 +40,7 @@ struct Claims {
     restart_record: Option<RestartRecord>,
     bands: HookBands,
     skills: skills::History,
-    #[serde(default = "quiz::Quiz::upgraded")]
+    #[serde(default)]
     quiz: quiz::Quiz,
 }
 

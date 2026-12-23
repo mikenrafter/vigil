@@ -7,12 +7,36 @@ use std::{
 };
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-pub(super) struct Observations {
-    pending: BTreeMap<String, Call>,
+pub(super) struct Session {
     excluded: bool,
-    #[serde(default)]
     metadata_seen: bool,
     cwd: Option<PathBuf>,
+}
+
+impl Session {
+    pub(super) fn unknown(&self) -> bool {
+        !self.metadata_seen
+    }
+
+    pub(super) fn observe(&mut self, row: &Value) {
+        if row["type"] == "session_meta" && !self.metadata_seen {
+            self.metadata_seen = true;
+            let meta = &row["payload"];
+            self.excluded = meta["source"].get("subagent").is_some()
+                || meta["originator"] == "codex_exec"
+                || meta["source"] == "exec";
+            self.cwd = meta["cwd"].as_str().map(PathBuf::from);
+        }
+    }
+
+    pub(super) fn allowed(&self) -> bool {
+        !self.excluded
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Observations {
+    pending: BTreeMap<String, Call>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -30,14 +54,6 @@ enum Usage {
 }
 
 impl Observations {
-    pub(super) fn clear_pending(&mut self) {
-        self.pending.clear();
-    }
-
-    pub(super) fn allowed(&self) -> bool {
-        !self.excluded
-    }
-
     pub(super) fn invalidate_usage(&mut self) {
         for call in self.pending.values_mut() {
             if call.usage == Usage::Waiting {
@@ -49,20 +65,12 @@ impl Observations {
     pub(super) fn row(
         &mut self,
         row: &Value,
+        session: &Session,
         offset: u64,
         cwd: Option<&Path>,
         dirs: &Directories,
     ) -> Vec<(PathBuf, i64, Option<u64>)> {
-        if row["type"] == "session_meta" && !self.metadata_seen {
-            self.metadata_seen = true;
-            let meta = &row["payload"];
-            self.excluded = meta["source"].get("subagent").is_some()
-                || meta["originator"] == "codex_exec"
-                || meta["source"] == "exec";
-            self.cwd = meta["cwd"].as_str().map(PathBuf::from);
-        }
-        if self.excluded {
-            self.pending.clear();
+        if !session.allowed() {
             return Vec::new();
         }
         if is_usage(row) {
@@ -80,7 +88,7 @@ impl Observations {
                     if let Some(commands) = payload["input"].as_str().and_then(commands) {
                         let commands = commands
                             .iter()
-                            .map(|args| read_paths(args, self.cwd.as_deref().or(cwd), dirs))
+                            .map(|args| read_paths(args, session.cwd.as_deref().or(cwd), dirs))
                             .collect();
                         if self.pending.len() < 64 {
                             self.pending.insert(

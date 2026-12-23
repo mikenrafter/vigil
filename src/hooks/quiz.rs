@@ -7,32 +7,39 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
 const MAX_READS: usize = 64;
 
-/// Epoch-local quiz observations and durable crossing progress.
-/// Reads and usage reset at a confirmed compact boundary or cursor mismatch;
-/// the claimed band only rises within an epoch, including after cursor resets.
-/// Observation resumes within SCAN_BYTES and SCAN_ROWS and claims wait until EOF. Log writes
-/// precede band advancement; I/O failures propagate to the hook error stream.
-/// Pre-quiz session entries suppress their first caught-up crossing.
+/// Session facts survive rewinds; epoch claims only reset at a newer compact row.
+/// Transcript-derived observations and the cursor commit together after a successful scan.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Quiz {
-    boundary: Option<RestartRecord>,
+    session: super::codex_quiz::Session,
+    #[serde(flatten)]
+    epoch: Epoch,
+    #[serde(flatten)]
+    view: View,
     cursor: Option<Cursor>,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Epoch {
+    boundary: Option<RestartRecord>,
+    band: u64,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+struct View {
     tokens: Option<u64>,
     reads: BTreeMap<PathBuf, ReadRecord>,
-    band: u64,
-    #[serde(default)]
+    evicted_reads: u64,
     codex: super::codex_quiz::Observations,
-    #[serde(default)]
     caught_up: bool,
-    #[serde(default)]
-    skip_catchup: bool,
+    last_caught_up: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -54,33 +61,29 @@ struct ReadRecord {
 impl Quiz {
     fn remove_oldest_read(&mut self) {
         let oldest = self
-            .reads
+            .view.reads
             .iter()
             .min_by_key(|(path, read)| (read.at, *path))
             .map(|(path, _)| path.clone());
         if let Some(path) = oldest {
-            self.reads.remove(&path);
-        }
-    }
-
-    pub(super) fn upgraded() -> Self {
-        Self {
-            skip_catchup: true,
-            ..Self::default()
+            self.view.reads.remove(&path);
+            self.view.evicted_reads += 1;
         }
     }
 
     fn restart(&mut self, boundary: RestartRecord) {
-        if self.boundary.as_ref() == Some(&boundary) {
+        if self.epoch.boundary.as_ref().is_some_and(|old| {
+            old.device == boundary.device && old.inode == boundary.inode
+                && boundary.offset <= old.offset
+        }) {
             return;
         }
-        let mut codex = self.codex.clone();
-        codex.clear_pending();
-        *self = Self {
-            codex,
-            boundary: Some(boundary),
-            ..Self::default()
-        };
+        self.epoch = Epoch { boundary: Some(boundary), band: 0 };
+        self.rewind();
+    }
+
+    fn rewind(&mut self) {
+        self.view = View::default();
     }
 
     pub(super) fn observe(
@@ -90,7 +93,23 @@ impl Quiz {
         dirs: &Directories,
         provider: Provider,
     ) -> io::Result<()> {
-        while self.reads.len() > MAX_READS {
+        let mut next = self.clone();
+        next.scan(path, cwd, dirs, provider)?;
+        *self = next;
+        Ok(())
+    }
+
+    fn scan(
+        &mut self,
+        path: &Path,
+        cwd: Option<&Path>,
+        dirs: &Directories,
+        provider: Provider,
+    ) -> io::Result<()> {
+        if self.view.caught_up && self.view.tokens.is_some() {
+            self.view.last_caught_up = self.view.tokens;
+        }
+        while self.view.reads.len() > MAX_READS {
             self.remove_oldest_read();
         }
         let mut file = File::open(path)?;
@@ -98,10 +117,19 @@ impl Quiz {
         if !stat.is_file() {
             return Err(io::Error::other("expected a regular transcript"));
         }
+        if provider == Provider::Codex && self.session.unknown() {
+            let mut first = Vec::new();
+            BufReader::new((&mut file).take(SCAN_BYTES)).read_until(b'\n', &mut first)?;
+            if first.last() == Some(&b'\n')
+                && let Ok(row) = serde_json::from_slice::<Value>(&first)
+            {
+                self.session.observe(&row);
+            }
+        }
         let mut offset = self
-            .boundary
+            .epoch.boundary
             .as_ref()
-            .filter(|record| record.device == stat.dev() && record.inode == stat.ino())
+            .filter(|record| record.device == stat.dev() && record.inode == stat.ino() && record.offset <= stat.len())
             .map_or(0, |record| record.offset);
         let mut discarding = false;
         if let Some(cursor) = &self.cursor {
@@ -114,12 +142,7 @@ impl Quiz {
                 offset = cursor.offset;
                 discarding = cursor.discarding;
             } else {
-                self.tokens = None;
-                self.reads.clear();
-                if provider == Provider::Codex {
-                    offset = 0;
-                    self.codex = super::codex_quiz::Observations::default();
-                }
+                self.rewind();
             }
         }
         file.seek(SeekFrom::Start(offset))?;
@@ -165,34 +188,34 @@ impl Quiz {
                 .any(|needle| memchr::memmem::find(line, needle).is_some())
                 {
                     if serde_json::from_slice::<&serde_json::value::RawValue>(line).is_err() {
-                        self.tokens = None;
-                        self.codex.invalidate_usage();
+                        self.view.tokens = None;
+                        self.view.codex.invalidate_usage();
                     }
                     continue;
                 }
                 let Ok(row) = serde_json::from_slice::<Value>(line) else {
-                    self.tokens = None;
-                    self.codex.invalidate_usage();
+                    self.view.tokens = None;
+                    self.view.codex.invalidate_usage();
                     continue;
                 };
                 if provider == Provider::Codex {
                     if super::codex_quiz::is_usage(&row) {
-                        self.tokens = super::codex_quiz::usage_tokens(&row);
+                        self.view.tokens = super::codex_quiz::usage_tokens(&row);
                     }
-                    for (path, at, tokens) in self.codex.row(&row, row_offset, cwd, dirs) {
+                    for (path, at, tokens) in self.view.codex.row(&row, &self.session, row_offset, cwd, dirs) {
                         let identity = path.file_name();
                         if self
-                            .reads
+                            .view.reads
                             .iter()
                             .any(|(known, read)| known.file_name() == identity && read.at > at)
                         {
                             continue;
                         }
-                        self.reads.retain(|known, _| known.file_name() != identity);
-                        if self.reads.len() == MAX_READS {
+                        self.view.reads.retain(|known, _| known.file_name() != identity);
+                        if self.view.reads.len() == MAX_READS {
                             self.remove_oldest_read();
                         }
-                        self.reads.insert(path, ReadRecord { at, tokens });
+                        self.view.reads.insert(path, ReadRecord { at, tokens });
                     }
                     continue;
                 }
@@ -203,14 +226,14 @@ impl Quiz {
                     continue;
                 }
                 if row["type"] == "assistant" && row["message"].get("usage").is_some() {
-                    self.tokens = usage_tokens(&row["message"]["usage"]);
+                    self.view.tokens = usage_tokens(&row["message"]["usage"]);
                 }
-                let tokens = self.tokens;
+                let tokens = self.view.tokens;
                 skills::read_paths(&row, cwd, dirs, &mut BTreeSet::new(), |path, at| {
-                    if self.reads.len() == MAX_READS && !self.reads.contains_key(&path) {
+                    if self.view.reads.len() == MAX_READS && !self.view.reads.contains_key(&path) {
                         self.remove_oldest_read();
                     }
-                    self.reads.insert(path, ReadRecord { at, tokens });
+                    self.view.reads.insert(path, ReadRecord { at, tokens });
                 });
             }
             if end == 0 && bytes.len() as u64 == SCAN_BYTES {
@@ -221,15 +244,15 @@ impl Quiz {
                         offset,
                     });
                 }
-                self.tokens = None;
-                self.codex.invalidate_usage();
+                self.view.tokens = None;
+                self.view.codex.invalidate_usage();
                 offset += bytes.len() as u64;
                 discarding = true;
             } else {
                 offset += consumed as u64;
             }
         }
-        self.caught_up = offset == stat.len() && !discarding;
+        self.view.caught_up = offset == stat.len() && !discarding;
         let witnesses = skills::witnesses(&mut file, offset)
             .ok_or_else(|| io::Error::other("could not witness transcript cursor"))?;
         self.cursor = Some(Cursor {
@@ -249,19 +272,18 @@ impl Quiz {
         thread: &str,
         provider: Provider,
     ) -> io::Result<Option<String>> {
-        if !self.caught_up || (provider == Provider::Codex && !self.codex.allowed()) {
+        if !self.view.caught_up || (provider == Provider::Codex && !self.session.allowed()) {
             return Ok(None);
         }
-        let Some(tokens) = self.tokens else {
+        let Some(tokens) = self.view.tokens else {
             return Ok(None);
         };
         let band = (tokens / 100_000).min(4) * 100_000;
-        if band <= self.band {
-            self.skip_catchup = false;
+        if band <= self.epoch.band {
             return Ok(None);
         }
         let eligible: Vec<_> = self
-            .reads
+            .view.reads
             .iter()
             .filter_map(|(path, read)| {
                 let count = read.tokens?;
@@ -269,21 +291,23 @@ impl Quiz {
                     .then(|| json!({"skill_dir": path, "read_tokens": count}))
             })
             .collect();
-        let id = if self.skip_catchup || eligible.is_empty() {
+        let catchup = !self.view.last_caught_up.is_some_and(|earlier| earlier < band);
+        let id = if catchup || eligible.is_empty() {
             None
         } else {
             Some(random_id()?)
         };
-        let epoch = self.boundary.as_ref().map_or_else(
+        let epoch = self.epoch.boundary.as_ref().map_or_else(
             || "0".into(),
             |record| format!("{}:{}:{}", record.device, record.inode, record.offset),
         );
         let mut rows = Vec::new();
-        for next in ((self.band + 100_000)..=band).step_by(100_000) {
-            let skipped = self.skip_catchup || next != band;
+        for next in ((self.epoch.band + 100_000)..=band).step_by(100_000) {
+            let skipped = catchup || next != band;
             let mut row = json!({
                 "provider": if provider == Provider::ClaudeCode { "claude" } else { provider.name() },
                 "thread": thread, "epoch": epoch, "band": next, "measured_tokens": tokens,
+                "catchup": catchup, "evicted_reads": self.view.evicted_reads,
                 "eligible_skills": if skipped { &[] } else { eligible.as_slice() },
                 "outcome": if skipped { "skipped" } else if id.is_some() { "triggered" } else { "empty" },
             });
@@ -313,8 +337,7 @@ impl Quiz {
         log.sync_all()?;
         File::open(root)?.sync_all()?;
         // ↳ CLAIM(quiz-log-first)
-        self.band = band;
-        self.skip_catchup = false;
+        self.epoch.band = band;
         Ok(id.map(|id| format!("Call mcp__vigil__quiz with quiz_id \"{id}\".")))
     }
 }
@@ -337,8 +360,9 @@ fn random_id() -> io::Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Read compact metadata before a potentially truncated summary body. Complete
-/// rows use the same recognizer, including main-session filtering [O1].
+// Claude oversize compact rows are unsupported: its marker follows the summary.
+// The largest observed real row was 21,881 bytes, below the 2 MiB scan cut
+// [quiz-trial/review-2-reply.md, Q4]. Codex places type before its summary body.
 pub(super) fn compact_prefix(line: &[u8], truncated: bool, provider: Provider) -> bool {
     use serde::de::{IgnoredAny, MapAccess, Visitor};
     struct Header {
