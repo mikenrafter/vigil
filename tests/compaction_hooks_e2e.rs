@@ -2473,14 +2473,19 @@ fn quiz_synthetic_usage_preserves_real_read_age() {
 fn quiz_scanner_resets_epoch_without_a_successful_compact_hook() {
     // why: O1 replaces S3: launcher timeout or lock contention must not merge epochs.
     // catches: rely on SessionStart to reset the quiz, or ignore an oversized compact prefix.
-    for mode in ["absent", "busy", "oversized", "sidechain"] {
+    for mode in ["absent", "busy", "oversized", "sidechain", "malformed"] {
         let rig = HookRig::new(CLAUDE);
         rig.turn(10_000);
         let old = rig.skill("quiz-before-scanned-compact");
         quiz_prompt(&rig);
         let row = json!({"isCompactSummary":true,"isSidechain":mode == "sidechain",
             "type":"user","message":{"content":if mode == "oversized" {"x".repeat(3 * 1024 * 1024)} else {String::new()}}});
-        append(&rig.transcript, row);
+        if mode == "malformed" {
+            let mut transcript = OpenOptions::new().append(true).open(&rig.transcript).unwrap();
+            writeln!(transcript, "{{\"isCompactSummary\":true}} garbage").unwrap();
+        } else {
+            append(&rig.transcript, row);
+        }
         if mode == "busy" {
             let locks = hook_ledger_locks(&rig);
             let started = Instant::now();
@@ -2498,7 +2503,7 @@ fn quiz_scanner_resets_epoch_without_a_successful_compact_hook() {
         }
         let rows = quiz_claims(&rig);
         assert_eq!(rows.len(), 1, "{mode}");
-        if mode == "sidechain" {
+        if matches!(mode, "sidechain" | "malformed") {
             assert_eq!(rows[0]["epoch"], "0");
             assert_eq!(
                 quiz_eligible(&rows[0]),
