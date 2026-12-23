@@ -1,0 +1,36 @@
+{
+  "timestamp": "2026-01-01T00:00:00Z",
+  "ordinal": 1,
+  "type": "token_usage_record",
+  "payload": {
+    "thread_id": "synthetic-thread",
+    "turn_id": "synthetic-turn",
+    "session_id": "synthetic-session",
+    "root_turn_id": "synthetic-root",
+    "response_id": "synthetic-response",
+    "usage": {
+      "input_tokens": 1,
+      "cached_input_tokens": 0,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 2,
+      "reasoning_output_tokens": 0,
+      "total_tokens": 3
+    },
+    "turn_token_usage": {
+      "input_tokens": 1,
+      "cached_input_tokens": 0,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 2,
+      "reasoning_output_tokens": 0,
+      "total_tokens": 3
+    },
+    "thread_token_usage": {
+      "input_tokens": 1,
+      "cached_input_tokens": 0,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 2,
+      "reasoning_output_tokens": 0,
+      "total_tokens": 3
+    }
+  }
+}

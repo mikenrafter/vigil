@@ -1995,66 +1995,78 @@ fn quiz_unknown_reads_are_not_zero_and_reread_replaces_age() {
 fn quiz_jump_logs_each_skipped_band_and_opaque_trigger() {
     // why: Behaviours 3, 5 and 6 require three claims for a 300k jump and only one private instruction.
     // catches: emit all crossed quizzes, omit skipped log rows, or expose skill names in the trigger.
-    let rig = HookRig::new(CLAUDE);
-    rig.turn(10_000);
-    let skill = rig.skill("quiz-secret-fixture");
-    rig.turn(300_000);
-    let context = quiz_prompt(&rig);
-    assert_eq!(context.matches("mcp__vigil__quiz").count(), 1, "{context}");
-    let rows = quiz_claims(&rig);
-    assert_eq!(rows.len(), 3);
-    for (row, (band, outcome)) in rows.iter().zip([
-        (100_000, "skipped"),
-        (200_000, "skipped"),
-        (300_000, "triggered"),
-    ]) {
-        assert_eq!(row["thread"], SESSION);
-        assert!(!row["epoch"].is_null());
-        assert_eq!(row["epoch"], rows[0]["epoch"]);
-        assert_eq!(row["band"], band);
-        assert_eq!(row["measured_tokens"], 300_000);
-        assert_eq!(row["outcome"], outcome);
+    for provider in [CLAUDE, CODEX] {
+        let rig = quiz_rig(provider);
+        quiz_turn(&rig, 10_000);
+        let skill = quiz_skill(&rig, "quiz-secret-fixture");
+        quiz_turn(&rig, 300_000);
+        let context = quiz_prompt(&rig);
+        assert_eq!(context.matches("mcp__vigil__quiz").count(), 1, "{context}");
+        let rows = quiz_claims(&rig);
+        assert_eq!(rows.len(), 3);
+        for (row, (band, outcome)) in rows.iter().zip([
+            (100_000, "skipped"),
+            (200_000, "skipped"),
+            (300_000, "triggered"),
+        ]) {
+            assert_eq!(row["thread"], SESSION);
+            assert_eq!(
+                row["provider"],
+                if provider == CLAUDE {
+                    "claude"
+                } else {
+                    "codex"
+                }
+            ); // C12
+            assert!(!row["epoch"].is_null());
+            assert_eq!(row["epoch"], rows[0]["epoch"]);
+            assert_eq!(row["band"], band);
+            assert_eq!(row["measured_tokens"], 300_000);
+            assert_eq!(row["outcome"], outcome);
+        }
+        assert_eq!(quiz_eligible(&rows[0]), vec![]);
+        assert_eq!(quiz_eligible(&rows[1]), vec![]);
+        assert_eq!(rows[0]["epoch"], "0");
+        assert!(rows[0]["quiz_id"].is_null());
+        assert!(rows[1]["quiz_id"].is_null());
+        assert_eq!(
+            quiz_eligible(&rows[2]),
+            vec![(skill.parent().unwrap().display().to_string(), 10_000)]
+        );
+        let id = rows[2]["quiz_id"].as_str().expect("trigger quiz id");
+        assert!(!id.is_empty());
+        assert!(context.contains(id));
+        assert!(!context.contains("quiz-secret-fixture"), "{context}");
+        assert!(!id.contains("quiz-secret-fixture"));
+        assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 0);
+        assert_eq!(quiz_claims(&rig), rows);
     }
-    assert_eq!(quiz_eligible(&rows[0]), vec![]);
-    assert_eq!(quiz_eligible(&rows[1]), vec![]);
-    assert_eq!(rows[0]["epoch"], "0");
-    assert!(rows[0]["quiz_id"].is_null());
-    assert!(rows[1]["quiz_id"].is_null());
-    assert_eq!(
-        quiz_eligible(&rows[2]),
-        vec![(skill.parent().unwrap().display().to_string(), 10_000)]
-    );
-    let id = rows[2]["quiz_id"].as_str().expect("trigger quiz id");
-    assert!(!id.is_empty());
-    assert!(context.contains(id));
-    assert!(!context.contains("quiz-secret-fixture"), "{context}");
-    assert!(!id.contains("quiz-secret-fixture"));
-    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 0);
-    assert_eq!(quiz_claims(&rig), rows);
 }
 
 #[test]
 fn quiz_empty_claim_stays_consumed_after_drop_and_new_eligibility() {
     // why: Behaviours 3 and 4 consume empty bands and never rearm on a token drop.
     // catches: claim only when eligible or reuse advice's context-drop rearming.
-    let rig = HookRig::new(CLAUDE);
-    rig.turn(100_000);
-    let first = quiz_prompt(&rig);
-    let rows = quiz_claims(&rig);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["outcome"], "empty");
-    assert_eq!(quiz_eligible(&rows[0]), vec![]);
-    assert!(rows[0]["quiz_id"].is_null());
-    assert!(!first.contains("mcp__vigil__quiz"));
-    rig.turn(10_000);
-    rig.skill("quiz-after-drop");
-    quiz_prompt(&rig);
-    rig.turn(110_000);
-    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
-    assert_eq!(quiz_claims(&rig), rows);
-    rig.turn(200_000);
-    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
-    assert_eq!(quiz_claims(&rig).len(), 2);
+    for provider in [CLAUDE, CODEX] {
+        let rig = quiz_rig(provider);
+        quiz_turn(&rig, 100_000);
+        let first = quiz_prompt(&rig);
+        let rows = quiz_claims(&rig);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["outcome"], "empty");
+        assert_eq!(quiz_eligible(&rows[0]), vec![]);
+        assert!(rows[0]["quiz_id"].is_null());
+        assert!(!first.contains("mcp__vigil__quiz"));
+        quiz_turn(&rig, 10_000);
+        quiz_skill(&rig, "quiz-after-drop");
+        quiz_prompt(&rig);
+        quiz_turn(&rig, 110_000);
+        assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+        assert_eq!(quiz_claims(&rig), rows);
+        quiz_turn(&rig, 200_000);
+        assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+        assert_eq!(quiz_claims(&rig).len(), 2);
+    }
 }
 
 #[test]
@@ -2192,36 +2204,38 @@ fn quiz_unusable_usage_keeps_read_unknown_until_a_known_reread() {
 fn quiz_bands_start_at_exact_boundaries_and_stop_at_four_hundred_k() {
     // why: Behaviour 3 defines exactly four absolute bands independent of the existing advice thresholds.
     // catches: round up below a band, skip the 400k band, or keep creating quiz bands after 400k.
-    let rig = HookRig::new(CLAUDE);
-    rig.turn(3_000);
-    rig.skill("quiz-boundaries");
-    for (tokens, count, triggers) in [
-        (99_999, 0, 0),
-        (100_000, 1, 0),
-        (199_999, 1, 0),
-        (200_000, 2, 1),
-        (299_999, 2, 0),
-        (300_000, 3, 1),
-        (399_999, 3, 0),
-        (400_000, 4, 1),
-        (500_000, 4, 0),
-    ] {
-        rig.turn(tokens);
-        let context = quiz_prompt(&rig);
+    for provider in [CLAUDE, CODEX] {
+        let rig = quiz_rig(provider);
+        quiz_turn(&rig, 3_000);
+        quiz_skill(&rig, "quiz-boundaries");
+        for (tokens, count, triggers) in [
+            (99_999, 0, 0),
+            (100_000, 1, 0),
+            (199_999, 1, 0),
+            (200_000, 2, 1),
+            (299_999, 2, 0),
+            (300_000, 3, 1),
+            (399_999, 3, 0),
+            (400_000, 4, 1),
+            (500_000, 4, 0),
+        ] {
+            quiz_turn(&rig, tokens);
+            let context = quiz_prompt(&rig);
+            assert_eq!(
+                context.matches("mcp__vigil__quiz").count(),
+                triggers,
+                "at {tokens}: {context}"
+            );
+            assert_eq!(quiz_claims(&rig).len(), count, "at {tokens}");
+        }
+        let rows = quiz_claims(&rig);
         assert_eq!(
-            context.matches("mcp__vigil__quiz").count(),
-            triggers,
-            "at {tokens}: {context}"
+            rows.iter()
+                .map(|row| row["band"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![100_000, 200_000, 300_000, 400_000]
         );
-        assert_eq!(quiz_claims(&rig).len(), count, "at {tokens}");
     }
-    let rows = quiz_claims(&rig);
-    assert_eq!(
-        rows.iter()
-            .map(|row| row["band"].as_u64().unwrap())
-            .collect::<Vec<_>>(),
-        vec![100_000, 200_000, 300_000, 400_000]
-    );
 }
 
 #[test]
@@ -2397,23 +2411,25 @@ fn quiz_ids_are_fresh_hex_across_sessions_at_the_same_band() {
 
 #[test]
 fn quiz_trigger_instruction_golden() {
-    // why: budget extension closes G14: whole model-visible instruction pins privacy and the tool contract.
+    // why: C11/C14 shared provider oracle; budget extension closes G14: whole model-visible instruction pins privacy and the tool contract.
     // catches: add a question or skill name, omit the quiz call, or change the complete trigger copy.
-    let rig = HookRig::new(CLAUDE);
-    set_threshold(&rig, 900_000); // Keep unrelated advice out of the golden.
-    rig.turn(10_000);
-    rig.skill("quiz-private-name");
-    rig.turn(110_000);
-    let context = for_event(&rig, &rig.event("PostToolUse", None));
-    let rows = quiz_claims(&rig);
-    let id = rows
-        .first()
-        .and_then(|row| row["quiz_id"].as_str())
-        .unwrap_or("<absent-id>");
-    assert_eq!(
-        context.replace(id, "<quiz-id>"),
-        "Call mcp__vigil__quiz with quiz_id \"<quiz-id>\"."
-    );
+    for provider in [CLAUDE, CODEX] {
+        let rig = quiz_rig(provider);
+        set_threshold(&rig, 900_000); // Keep unrelated advice out of the golden.
+        quiz_turn(&rig, 10_000);
+        quiz_skill(&rig, "quiz-private-name");
+        quiz_turn(&rig, 110_000);
+        let context = for_event(&rig, &rig.event("PostToolUse", None));
+        let rows = quiz_claims(&rig);
+        let id = rows
+            .first()
+            .and_then(|row| row["quiz_id"].as_str())
+            .unwrap_or("<absent-id>");
+        assert_eq!(
+            context.replace(id, "<quiz-id>"),
+            "Call mcp__vigil__quiz with quiz_id \"<quiz-id>\"."
+        );
+    }
 }
 
 #[test]
@@ -3034,4 +3050,633 @@ fn quiz_dense_scan_saves_progress_and_matches_a_single_scan() {
     };
     assert_eq!(outcomes(&rig), outcomes(&control));
     assert_eq!(quiz_claims(&rig).last().unwrap()["outcome"], "empty");
+}
+
+// Redacted real Codex record adapters: only synthetic paths, ids and output are emitted.
+fn quiz_rig(provider: &'static str) -> HookRig {
+    let rig = HookRig::new(provider);
+    if provider == CODEX {
+        codex_meta(&rig, json!("vscode"), "main", "codex_vscode");
+    }
+    rig
+}
+
+fn codex_meta(rig: &HookRig, source: Value, thread_source: &str, originator: &str) {
+    append(
+        &rig.transcript,
+        json!({"type":"session_meta","payload":{
+        "id":SESSION,"timestamp":"2026-01-01T00:00:00Z","cwd":rig.sandbox.cwd(),
+        "originator":originator,"cli_version":"0.170.0","source":source,
+        "thread_source":thread_source,"model_provider":"openai"}}),
+    );
+}
+
+fn codex_usage(rig: &HookRig, input: Value, cached: u64, output: u64, cumulative: u64) {
+    append(
+        &rig.transcript,
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{
+        "last_token_usage":{"input_tokens":input,"cached_input_tokens":cached,
+            "output_tokens":output,"reasoning_output_tokens":0,"total_tokens":input.as_u64().unwrap_or(0)+output},
+        "total_token_usage":{"input_tokens":cumulative,"cached_input_tokens":500_000,
+            "output_tokens":70_000,"reasoning_output_tokens":0,"total_tokens":cumulative+70_000},
+        "model_context_window":1_000_000},"rate_limits":null}}),
+    );
+}
+
+fn quiz_turn(rig: &HookRig, tokens: u64) {
+    if rig.provider == CLAUDE {
+        rig.turn(tokens);
+    } else {
+        codex_usage(rig, json!(tokens), tokens / 2, 7_777, 9_500_000);
+    }
+}
+
+fn codex_path(rig: &HookRig, name: &str) -> PathBuf {
+    let path = rig
+        .sandbox
+        .home()
+        .join(".agents/skills")
+        .join(name)
+        .join("SKILL.md");
+    write(&path, "# Synthetic skill\n");
+    path
+}
+
+fn codex_call(rig: &HookRig, id: &str, input: &str) {
+    append(
+        &rig.transcript,
+        json!({"type":"response_item","payload":{
+        "type":"custom_tool_call","name":"exec","call_id":id,"input":input}}),
+    );
+}
+
+fn codex_output(rig: &HookRig, id: &str, results: Vec<Value>, truncated: bool) {
+    let mut parts = vec![json!({"type":"input_text","text":if truncated {
+        "Script completed\nWarning: truncated output\nOutput:\n"
+    } else { "Script completed\nWall time 0.1 seconds\nOutput:\n" }})];
+    parts.extend(
+        results
+            .into_iter()
+            .map(|result| json!({"type":"input_text","text":result.to_string()})),
+    );
+    append(
+        &rig.transcript,
+        json!({"type":"response_item","payload":{
+        "type":"custom_tool_call_output","call_id":id,"output":parts}}),
+    );
+}
+
+fn codex_result(exit: i64) -> Value {
+    json!({"chunk_id":"synthetic-chunk","wall_time_seconds":0.01,"exit_code":exit,
+        "original_token_count":7,"output":"synthetic skill output"})
+}
+
+fn codex_read(rig: &HookRig, id: &str, path: &Path) {
+    let cmd = serde_json::to_string(&format!("cat {}", path.display())).unwrap();
+    codex_call(
+        rig,
+        id,
+        &format!("text(await tools.exec_command({{cmd:{cmd},max_output_tokens:2000}}));"),
+    );
+    append(
+        &rig.transcript,
+        serde_json::from_str(include_str!(
+            "fixtures/compaction_hooks/codex_token_usage_record.json"
+        ))
+        .unwrap(),
+    );
+    codex_output(rig, id, vec![codex_result(0)], false);
+}
+
+fn quiz_skill(rig: &HookRig, name: &str) -> PathBuf {
+    if rig.provider == CLAUDE {
+        return rig.skill(name);
+    }
+    let tokens = fs::read_to_string(&rig.transcript)
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let row: Value = serde_json::from_str(line).ok()?;
+            row["payload"]["info"]["last_token_usage"]["input_tokens"].as_u64()
+        })
+        .last()
+        .unwrap_or(0);
+    let path = codex_path(rig, name);
+    codex_read(rig, name, &path);
+    quiz_turn(rig, tokens); // Codex writes the issuing response usage after its call.
+    path
+}
+
+#[test]
+fn codex_quiz_last_input_is_not_cumulative_cached_or_output_usage() {
+    // why: budget extension closes C1/C6/C13/C14 and W1/W2 with deliberately unequal usage fields.
+    // catches: use cumulative input, double-count cached input, include output, or use preceding usage.
+    let rig = quiz_rig(CODEX);
+    codex_usage(&rig, json!(3_000), 2_000, 7_000, 7_000_000);
+    let path = codex_path(&rig, "input-only");
+    codex_read(&rig, "input-only", &path);
+    codex_usage(&rig, json!(25_000), 23_000, 9_000, 8_000_000);
+    quiz_prompt(&rig);
+    assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
+    codex_usage(&rig, json!(124_999), 100_000, 50_000, 9_000_000);
+    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz")); // age 99,999
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["measured_tokens"], 124_999);
+    assert_eq!(rows[0]["outcome"], "empty");
+    codex_usage(&rig, json!(200_000), 180_000, 70_000, 10_000_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    assert_eq!(
+        quiz_eligible(quiz_claims(&rig).last().unwrap()),
+        vec![(path.parent().unwrap().display().to_string(), 25_000)]
+    );
+}
+
+#[test]
+fn codex_quiz_pending_usage_is_filled_without_blocking_a_band() {
+    // why: budget extension closes C6/C15: a hook can see a successful read before its response usage.
+    // catches: keep pending reads permanently unknown, age from previous usage, or block all claims on pending reads.
+    let rig = quiz_rig(CODEX);
+    let old = codex_path(&rig, "pending-control");
+    codex_read(&rig, "old", &old);
+    quiz_turn(&rig, 10_000);
+    quiz_prompt(&rig);
+    quiz_turn(&rig, 110_000);
+    let pending = codex_path(&rig, "pending-new");
+    codex_read(&rig, "pending", &pending);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    assert_eq!(
+        quiz_eligible(&quiz_claims(&rig)[0]),
+        vec![(old.parent().unwrap().display().to_string(), 10_000)]
+    );
+    quiz_turn(&rig, 150_000);
+    quiz_prompt(&rig);
+    quiz_turn(&rig, 200_000);
+    quiz_prompt(&rig);
+    assert_eq!(
+        quiz_eligible(quiz_claims(&rig).last().unwrap()),
+        vec![(old.parent().unwrap().display().to_string(), 10_000)]
+    );
+    quiz_turn(&rig, 300_000);
+    quiz_prompt(&rig);
+    let mut expected = vec![
+        (old.parent().unwrap().display().to_string(), 10_000),
+        (pending.parent().unwrap().display().to_string(), 150_000),
+    ];
+    expected.sort();
+    assert_eq!(quiz_eligible(quiz_claims(&rig).last().unwrap()), expected);
+}
+
+#[test]
+fn codex_quiz_literal_multi_operand_and_workdir_reads() {
+    // why: budget extension closes C1/C2/C3/C4/C14 and W5: each nested cat operand is a distinct read.
+    // catches: require one operand, parse only one statement, or resolve relative paths against payload cwd.
+    let rig = quiz_rig(CODEX);
+    let a = codex_path(&rig, "literal-a");
+    let b = codex_path(&rig, "literal-b");
+    let c = codex_path(&rig, "literal-c");
+    let first = serde_json::to_string(&format!("cat {} {}", a.display(), b.display())).unwrap();
+    let workdir = serde_json::to_string(c.parent().unwrap().to_str().unwrap()).unwrap();
+    codex_call(
+        &rig,
+        "multi",
+        &format!(
+            "text(await tools.exec_command({{\"cmd\":{first},max_output_tokens:4000}}));\ntext(await tools.exec_command({{cmd:\"cat SKILL.md\",workdir:{workdir}}}));"
+        ),
+    );
+    codex_output(&rig, "multi", vec![codex_result(0), codex_result(0)], false);
+    quiz_turn(&rig, 10_000);
+    quiz_prompt(&rig);
+    quiz_turn(&rig, 110_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    let mut expected = vec![a, b, c]
+        .into_iter()
+        .map(|p| (p.parent().unwrap().display().to_string(), 10_000))
+        .collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(quiz_eligible(&quiz_claims(&rig)[0]), expected);
+}
+
+#[test]
+fn codex_quiz_rejects_source_mentions_and_partial_or_dynamic_commands() {
+    // why: budget extension closes C2/C5/C14 and W4: mentions and partial views are not whole skill reads.
+    // catches: regex over JS source accepts comments, quoted examples, heredoc bodies or mixed statements.
+    for mode in [
+        "string", "comment", "heredoc", "mixed", "variable", "concat", "template", "loop", "head",
+        "tail", "sed", "nl", "pipeline", "chain", "write", "glob", "catalog", "function",
+    ] {
+        let rig = quiz_rig(CODEX);
+        let bad = codex_path(&rig, "not-read");
+        let p = bad.display();
+        let cmd = match mode {
+            "head" => format!("head {p}"),
+            "tail" => format!("tail {p}"),
+            "sed" => format!("sed -n '1,20p' {p}"),
+            "nl" => format!("nl {p}"),
+            "pipeline" => format!("cat {p} | head"),
+            "chain" => format!("cat {p} && true"),
+            "write" => format!("cat > {p}"),
+            "glob" => format!(
+                "cat {}/*/SKILL.md",
+                bad.parent().unwrap().parent().unwrap().display()
+            ),
+            "heredoc" => format!("python3 - <<'PY'\nexample = 'cat {p}'\nPY"),
+            _ => format!("cat {p}"),
+        };
+        let literal = serde_json::to_string(&cmd).unwrap();
+        let valid = format!("text(await tools.exec_command({{cmd:{literal}}}));");
+        let input = match mode {
+            "string" => format!("text({literal});"),
+            "comment" => format!("// cat {p}\ntext(1);"),
+            "mixed" => format!("const other = 1;\n{valid}"),
+            "variable" => format!("const cmd={literal}; text(await tools.exec_command({{cmd}}));"),
+            "concat" => format!(
+                "text(await tools.exec_command({{cmd:\"cat \" + {}}}));",
+                serde_json::to_string(&p.to_string()).unwrap()
+            ),
+            "template" => {
+                format!("text(await tools.exec_command({{cmd:`cat ${{path}}`}})); // cat {p}")
+            }
+            "loop" => format!("for (const i of [1]) {{ {valid} }}"),
+            _ => valid,
+        };
+        match mode {
+            "catalog" => append(
+                &rig.transcript,
+                json!({"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":format!("Skill catalog: cat {p}")}]}}),
+            ),
+            "function" => append(
+                &rig.transcript,
+                json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"bad","arguments":json!({"cmd":cmd}).to_string()}}),
+            ),
+            _ => codex_call(&rig, "bad", &input),
+        }
+        codex_output(&rig, "bad", vec![codex_result(0)], false);
+        quiz_turn(&rig, 10_000);
+        let good = quiz_skill(&rig, "actual-read");
+        quiz_turn(&rig, 110_000);
+        assert_eq!(
+            quiz_prompt(&rig).matches("mcp__vigil__quiz").count(),
+            1,
+            "{mode}"
+        );
+        assert_eq!(
+            quiz_eligible(&quiz_claims(&rig)[0]),
+            vec![(good.parent().unwrap().display().to_string(), 10_000)],
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn codex_quiz_nested_result_must_be_complete_success_and_untruncated() {
+    // why: budget extension closes C4/C5/C14 and W5: outer Script completed does not prove the cat succeeded.
+    // catches: accept exit_code 1, a live session, mismatched result count or truncated output as a read.
+    for mode in [
+        "failed",
+        "live",
+        "missing",
+        "extra",
+        "truncated",
+        "nested-truncated",
+        "wrong-call-id",
+    ] {
+        let rig = quiz_rig(CODEX);
+        let bad = codex_path(&rig, "bad-output");
+        let cmd = serde_json::to_string(&format!("cat {}", bad.display())).unwrap();
+        codex_call(
+            &rig,
+            "bad",
+            &format!("text(await tools.exec_command({{cmd:{cmd}}}));"),
+        );
+        let results = match mode {
+            "failed" => vec![codex_result(1)],
+            "live" => vec![
+                json!({"chunk_id":"synthetic","wall_time_seconds":0.1,"session_id":42,"output":""}),
+            ],
+            "missing" => vec![],
+            "extra" => vec![codex_result(0), codex_result(0)],
+            "nested-truncated" => {
+                let mut r = codex_result(0);
+                r["output"] = json!("Warning: truncated output\npartial");
+                vec![r]
+            }
+            _ => vec![codex_result(0)],
+        };
+        codex_output(
+            &rig,
+            if mode == "wrong-call-id" {
+                "other"
+            } else {
+                "bad"
+            },
+            results,
+            mode == "truncated",
+        );
+        quiz_turn(&rig, 10_000);
+        let good = quiz_skill(&rig, "successful-control");
+        quiz_turn(&rig, 110_000);
+        assert_eq!(
+            quiz_prompt(&rig).matches("mcp__vigil__quiz").count(),
+            1,
+            "{mode}"
+        );
+        assert_eq!(
+            quiz_eligible(&quiz_claims(&rig)[0]),
+            vec![(good.parent().unwrap().display().to_string(), 10_000)],
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn quiz_zero_usage_is_unknown_for_both_providers() {
+    // why: budget extension closes C7/W3: zero sentinels cannot age a read or consume a crossing.
+    // catches: accept Claude's zero input/cache sum or Codex's zero input as a known read age.
+    for provider in [CLAUDE, CODEX] {
+        let rig = quiz_rig(provider);
+        let bad = if provider == CLAUDE {
+            append(
+                &rig.transcript,
+                json!({"type":"assistant","message":{"usage":{
+                "input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":77}}}),
+            );
+            rig.skill("zero-read")
+        } else {
+            let path = codex_path(&rig, "zero-read");
+            codex_read(&rig, "zero", &path);
+            codex_usage(&rig, json!(0), 0, 57_270, 9_000_000);
+            path
+        };
+        quiz_prompt(&rig);
+        assert!(quiz_claims(&rig).is_empty(), "{provider}: zero is unknown");
+        quiz_turn(&rig, 10_000);
+        let control = quiz_skill(&rig, "nonzero-control");
+        quiz_turn(&rig, 110_000);
+        assert_eq!(
+            quiz_prompt(&rig).matches("mcp__vigil__quiz").count(),
+            1,
+            "{provider}"
+        );
+        assert_eq!(
+            quiz_eligible(&quiz_claims(&rig)[0]),
+            vec![(control.parent().unwrap().display().to_string(), 10_000)],
+            "{provider}: {} is unknown",
+            bad.display()
+        );
+    }
+}
+
+#[test]
+fn codex_quiz_bad_first_following_usage_does_not_carry_a_known_age() {
+    // why: budget extension closes C6/C7/C14: unusable first following usage makes a reread unknown.
+    // catches: skip null/missing/invalid/oversize usage and fall back to the last good response.
+    for mode in [
+        "null",
+        "missing",
+        "fraction",
+        "negative",
+        "string",
+        "malformed",
+        "oversize",
+    ] {
+        let rig = quiz_rig(CODEX);
+        quiz_turn(&rig, 10_000);
+        let old = quiz_skill(&rig, "unknown-reread");
+        quiz_prompt(&rig);
+        codex_read(&rig, "reread", &old);
+        match mode {
+            "null" => append(
+                &rig.transcript,
+                json!({"type":"event_msg","payload":{"type":"token_count","info":null}}),
+            ),
+            "missing" => append(
+                &rig.transcript,
+                json!({"type":"event_msg","payload":{"type":"token_count"}}),
+            ),
+            "fraction" => codex_usage(&rig, json!(1.5), 0, 0, 9_000_000),
+            "negative" => codex_usage(&rig, json!(-1), 0, 0, 9_000_000),
+            "string" => codex_usage(&rig, json!("10000"), 0, 0, 9_000_000),
+            "malformed" => {
+                let mut file = OpenOptions::new()
+                    .append(true)
+                    .open(&rig.transcript)
+                    .unwrap();
+                writeln!(
+                    file,
+                    "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\", broken"
+                )
+                .unwrap();
+            }
+            "oversize" => append(
+                &rig.transcript,
+                json!({"type":"event_msg","payload":{"type":"token_count","info":{
+                "last_token_usage":{"input_tokens":10_000}},"padding":"x".repeat(3*1024*1024)}}),
+            ),
+            _ => unreachable!(),
+        }
+        quiz_turn(&rig, 20_000);
+        let control = quiz_skill(&rig, "known-control");
+        quiz_turn(&rig, 120_000);
+        for _ in 0..6 {
+            quiz_prompt(&rig);
+        }
+        let rows = quiz_claims(&rig);
+        assert_eq!(rows.len(), 1, "{mode}");
+        assert_eq!(
+            quiz_eligible(&rows[0]),
+            vec![(control.parent().unwrap().display().to_string(), 20_000)],
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn codex_quiz_session_meta_filters_native_agents_and_exec_but_keeps_t3_children() {
+    // why: budget extension closes C9/C14: forked native history and codex exec must not claim quizzes.
+    // catches: treat all sessions as main, or reject T3 children merely for thread_source subagent.
+    for (source, thread_source, originator, allowed) in [
+        (
+            json!({"subagent":{"thread_spawn":{"parent_thread_id":"synthetic-parent"}}}),
+            "subagent",
+            "codex_vscode",
+            false,
+        ),
+        (json!("exec"), "main", "codex_exec", false),
+        (json!("vscode"), "subagent", "codex_vscode", true),
+        (json!("vscode"), "main", "codex_vscode", true),
+    ] {
+        let rig = HookRig::new(CODEX);
+        codex_meta(&rig, source.clone(), thread_source, originator);
+        quiz_turn(&rig, 10_000);
+        let skill = quiz_skill(&rig, "meta-control");
+        quiz_turn(&rig, 110_000);
+        let context = quiz_prompt(&rig);
+        let rows = quiz_claims(&rig);
+        assert_eq!(
+            context.matches("mcp__vigil__quiz").count(),
+            usize::from(allowed),
+            "{source} {thread_source}"
+        );
+        assert_eq!(rows.len(), usize::from(allowed), "{source} {thread_source}");
+        let eligible = rows.iter().flat_map(quiz_eligible).collect::<Vec<_>>();
+        let expected = match allowed {
+            true => vec![(skill.parent().unwrap().display().to_string(), 10_000)],
+            false => vec![],
+        };
+        assert_eq!(eligible, expected);
+    }
+}
+
+#[test]
+fn codex_compact_prefix_larger_than_restart_tail_resets_advice_and_quiz() {
+    // why: budget extension closes C8/C14/O1: restart detection and scanner epoch recognition survive a giant compact row.
+    // catches: parse only complete rows in the 512KiB restart tail, or ignore discarded compact rows in quiz scanning.
+    for bytes in [700 * 1024, 3 * 1024 * 1024] {
+        let rig = quiz_rig(CODEX);
+        rig.hold(SESSION, "large-compact-control");
+        quiz_turn(&rig, 10_000);
+        quiz_skill(&rig, "old-epoch");
+        quiz_turn(&rig, 110_000);
+        quiz_prompt(&rig);
+        let before = quiz_claims(&rig);
+        let offset = fs::metadata(&rig.transcript).unwrap().len();
+        // Preserve the real record prefix order, unlike serde_json's sorted object keys.
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&rig.transcript)
+            .unwrap();
+        writeln!(file,"{{\"timestamp\":\"2026-01-01T00:01:00Z\",\"type\":\"compacted\",\"payload\":{{\"message\":\"{}\",\"replacement_history\":[],\"window_number\":1}}}}","x".repeat(bytes)).unwrap();
+        drop(file);
+        let restart = rig.event("SessionStart", Some("compact"));
+        let first = hook_context(&rig.hook(&restart), "SessionStart");
+        assert!(first.contains("large-compact-control"), "{first}");
+        assert_eq!(
+            json_output(&rig.hook(&restart)),
+            json!({}),
+            "C8: same oversized restart must be deduplicated"
+        );
+        for _ in 0..6 {
+            quiz_prompt(&rig);
+        }
+        assert_eq!(quiz_claims(&rig), before, "no post-boundary measurement");
+        quiz_turn(&rig, 10_000);
+        let fresh = quiz_skill(&rig, "new-epoch");
+        quiz_turn(&rig, 110_000);
+        for _ in 0..6 {
+            quiz_prompt(&rig);
+        }
+        let after = quiz_claims(&rig);
+        assert_eq!(after.len(), 2, "boundary at {offset}, row bytes {bytes}");
+        assert_ne!(after[0]["epoch"], after[1]["epoch"]);
+        assert_eq!(
+            quiz_eligible(&after[1]),
+            vec![(fresh.parent().unwrap().display().to_string(), 10_000)]
+        );
+    }
+}
+
+#[test]
+fn codex_quiz_scanner_resets_without_compact_hook_and_ignores_echoed_boundary() {
+    // why: budget extension closes C8/O1 and W6: only a top-level compact prefix is an epoch, independently of hook delivery.
+    // catches: reset on quoted compact text or require SessionStart(compact) to recognize a new scanner boundary.
+    let rig = quiz_rig(CODEX);
+    quiz_turn(&rig, 10_000);
+    let old = quiz_skill(&rig, "before-echo");
+    quiz_turn(&rig, 110_000);
+    quiz_prompt(&rig);
+    let before = quiz_claims(&rig);
+    assert_eq!(before.len(), 1);
+    codex_output(
+        &rig,
+        "echo",
+        vec![json!({"exit_code":0,"output":"{\"type\":\"compacted\",\"payload\":{}}"})],
+        false,
+    );
+    quiz_turn(&rig, 200_000);
+    quiz_prompt(&rig);
+    let echoed = quiz_claims(&rig);
+    assert_eq!(echoed.len(), 2);
+    assert_eq!(echoed[1]["epoch"], before[0]["epoch"]);
+    assert_eq!(
+        quiz_eligible(&echoed[1]),
+        vec![(old.parent().unwrap().display().to_string(), 10_000)]
+    );
+    append(
+        &rig.transcript,
+        json!({"type":"compacted","payload":{"replacement_history":[],"window_number":1}}),
+    );
+    codex_usage(&rig, json!(0), 0, 57_270, 9_000_000);
+    quiz_prompt(&rig);
+    assert_eq!(
+        quiz_claims(&rig),
+        echoed,
+        "zero sentinel cannot claim in new epoch"
+    );
+    quiz_turn(&rig, 10_000);
+    let fresh = quiz_skill(&rig, "after-boundary");
+    quiz_turn(&rig, 110_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    let after = quiz_claims(&rig);
+    assert_eq!(after.len(), 3);
+    assert_ne!(after[2]["epoch"], echoed[1]["epoch"]);
+    assert_eq!(
+        quiz_eligible(&after[2]),
+        vec![(fresh.parent().unwrap().display().to_string(), 10_000)]
+    );
+    rig.hook(&rig.event("SessionStart", Some("compact")));
+    quiz_prompt(&rig);
+    assert_eq!(quiz_claims(&rig), after, "late compact hook cannot rearm");
+}
+
+#[test]
+fn codex_quiz_input_measure_keeps_existing_total_token_advice() {
+    // why: budget extension closes C13: quiz input-only measurement must not change advice's total-token behavior.
+    // catches: replace advice measurement with quiz input, or claim quiz bands from total tokens.
+    let rig = quiz_rig(CODEX);
+    set_threshold(&rig, 137_000);
+    codex_usage(&rig, json!(90_000), 70_000, 160_000, 9_000_000);
+    let context = quiz_prompt(&rig);
+    assert!(context.contains("compact or hand off"), "{context}");
+    assert!(quiz_claims(&rig).is_empty());
+    let skill = quiz_skill(&rig, "measure-control");
+    quiz_turn(&rig, 200_000);
+    quiz_prompt(&rig);
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["measured_tokens"], 200_000);
+    assert_eq!(
+        quiz_eligible(&rows[1]),
+        vec![(skill.parent().unwrap().display().to_string(), 90_000)]
+    );
+}
+
+#[test]
+fn codex_quiz_same_skill_basename_replaces_age_across_known_roots() {
+    // why: budget extension closes C1: installed roots share one identity, and the newest read wins.
+    // catches: key reads by full provider-specific path and quiz an old copy after rereading its other installation.
+    let rig = quiz_rig(CODEX);
+    quiz_turn(&rig, 10_000);
+    quiz_skill(&rig, "shared-identity");
+    let alternate = rig
+        .sandbox
+        .home()
+        .join(".claude/skills/shared-identity/SKILL.md");
+    write(&alternate, "# Synthetic other installation\n");
+    codex_read(&rig, "other-root", &alternate);
+    quiz_turn(&rig, 90_000);
+    let control = quiz_skill(&rig, "identity-control");
+    quiz_turn(&rig, 110_000);
+    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+    let rows = quiz_claims(&rig);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["outcome"], "empty");
+    quiz_turn(&rig, 200_000);
+    quiz_prompt(&rig);
+    let mut expected = vec![
+        (alternate.parent().unwrap().display().to_string(), 90_000),
+        (control.parent().unwrap().display().to_string(), 90_000),
+    ];
+    expected.sort();
+    assert_eq!(quiz_eligible(quiz_claims(&rig).last().unwrap()), expected);
 }
