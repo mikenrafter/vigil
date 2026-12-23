@@ -1442,20 +1442,32 @@ fn quiz_read_denial_cannot_produce_a_successful_self_grade() {
     // why: review denial handling protects result validity when a fork cannot reread a skill.
     // catches: ignore permission_denials, fail on unrelated tools, or let is_error override the read-denied reason.
     // reaches: a valid scored answer and exit zero accompany a real Read denial in the provider envelope.
-    for (tool, is_error) in [(None, false), (Some("Write"), false), (Some("Read"), false), (Some("Read"), true)] {
+    for (tool, is_error) in [
+        (None, false),
+        (Some("Write"), false),
+        (Some("Read"), false),
+        (Some("Read"), true),
+    ] {
         let sandbox = fixture("claude");
         install_stub(&sandbox, "done");
-        let mut envelope: Value = serde_json::from_str(&fs::read_to_string(sandbox.input("canned")).unwrap()).unwrap();
+        let mut envelope: Value =
+            serde_json::from_str(&fs::read_to_string(sandbox.input("canned")).unwrap()).unwrap();
         envelope["is_error"] = json!(is_error);
-        envelope["permission_denials"] = tool.map_or_else(|| json!([]), |tool| json!([{
-            "tool_name":tool, "tool_use_id":"denied-read-fixture",
-            "tool_input":{"file_path":"/fixture/z-last/SKILL.md"}
-        }]));
+        envelope["permission_denials"] = tool.map_or_else(
+            || json!([]),
+            |tool| {
+                json!([{
+                    "tool_name":tool, "tool_use_id":"denied-read-fixture",
+                    "tool_input":{"file_path":"/fixture/z-last/SKILL.md"}
+                }])
+            },
+        );
         write(&sandbox.input("canned"), &format!("{envelope}\n"));
         let output = run(&sandbox);
         assert!(output.status.success(), "{output:?}");
         let result = terminal(&sandbox);
-        let actual = json!({"state":result["state"],"scores":result["scores"],"reason":result["reason"]});
+        let actual =
+            json!({"state":result["state"],"scores":result["scores"],"reason":result["reason"]});
         let expected = if tool == Some("Read") {
             json!({"state":"failed","scores":[],"reason":"read denied"})
         } else {
@@ -1471,17 +1483,22 @@ fn quiz_results_text_formats_bands_and_rounds_the_mean() {
     // catches: JSON quotes or null in the band column, missing numeric bands, or unlimited mean precision.
     // reaches: latest persisted rows include numeric, textual and absent bands with both scores and empty scores.
     let sandbox = fixture("claude");
-    save_rows(&sandbox.state_root().join("quiz-results.jsonl"), &[
-        json!({"quiz_id":"a-number","band":200000,"provider":"claude","state":"done","scores":[{"score":7},{"score":7},{"score":6}]}),
-        json!({"quiz_id":"b-text","band":"high","provider":"codex","state":"started","scores":[]}),
-        json!({"quiz_id":"c-missing","provider":"codex","state":"failed","scores":[]}),
-    ]);
+    save_rows(
+        &sandbox.state_root().join("quiz-results.jsonl"),
+        &[
+            json!({"quiz_id":"a-number","band":200000,"provider":"claude","state":"done","scores":[{"score":7},{"score":7},{"score":6}]}),
+            json!({"quiz_id":"b-text","band":"high","provider":"codex","state":"started","scores":[]}),
+            json!({"quiz_id":"c-missing","provider":"codex","state":"failed","scores":[]}),
+        ],
+    );
     let mut command = sandbox.command();
     command.args(["quiz", "results"]);
     let output = output_within(command, Duration::from_secs(5));
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(String::from_utf8(output.stdout).unwrap(),
-        "a-number 200000 claude done 6.7\nb-text high codex started -\nc-missing - codex failed -\n");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "a-number 200000 claude done 6.7\nb-text high codex started -\nc-missing - codex failed -\n"
+    );
 }
 
 #[test]
@@ -1509,13 +1526,20 @@ fn quiz_run_records_startup_failures_without_launching_a_provider() {
             fs::write(&path, [0xff, b'\n']).unwrap();
         }
         let _output = run(&sandbox);
-        let entries: Vec<Value> = fs::read(&path).unwrap().split(|byte| *byte == b'\n')
-            .filter_map(|line| serde_json::from_slice(line).ok()).collect();
+        let entries: Vec<Value> = fs::read(&path)
+            .unwrap()
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| serde_json::from_slice(line).ok())
+            .collect();
         let result = entries.last().expect("retain a terminal failure row");
         assert_eq!(result["quiz_id"], ID, "{fault}");
         assert_eq!(result["state"], "failed", "{fault}");
         assert_eq!(result["scores"], json!([]));
-        assert!(result["reason"].as_str().is_some_and(|reason| !reason.is_empty()));
+        assert!(
+            result["reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty())
+        );
         assert!(chrono::DateTime::parse_from_rfc3339(result["ended_at"].as_str().unwrap()).is_ok());
         assert!(!sandbox.input("launches").exists(), "{fault}");
         if fault == "missing-claim" {
