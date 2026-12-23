@@ -184,11 +184,39 @@ fn command(claim: &Value, session: &Session) -> anyhow::Result<tokio::process::C
     for name in crate::notice_ops::NOTICE_SESSION_ENV_VARS
         .iter()
         .copied()
-        .chain(["T3_THREAD_ID"])
+        .chain([
+            "T3_THREAD_ID",
+            "CLAUDE_CODE_MESSAGING_SOCKET",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+            "CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS",
+            "CLAUDE_CODE_CHILD_NOTES_DIR",
+            "CLAUDE_CODE_CHILD_SESSION",
+        ])
     {
         command.env_remove(name);
     }
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"T3_")
+            || name.as_encoded_bytes().starts_with(b"T3CODE_")
+        {
+            command.env_remove(name);
+        }
+    }
     Ok(command)
+}
+
+fn environment_names(command: &tokio::process::Command) -> Vec<String> {
+    let mut names: BTreeSet<_> = std::env::vars_os().map(|(name, _)| name).collect();
+    for (name, value) in command.as_std().get_envs() {
+        if value.is_some() {
+            names.insert(name.to_owned());
+        } else {
+            names.remove(name);
+        }
+    }
+    names.into_iter().map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| ["CLAUDE", "CODEX", "T3", "ANTHROPIC"].iter().any(|prefix| name.starts_with(*prefix)))
+        .collect()
 }
 
 fn scores(text: &str, claim: &Value) -> anyhow::Result<Value> {
@@ -278,6 +306,7 @@ pub(super) async fn execute(root: &Path, id: &str, claim: &Value) -> anyhow::Res
         .stderr(log.try_clone()?);
     crate::process::lead_own_group(&mut command);
     let seconds = super::timeout_seconds(std::env::var("VIGIL_QUIZ_TIMEOUT_S").ok().as_deref());
+    writeln!(log, "env-names: {}", environment_names(&command).join(" "))?;
     writeln!(log, "deadline {seconds}s")?;
     let mut child = command.spawn()?;
     let pgid = child.id().context("missing child pid")? as i32;
