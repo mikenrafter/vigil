@@ -1614,3 +1614,41 @@ async fn quiz_out_of_scope_never_waits_for_a_held_results_lock() {
     lock.unlock().unwrap();
     client.cancel().await.unwrap();
 }
+
+#[test]
+fn quiz_fork_scrubs_session_channels_and_logs_only_environment_names() {
+    // why: inherited messaging and panel credentials can connect a private fork to its parent session.
+    // catches: retain messaging variables or either T3 prefix, remove auth or entrypoint, omit names, or print secrets.
+    // reaches: a real provider stub captures the post-scrub environment for both providers.
+    let removed = ["CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS", "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_CHILD_SESSION", "T3_PANEL_TOKEN", "T3CODE_PROBE"];
+    let kept_secret = "fixture-oauth-kept-secret-9234";
+    let removed_secret = "fixture-channel-removed-secret-8123";
+    for provider in ["claude", "codex"] {
+        let sandbox = fixture(provider);
+        install_stub(&sandbox, "done");
+        if provider == "codex" { codex_messages(&sandbox, &[canned_message(&sandbox)]); }
+        let mut command = command(&sandbox);
+        for name in removed { command.env(name, removed_secret); }
+        command.env("CLAUDE_CODE_ENTRYPOINT", "fixture-sdk").env("CLAUDE_CODE_OAUTH_TOKEN", kept_secret)
+            .env("CODEX_PROBE_KEEP", "fixture-codex").env("ANTHROPIC_PROBE_KEEP", "fixture-anthropic")
+            .args(["quiz", "run", ID]);
+        let output = output_within(command, Duration::from_secs(8));
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(terminal(&sandbox)["state"], "done");
+        let environment = fs::read_to_string(sandbox.input("environment")).unwrap();
+        let entries: std::collections::BTreeMap<_, _> = environment.lines().filter_map(|line| line.split_once('=')).collect();
+        for name in removed { assert!(!entries.contains_key(name), "{provider}: remove {name}"); }
+        assert_eq!(entries.get("CLAUDE_CODE_ENTRYPOINT"), Some(&"fixture-sdk"));
+        assert_eq!(entries.get("CLAUDE_CODE_OAUTH_TOKEN"), Some(&kept_secret));
+        assert_eq!(entries.get("CODEX_PROBE_KEEP"), Some(&"fixture-codex"));
+        assert_eq!(entries.get("ANTHROPIC_PROBE_KEEP"), Some(&"fixture-anthropic"));
+        let expected_names: Vec<_> = entries.keys().copied().filter(|name| ["CLAUDE", "CODEX", "T3", "ANTHROPIC"].iter().any(|prefix| name.starts_with(prefix))).collect();
+        let log_path = sandbox.state_root().join(format!("quiz-runs/{ID}.log"));
+        let log = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(log.lines().filter(|line| line.starts_with("env-names:")).collect::<Vec<_>>(), [format!("env-names: {}", expected_names.join(" "))]);
+        for path in [log_path, sandbox.state_root().join(format!("quiz-runs/{ID}.out")), sandbox.state_root().join("quiz-results.jsonl")] {
+            let text = fs::read_to_string(&path).unwrap();
+            for secret in [kept_secret, removed_secret] { assert!(!text.contains(secret), "{}: no secret values", path.display()); }
+        }
+    }
+}
