@@ -2572,3 +2572,44 @@ fn quiz_upgraded_entry_skips_catchup_then_triggers_new_band() {
     assert_eq!(rows.len(), 4);
     assert_eq!(quiz_eligible(rows.last().unwrap()), vec![(skill.parent().unwrap().display().to_string(), 10_000)]);
 }
+
+#[test]
+fn quiz_read_rows_own_usage_precedes_its_skill_record() {
+    // why: budget extension pins G3: the assistant asking to Read is itself the latest usage observation.
+    // catches: capture tokens before applying the read row's own usage.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(10_000);
+    let path = rig.skill("quiz-own-row-usage");
+    append(&rig.transcript, json!({"type":"assistant","message":{
+        "model":MODEL,"usage":{"input_tokens":90_000},
+        "content":[{"type":"tool_use","name":"Read","input":{"file_path":path}}]
+    }}));
+    rig.turn(180_000);
+    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+    assert_eq!(quiz_claims(&rig).last().unwrap()["outcome"], "empty");
+    rig.turn(200_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    assert_eq!(quiz_eligible(quiz_claims(&rig).last().unwrap()), vec![(path.parent().unwrap().display().to_string(),90_000)]);
+}
+
+#[test]
+fn quiz_sidechain_transcript_usage_and_reads_are_ignored() {
+    // why: budget extension keeps a nested assistant's low usage from aging main-session reads.
+    // catches: remove the transcript isSidechain guard from the quiz scanner.
+    let rig = HookRig::new(CLAUDE);
+    rig.turn(150_000);
+    let path = rig.skill("quiz-main-transcript-age");
+    append(&rig.transcript, json!({"type":"assistant","isSidechain":true,"message":{
+        "model":MODEL,"usage":{"input_tokens":1_000},
+        "content":[{"type":"tool_use","name":"Read","input":{"file_path":path}}]
+    }}));
+    let main = rig.skill("quiz-after-sidechain-row");
+    rig.turn(200_000);
+    assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
+    assert_eq!(quiz_claims(&rig).last().unwrap()["outcome"], "empty");
+    rig.turn(300_000);
+    assert_eq!(quiz_prompt(&rig).matches("mcp__vigil__quiz").count(), 1);
+    let mut expected = vec![(path.parent().unwrap().display().to_string(),150_000),(main.parent().unwrap().display().to_string(),150_000)];
+    expected.sort();
+    assert_eq!(quiz_eligible(quiz_claims(&rig).last().unwrap()), expected);
+}
