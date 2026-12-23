@@ -2315,7 +2315,6 @@ fn quiz_bad_usage_breaks_the_last_good_count() {
     ] {
         let rig = HookRig::new(CLAUDE);
         rig.turn(5_000);
-        quiz_prompt(&rig);
         OpenOptions::new()
             .append(true)
             .open(&rig.transcript)
@@ -2325,13 +2324,14 @@ fn quiz_bad_usage_breaks_the_last_good_count() {
         rig.skill("quiz-bad-usage");
         rig.turn(9_000);
         let control = rig.skill("quiz-good-usage-control");
-        rig.turn(110_000);
         if bad.len() > 2 * 1024 * 1024 {
             for _ in 0..2 {
                 assert!(!quiz_prompt(&rig).contains("mcp__vigil__quiz"));
                 assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
             }
         }
+        quiz_prompt(&rig);
+        rig.turn(110_000);
         quiz_prompt(&rig);
         assert_eq!(
             quiz_claims(&rig)
