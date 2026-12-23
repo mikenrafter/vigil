@@ -1436,3 +1436,31 @@ fn quiz_invalid_effective_codex_config_fails_before_provider_launch() {
     );
     assert!(!sandbox.input("launches").exists());
 }
+
+#[test]
+fn quiz_read_denial_cannot_produce_a_successful_self_grade() {
+    // why: review denial handling protects result validity when a fork cannot reread a skill.
+    // catches: ignore permission_denials, fail on unrelated tools, or let is_error override the read-denied reason.
+    // reaches: a valid scored answer and exit zero accompany a real Read denial in the provider envelope.
+    for (tool, is_error) in [(None, false), (Some("Write"), false), (Some("Read"), false), (Some("Read"), true)] {
+        let sandbox = fixture("claude");
+        install_stub(&sandbox, "done");
+        let mut envelope: Value = serde_json::from_str(&fs::read_to_string(sandbox.input("canned")).unwrap()).unwrap();
+        envelope["is_error"] = json!(is_error);
+        envelope["permission_denials"] = tool.map_or_else(|| json!([]), |tool| json!([{
+            "tool_name":tool, "tool_use_id":"denied-read-fixture",
+            "tool_input":{"file_path":"/fixture/z-last/SKILL.md"}
+        }]));
+        write(&sandbox.input("canned"), &format!("{envelope}\n"));
+        let output = run(&sandbox);
+        assert!(output.status.success(), "{output:?}");
+        let result = terminal(&sandbox);
+        let actual = json!({"state":result["state"],"scores":result["scores"],"reason":result["reason"]});
+        let expected = if tool == Some("Read") {
+            json!({"state":"failed","scores":[],"reason":"read denied"})
+        } else {
+            json!({"state":"done","scores":[{"skill_dir":"/fixture/z-last","score":9},{"skill_dir":"/fixture/a-first","score":3}],"reason":null})
+        };
+        assert_eq!(actual, expected, "tool={tool:?}, is_error={is_error}");
+    }
+}
