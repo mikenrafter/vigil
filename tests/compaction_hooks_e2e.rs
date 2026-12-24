@@ -4871,3 +4871,130 @@ fn quiz_no_prefix_and_no_correction_event_never_reads_results() {
         "positive control: allowed hooks read pending results"
     );
 }
+
+#[test]
+fn quiz_subagent_hooks_leave_parent_correction_pending() {
+    // why: Amendment 3; budget extension covers corrections, not just subagent band claims.
+    // proves: CLAIM(quiz-subagent-correction)
+    // catches: deliver or consume the parent's correction from agent_id or isSidechain hooks.
+    // reaches: when either subagent signal precedes the parent hook, the parent receives its correction once.
+    for signal in [json!({"agent_id":"worker-1"}), json!({"isSidechain":true})] {
+        let rig = quiz_rig(CLAUDE);
+        quiz_turn(&rig, 10_000);
+        quiz_prompt(&rig);
+        correction_result(&rig, "t3");
+        let parent = rig.event("PostToolUse", None);
+        let mut child = parent.clone();
+        child
+            .as_object_mut()
+            .unwrap()
+            .extend(signal.as_object().unwrap().clone());
+        // tq: allow absence-no-control The following parent hook pins the full positive correction golden.
+        assert_eq!(
+            correction_lines(&rig.hook(&child)),
+            "",
+            "subagent must leave delivery pending"
+        );
+        assert_eq!(
+            correction_lines(&rig.hook(&parent)),
+            include_str!("fixtures/quiz/correction.txt").trim_end()
+        );
+        assert_eq!(
+            correction_lines(&rig.hook(&parent)),
+            "",
+            "parent retry must remain consumed"
+        );
+    }
+}
+
+#[test]
+fn quiz_correction_cap_retains_ids_and_expiry_frees_capacity() {
+    // why: Amendment 3; budget extension exercises the 64-id boundary and pruning through shipped hooks.
+    // proves: CLAIM(quiz-correction-cap-pruning)
+    // catches: evict live delivered ids at capacity, drop the overflow, or clear retained ids on expiry.
+    // reaches: when 65 live corrections fill the ledger, expiry of one delivered id permits only the pending one.
+    let rig = quiz_rig(CLAUDE);
+    quiz_turn(&rig, 10_000);
+    quiz_prompt(&rig);
+    let path = rig.sandbox.state_root().join("quiz-results.jsonl");
+    let stamp = Utc::now().to_rfc3339();
+    let mut rows: Vec<Value> = (0..65).map(|i| json!({
+        "quiz_id":format!("cap-{i:02}"), "thread":SESSION, "provider":"claude",
+        "state":"done", "mode":"t3", "finished_at":stamp,
+        "misses":[{"skill":"/fixture/a-first", "part":format!("cap part {i:02}"), "suggestion":"Clarify this rule."}]
+    })).collect();
+    for row in &rows {
+        append(&path, row.clone());
+    }
+    let payload = rig.event("PostToolUse", None);
+    let first = correction_lines(&rig.hook(&payload));
+    let expected: std::collections::BTreeSet<String> = (0..65).map(|i| format!(
+        "vigil quiz: you missed part of skill /fixture/a-first: cap part {i:02}. Reread its SKILL.md before continuing."
+    )).collect();
+    let delivered: std::collections::BTreeSet<String> = first.lines().map(str::to_owned).collect();
+    assert_eq!(first.lines().count(), 64, "exactly 64 live ids fit");
+    assert_eq!(delivered.len(), 64, "no duplicate delivery");
+    assert!(
+        delivered.is_subset(&expected),
+        "complete correction lines must match the contract"
+    );
+    let ledger_path = rig.sandbox.state_root().join("hook-claims.json");
+    let ledger: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+    let ids: Vec<String> = ledger
+        .as_object()
+        .unwrap()
+        .values()
+        .flat_map(|entry| entry["corrected"].as_array().unwrap().iter())
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids.len(), 64, "ledger must retain all 64 delivered ids");
+    // tq: allow absence-no-control The first hook above delivers exactly 64 complete correction lines.
+    assert_eq!(
+        correction_lines(&rig.hook(&payload)),
+        "",
+        "full ledger must not replay live ids"
+    );
+    let expired = ids[0].clone();
+    let pending = expected.difference(&delivered).next().unwrap().clone();
+    for row in &mut rows {
+        if row["quiz_id"] == expired {
+            row["finished_at"] = json!((Utc::now() - TimeDelta::hours(25)).to_rfc3339());
+        }
+    }
+    fs::write(
+        &path,
+        rows.iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    assert_eq!(
+        correction_lines(&rig.hook(&payload)),
+        pending,
+        "expiry admits only the previously pending correction"
+    );
+    let ledger: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+    let retained: Vec<String> = ledger
+        .as_object()
+        .unwrap()
+        .values()
+        .flat_map(|entry| entry["corrected"].as_array().unwrap().iter())
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect();
+    let mut expected_ids: Vec<String> = (0..65)
+        .map(|i| format!("cap-{i:02}"))
+        .filter(|id| id != &expired)
+        .collect();
+    let mut retained = retained;
+    retained.sort();
+    expected_ids.sort();
+    assert_eq!(
+        retained, expected_ids,
+        "prune only expired id; preserve retained ids and record overflow"
+    );
+    assert_eq!(
+        correction_lines(&rig.hook(&payload)),
+        "",
+        "retained corrections never replay after pruning"
+    );
+}
