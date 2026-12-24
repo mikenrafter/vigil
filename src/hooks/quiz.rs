@@ -36,6 +36,9 @@ struct Epoch {
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct View {
     tokens: Option<u64>,
+    /// Unknown after an unusable row, which `tokens` survives.
+    #[serde(default)]
+    latest_row_tokens: Option<u64>,
     reads: BTreeMap<PathBuf, ReadRecord>,
     evicted_reads: u64,
     codex: super::codex_quiz::Observations,
@@ -92,6 +95,12 @@ impl Quiz {
 
     fn rewind(&mut self) {
         self.view = View::default();
+    }
+
+    /// Band crossings use the carried size; read ages use only the latest row.
+    fn record_usage(&mut self, tokens: Option<u64>) {
+        self.view.latest_row_tokens = tokens;
+        self.view.tokens = tokens.or(self.view.tokens);
     }
 
     pub(super) fn observe(
@@ -164,19 +173,19 @@ impl Quiz {
             .any(|needle| memchr::memmem::find(line, needle).is_some())
             {
                 if serde_json::from_slice::<&serde_json::value::RawValue>(line).is_err() {
-                    self.view.tokens = None;
+                    self.record_usage(None);
                     self.view.codex.invalidate_usage();
                 }
                 continue;
             }
             let Ok(row) = serde_json::from_slice::<Value>(line) else {
-                self.view.tokens = None;
+                self.record_usage(None);
                 self.view.codex.invalidate_usage();
                 continue;
             };
             if provider == Provider::Codex {
                 if super::codex_quiz::is_usage(&row) {
-                    self.view.tokens = super::codex_quiz::usage_tokens(&row);
+                    self.record_usage(super::codex_quiz::usage_tokens(&row));
                 }
                 for (path, at, tokens) in
                     self.view
@@ -203,9 +212,9 @@ impl Quiz {
                 continue;
             }
             if row["type"] == "assistant" && row["message"].get("usage").is_some() {
-                self.view.tokens = usage_tokens(&row["message"]["usage"]);
+                self.record_usage(usage_tokens(&row["message"]["usage"]));
             }
-            let tokens = self.view.tokens;
+            let tokens = self.view.latest_row_tokens;
             skills::read_paths(&row, cwd, dirs, &mut BTreeSet::new(), |path, at| {
                 self.record_read(path, at, tokens);
             });
@@ -221,7 +230,7 @@ impl Quiz {
                     offset: batch.offset,
                 });
             }
-            self.view.tokens = None;
+            self.record_usage(None);
             self.view.codex.invalidate_usage();
         }
         self.view.caught_up = batch.caught_up;
