@@ -4560,11 +4560,16 @@ fn quiz_current_size_carries_bad_rows_but_read_ages_stay_strict() {
 }
 
 fn correction_lines(output: &str) -> String {
-    let value: Value = serde_json::from_str(output).unwrap();
-    value["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap_or("")
-        .lines()
+    // Claude PreCompact carries raw summary text, so its lines are read directly.
+    let value: Value = serde_json::from_str(output).unwrap_or(Value::Null);
+    let text = if value.is_null() {
+        output
+    } else {
+        value["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("")
+    };
+    text.lines()
         .filter(|line| line.starts_with("vigil quiz:"))
         .collect::<Vec<_>>()
         .join("\n")
