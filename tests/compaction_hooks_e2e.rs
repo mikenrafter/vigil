@@ -4163,7 +4163,10 @@ fn quiz_fork_hooks_preserve_other_output_without_observing_or_claiming_quizzes()
                 );
             }
             if provider == CLAUDE && event == "PreCompact" {
-                assert_eq!(forked, expected, "Claude PreCompact preserves raw summary text");
+                assert_eq!(
+                    forked, expected,
+                    "Claude PreCompact preserves raw summary text"
+                );
             } else {
                 let expected: Value = serde_json::from_str(&expected).unwrap();
                 let forked: Value = serde_json::from_str(&forked).unwrap();
@@ -4283,5 +4286,263 @@ fn quiz_fresh_fork_copied_transcript_creates_no_quiz_state_or_advice() {
             "fresh fork must not create ledger quiz state"
         );
         assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
+    }
+}
+
+fn correction_result(rig: &HookRig, mode: &str) {
+    let mut row = json!({
+        "quiz_id":"correction-fixture","thread":SESSION,"provider":if rig.provider==CLAUDE {"claude"} else {"codex"},
+        "state":"done","scores":[{"skill_dir":"/fixture/a-first","score":6}],
+        "misses":[{"skill":"/fixture/a-first","part":"delivery sign-off","suggestion":"State the delivery gate before the implementation steps."}]});
+    if mode == "t3" {
+        row["mode"] = json!("t3");
+    }
+    append(&rig.sandbox.state_root().join("quiz-results.jsonl"), row);
+}
+
+#[test]
+fn quiz_miss_correction_delivers_once_in_the_claim_thread() {
+    // why: slice2b 7; budget extension pins the complete correction and persisted retry suppression on both paths.
+    // proves: CLAIM(quiz-correction-once)
+    // catches: omit corrections, emit scores or suggestions to the model, or repeat a correction after a retried hook.
+    // reaches: when a done miss arrives, the next text-capable hook emits one line and persists delivery.
+    for provider in [CLAUDE, CODEX] {
+        for mode in ["t3", "headless"] {
+            let rig = quiz_rig(provider);
+            quiz_turn(&rig, 10_000);
+            quiz_prompt(&rig);
+            let payload = rig.event("PostToolUse", None);
+            let baseline = rig.hook(&payload);
+            correction_result(&rig, mode);
+            let output = rig.hook(&payload);
+            let actual: Value = serde_json::from_str(&output).unwrap();
+            let plain: Value = serde_json::from_str(&baseline).unwrap();
+            let context = actual["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or("");
+            let before = plain["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or("");
+            let correction = include_str!("fixtures/quiz/correction.txt").trim_end();
+            let extra = context
+                .strip_prefix(before)
+                .unwrap_or(context)
+                .trim_start_matches('\n');
+            assert_eq!(
+                extra, correction,
+                "{provider}/{mode}: complete correction golden"
+            );
+            assert_eq!(
+                rig.hook(&payload),
+                baseline,
+                "same hook retried through a fresh process"
+            );
+            assert_eq!(
+                rig.hook(&payload),
+                baseline,
+                "third delivery must remain consumed"
+            );
+            let ledger =
+                fs::read_to_string(rig.sandbox.state_root().join("hook-claims.json")).unwrap();
+            assert!(
+                ledger.contains("correction-fixture"),
+                "delivery belongs in durable hook ledger"
+            );
+        }
+    }
+}
+
+#[test]
+fn quiz_taken_fork_silences_hooks_without_advancing_state() {
+    // why: slice2b 8; budget extension tests persisted taken identity even after done, without an inherited fork flag.
+    // proves: CLAIM(quiz-taken-fork-silence)
+    // catches: inspect only the latest done row or require VIGIL_QUIZ_FORK to suppress a T3 quiz fork.
+    // reaches: when a taken session has a copied high-context transcript, ordinary output is a positive control.
+    for provider in [CLAUDE, CODEX] {
+        for event in ["PostToolUse", "UserPromptSubmit", "SessionStart"] {
+            let rig = quiz_rig(provider);
+            quiz_turn(&rig, 10_000);
+            quiz_skill(&rig, "taken-fork");
+            quiz_prompt(&rig);
+            let ledger_path = rig.sandbox.state_root().join("hook-claims.json");
+            let saved = fs::read(&ledger_path).unwrap();
+            let before: Value = serde_json::from_slice(&saved).unwrap();
+            quiz_turn(&rig, 900_000);
+            let mut payload = rig.event(event, (event == "SessionStart").then_some("compact"));
+            payload["session_id"] = json!(FOREIGN);
+            let control = rig.hook(&payload);
+            assert_ne!(
+                control, "{}",
+                "ordinary high-context hook provides advice or context"
+            );
+            fs::write(&ledger_path, &saved).unwrap();
+            fs::write(rig.sandbox.state_root().join("quiz-claims.jsonl"), "").unwrap();
+            let mut explicit = rig.command(FOREIGN);
+            explicit
+                .args(["hook", "--provider", provider])
+                .env("VIGIL_QUIZ_FORK", "1");
+            let expected = rig.complete_hook(start(explicit, &payload.to_string()), &payload);
+            fs::write(&ledger_path, &saved).unwrap();
+            append(
+                &rig.sandbox.state_root().join("quiz-results.jsonl"),
+                json!({"quiz_id":"taken-fixture","thread":SESSION,
+            "state":"taken","mode":"t3","session":FOREIGN,"t3_thread":"side-chat"}),
+            );
+            append(
+                &rig.sandbox.state_root().join("quiz-results.jsonl"),
+                json!({"quiz_id":"taken-fixture","thread":SESSION,"state":"done","mode":"t3"}),
+            );
+            correction_result(&rig, "t3");
+            let mut cmd = rig.command(FOREIGN);
+            cmd.args(["hook", "--provider", provider]);
+            let silent = rig.complete_hook(start(cmd, &payload.to_string()), &payload);
+            assert!(
+                !silent.contains("vigil quiz:"),
+                "fork never receives corrections"
+            );
+            assert!(
+                !silent.contains("mcp__vigil__quiz"),
+                "fork never triggers another quiz"
+            );
+            assert_eq!(
+                silent, expected,
+                "persisted fork has the explicit fork flag's output"
+            );
+            let after: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+            let key = format!("{provider}:{SESSION}");
+            assert_eq!(after[&key]["quiz"], before[&key]["quiz"]);
+            let fork = format!("{provider}:{FOREIGN}");
+            assert!(after[&fork]["quiz"].is_null());
+            assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
+        }
+    }
+}
+
+#[test]
+fn quiz_correction_is_not_consumed_by_a_different_session() {
+    // why: slice2b 7–8; budget extension prevents a fork or unrelated thread from stealing parent correction delivery.
+    // proves: CLAIM(quiz-correction-owner)
+    // catches: deliver corrections to any hook, or globally consume them when a quiz fork runs first.
+    // reaches: when a foreign hook runs before the claim thread, the claim thread still receives its correction.
+    let rig = quiz_rig(CLAUDE);
+    quiz_turn(&rig, 10_000);
+    quiz_prompt(&rig);
+    correction_result(&rig, "t3");
+    append(
+        &rig.sandbox.state_root().join("quiz-results.jsonl"),
+        json!({"quiz_id":"correction-fixture","state":"taken","session":FOREIGN,"t3_thread":"side-chat"}),
+    );
+    correction_result(&rig, "t3");
+    let mut payload = rig.event("PostToolUse", None);
+    payload["session_id"] = json!(FOREIGN);
+    let mut cmd = rig.command(FOREIGN);
+    cmd.args(["hook", "--provider", CLAUDE]);
+    assert!(
+        !rig.complete_hook(start(cmd, &payload.to_string()), &payload)
+            .contains("vigil quiz:")
+    );
+    payload["session_id"] = json!(SESSION);
+    assert!(
+        rig.hook(&payload)
+            .contains(include_str!("fixtures/quiz/correction.txt").trim_end())
+    );
+    assert!(!rig.hook(&payload).contains("vigil quiz:"));
+}
+
+#[test]
+fn quiz_current_size_carries_bad_rows_but_read_ages_stay_strict() {
+    // why: slice2b 10; budget extension separates last-good current size from strict read counts for both providers.
+    // proves: CLAIM(quiz-carry-current-only)
+    // catches: clear current size on bad usage or incorrectly carry that same value into a subsequent read age.
+    // reaches: when a good crossing is followed by bad usage, the carried crossing triggers only older known reads.
+    for provider in [CLAUDE, CODEX] {
+        for bad in ["zero", "malformed", "oversize", "null"] {
+            let rig = quiz_rig(provider);
+            quiz_turn(&rig, 10_000);
+            let known = quiz_skill(&rig, "carry-known");
+            quiz_prompt(&rig);
+            quiz_turn(&rig, 210_000);
+            match bad {
+                "zero" => {
+                    if provider == CLAUDE {
+                        append(
+                            &rig.transcript,
+                            json!({"type":"assistant","message":{"usage":{"input_tokens":0}}}),
+                        );
+                    } else {
+                        codex_usage(&rig, json!(0), 0, 0, 0);
+                    }
+                }
+                "malformed" => {
+                    OpenOptions::new()
+                        .append(true)
+                        .open(&rig.transcript)
+                        .unwrap()
+                        .write_all(b"{broken\n")
+                        .unwrap();
+                }
+                "oversize" => append(
+                    &rig.transcript,
+                    json!({"type":"assistant","padding":"x".repeat(2*1024*1024+1),"message":{"usage":{"input_tokens":999}}}),
+                ),
+                "null" => {
+                    if provider == CLAUDE {
+                        append(
+                            &rig.transcript,
+                            json!({"type":"assistant","message":{"usage":null}}),
+                        );
+                    } else {
+                        append(
+                            &rig.transcript,
+                            json!({"type":"event_msg","payload":{"type":"token_count","info":null}}),
+                        );
+                    }
+                }
+                _ => unreachable!(),
+            }
+            // Claude read is after the bad row; Codex pending read gets another unusable first-following usage.
+            if provider == CLAUDE {
+                rig.skill("carry-unknown");
+            } else {
+                let path = codex_path(&rig, "carry-unknown");
+                codex_read(&rig, "carry-unknown", &path);
+                codex_usage(&rig, json!(0), 0, 0, 0);
+            }
+            for _ in 0..5 {
+                quiz_prompt(&rig);
+            }
+            let rows = quiz_claims(&rig);
+            assert_eq!(rows.len(), 2, "{provider}/{bad}");
+            assert_eq!(rows[0]["outcome"], "skipped");
+            assert_eq!(rows[1]["outcome"], "triggered");
+            assert_eq!(rows[1]["measured_tokens"], 210_000);
+            assert_eq!(
+                quiz_eligible(&rows[1]),
+                vec![(known.parent().unwrap().display().to_string(), 10_000)]
+            );
+            assert!(
+                !quiz_prompt(&rig).contains("mcp__vigil__quiz"),
+                "consumed crossing remains consumed"
+            );
+            // A new epoch cannot borrow the previous epoch's good size.
+            if provider == CLAUDE {
+                append(
+                    &rig.transcript,
+                    json!({"type":"user","isCompactSummary":true,"message":{"content":"compact"}}),
+                );
+            } else {
+                append(&rig.transcript, json!({"type":"compacted","payload":{}}));
+            }
+            if provider == CLAUDE {
+                append(
+                    &rig.transcript,
+                    json!({"type":"assistant","message":{"usage":{"input_tokens":0}}}),
+                );
+            } else {
+                codex_usage(&rig, json!(0), 0, 0, 0);
+            }
+            quiz_prompt(&rig);
+            assert_eq!(quiz_claims(&rig), rows, "no good size in the new epoch");
+        }
     }
 }

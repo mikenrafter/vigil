@@ -253,7 +253,7 @@ fn fold(prov: Prov, rows: &[Row], boundary: Option<usize>) -> Fold {
             }
             (Prov::Claude, Row::Zero | Row::Malformed | Row::Oversize(_) | Row::NullInfo) => {
                 last = Some(None);
-                f.cur = None; // the latest usage row is unusable: unknown (Q-40)
+                // slice2b 10: current size carries; strict read counts above remain unknown.
             }
             (Prov::Claude, Row::ReadC { skill, usage, .. }) => {
                 match usage {
@@ -263,7 +263,7 @@ fn fold(prov: Prov, rows: &[Row], boundary: Option<usize>) -> Fold {
                     }
                     ReadUse::Zero => {
                         last = Some(None);
-                        f.cur = None;
+                        // slice2b 10: a zero read clears its age, not current size.
                     }
                     ReadUse::Absent => {}
                 }
@@ -283,7 +283,7 @@ fn fold(prov: Prov, rows: &[Row], boundary: Option<usize>) -> Fold {
                 for s in pending.drain(..) {
                     add_read(&mut f, &mut seq, s, None);
                 }
-                f.cur = None; // the latest usage row is unusable: unknown (Q-40)
+                // slice2b 10: current size carries; strict read counts above remain unknown.
             }
             (Prov::Codex, Row::ReadX(form)) => pending.extend(form.accepted()),
             _ => {}

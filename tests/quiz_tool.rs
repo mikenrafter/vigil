@@ -1829,3 +1829,691 @@ fn quiz_missing_claim_only_finalizes_an_unfinished_admission() {
         assert!(!sandbox.input("launches").exists());
     }
 }
+
+const T3_MAIN: &str = "t3-main-fixture";
+const T3_FORK: &str = "t3-fork-fixture";
+const FORK_SESSION: &str = "00000000-0000-4000-8000-000000000077";
+
+async fn t3_client(sandbox: &Sandbox, entry: &str, session: &str, thread: &str) -> Client {
+    let mut cmd = command(sandbox);
+    cmd.env("CLAUDE_CODE_ENTRYPOINT", entry)
+        .env("CLAUDE_CODE_SESSION_ID", session)
+        .env("T3_THREAD_ID", thread);
+    connect_command(cmd).await.0
+}
+
+fn t3_started() -> Value {
+    let mut row = claim("claude");
+    row["state"] = json!("started");
+    row["mode"] = json!("t3");
+    row["t3_thread"] = json!(T3_MAIN);
+    row["started_at"] = json!(chrono::Utc::now().to_rfc3339());
+    row
+}
+
+fn t3_taken() -> Value {
+    let mut row = t3_started();
+    row["state"] = json!("taken");
+    row["session"] = json!(FORK_SESSION);
+    row["t3_thread"] = json!(T3_FORK);
+    row
+}
+
+fn misses() -> Value {
+    json!([{"skill":"/fixture/a-first","part":"delivery sign-off","suggestion":"State the delivery gate before the implementation steps."}])
+}
+
+fn submission() -> Value {
+    json!({"quiz_id":ID,"scores":{"/fixture/z-last":7,"/fixture/a-first":6},"misses":misses()})
+}
+
+async fn submit(client: &Client, args: Value) -> String {
+    let response = client
+        .call_tool(
+            CallToolRequestParams::new("quiz_submit")
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
+        .await;
+    assert!(
+        response.is_ok(),
+        "quiz_submit must be callable: {response:?}"
+    );
+    let response = response.unwrap();
+    assert_eq!(response.is_error, Some(false));
+    assert_eq!(response.content.len(), 1);
+    response.content[0].as_text().unwrap().text.clone()
+}
+
+#[tokio::test]
+async fn quiz_t3_main_reply_is_opaque_durable_and_never_spawns() {
+    // why: slice2b 1–2; budget extension pins the main model's exact instruction without exposing recall material.
+    // proves: CLAIM(quiz-t3-main)
+    // catches: run headless on T3 Claude, disclose skill paths, or omit durable T3 caller metadata.
+    // reaches: when the caller matches all T3 gates, one started row precedes an opaque fork instruction.
+    let sandbox = fixture("claude");
+    install_stub(&sandbox, "done");
+    let client = t3_client(&sandbox, "t3-code", THREAD, T3_MAIN).await;
+    assert_eq!(
+        call(&client, ID).await,
+        include_str!("fixtures/quiz/t3-main.txt").trim_end()
+    );
+    let entries = rows(&sandbox.state_root().join("quiz-results.jsonl"));
+    assert_eq!(entries.len(), 1);
+    let row = &entries[0];
+    for key in ["thread", "provider", "band", "measured_tokens"] {
+        assert_eq!(row[key], claim("claude")[key]);
+    }
+    assert_eq!(row["state"], "started");
+    assert_eq!(row["mode"], "t3");
+    assert_eq!(row["t3_thread"], T3_MAIN);
+    assert!(row["started_at"].as_str().is_some());
+    assert_eq!(
+        call(&client, ID).await,
+        format!("quiz {ID}: already started")
+    );
+    assert_eq!(
+        rows(&sandbox.state_root().join("quiz-results.jsonl")),
+        entries
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        !sandbox.input("launches").exists(),
+        "no detached provider effect"
+    );
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn quiz_t3_path_requires_every_identity_gate() {
+    // why: slice2b 1; budget extension distinguishes AND from OR across provider, entrypoint and both identities.
+    // proves: CLAIM(quiz-t3-path-gates)
+    // catches: choose T3 for plain Claude, Codex, a missing T3 thread, or another Claude session.
+    // reaches: when one T3 condition fails, the unchanged headless reply and real provider launch remain.
+    for (provider, entry, session, thread) in [
+        ("claude", "cli", THREAD, T3_MAIN),
+        ("claude", "t3-code", THREAD, ""),
+        ("claude", "t3-code", FORK_SESSION, T3_MAIN),
+        ("codex", "t3-code", THREAD, T3_MAIN),
+    ] {
+        let sandbox = fixture(provider);
+        install_stub(&sandbox, "done");
+        if provider == "codex" {
+            codex_messages(&sandbox, &[canned_message(&sandbox)]);
+        }
+        let client = t3_client(&sandbox, entry, session, thread).await;
+        assert_eq!(call(&client, ID).await, format!("quiz {ID}: started"));
+        wait_for(&sandbox.input("ready")).await;
+        assert_eq!(
+            fs::read_to_string(sandbox.input("launches")).unwrap(),
+            "launch\n"
+        );
+        assert_ne!(
+            rows(&sandbox.state_root().join("quiz-results.jsonl"))[0]["mode"],
+            "t3"
+        );
+        client.cancel().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn quiz_t3_take_pins_prompt_and_persisted_fork_identity() {
+    // why: slice2b 3–4; budget extension makes the side chat, rather than the main caller, receive recall instructions.
+    // proves: CLAIM(quiz-t3-take)
+    // catches: reply already started to the fork, fail to persist its identity, or leak prompt to repeat takers.
+    // reaches: when a distinct T3 fork takes a started id, one taken row and the complete prompt are returned.
+    let sandbox = fixture("claude");
+    install_stub(&sandbox, "done");
+    save_rows(
+        &sandbox.state_root().join("quiz-results.jsonl"),
+        &[t3_started()],
+    );
+    let client = t3_client(&sandbox, "t3-code", FORK_SESSION, T3_FORK).await;
+    assert_eq!(
+        call(&client, ID).await,
+        include_str!("fixtures/quiz/t3-prompt.txt")
+    );
+    let entries = rows(&sandbox.state_root().join("quiz-results.jsonl"));
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1]["state"], "taken");
+    assert_eq!(entries[1]["session"], FORK_SESSION);
+    assert_eq!(entries[1]["t3_thread"], T3_FORK);
+    assert_eq!(call(&client, ID).await, format!("quiz {ID}: already taken"));
+    let other = t3_client(
+        &sandbox,
+        "t3-code",
+        "another-fork-session",
+        "another-t3-thread",
+    )
+    .await;
+    assert_eq!(call(&other, ID).await, format!("quiz {ID}: already taken"));
+    assert_eq!(
+        rows(&sandbox.state_root().join("quiz-results.jsonl")),
+        entries
+    );
+    assert!(!sandbox.input("launches").exists());
+    client.cancel().await.unwrap();
+    other.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn quiz_t3_take_refuses_parent_missing_thread_and_fork_flag() {
+    // why: slice2b 3; budget extension prevents the main model and headless forks from reading the prompt.
+    // proves: CLAIM(quiz-t3-take-gates)
+    // catches: accept the parent session, accept the original T3 thread, or bypass VIGIL_QUIZ_FORK refusal.
+    // reaches: quiz_t3_take_pins_prompt_and_persisted_fork_identity
+    for (session, thread, fork) in [
+        (THREAD, T3_FORK, false),
+        (FORK_SESSION, T3_MAIN, false),
+        (FORK_SESSION, "", false),
+        (FORK_SESSION, T3_FORK, true),
+    ] {
+        let sandbox = fixture("claude");
+        install_stub(&sandbox, "done");
+        let saved = vec![t3_started()];
+        save_rows(&sandbox.state_root().join("quiz-results.jsonl"), &saved);
+        let mut cmd = command(&sandbox);
+        cmd.env("CLAUDE_CODE_ENTRYPOINT", "t3-code")
+            .env("CLAUDE_CODE_SESSION_ID", session)
+            .env("T3_THREAD_ID", thread);
+        if fork {
+            cmd.env("VIGIL_QUIZ_FORK", "1");
+        }
+        let client = connect_command(cmd).await.0;
+        assert_eq!(
+            call(&client, ID).await,
+            format!(
+                "quiz {ID}: {}",
+                if fork { "unknown" } else { "already started" }
+            )
+        );
+        assert_eq!(
+            rows(&sandbox.state_root().join("quiz-results.jsonl")),
+            saved
+        );
+        client.cancel().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn quiz_t3_double_take_serializes_distinct_servers() {
+    // why: slice2b 3; budget extension exercises the actual lock with distinct fork identities racing one id.
+    // proves: CLAIM(quiz-t3-take-once)
+    // catches: check started outside the results lock and let both forks take the same id.
+    // reaches: when two fork servers wait on the results lock, precisely one wins after release.
+    let sandbox = fixture("claude");
+    install_stub(&sandbox, "done");
+    save_rows(
+        &sandbox.state_root().join("quiz-results.jsonl"),
+        &[t3_started()],
+    );
+    let make = |session: &str, thread: &str| {
+        let mut cmd = command(&sandbox);
+        cmd.env("CLAUDE_CODE_ENTRYPOINT", "t3-code")
+            .env("CLAUDE_CODE_SESSION_ID", session)
+            .env("T3_THREAD_ID", thread);
+        cmd
+    };
+    let (a, pa) = connect_command(make(FORK_SESSION, T3_FORK)).await;
+    let (b, pb) = connect_command(make("second-session", "second-t3")).await;
+    let (lock, path) = results_lock(&sandbox);
+    let a = Arc::new(a);
+    let b = Arc::new(b);
+    let aa = a.clone();
+    let bb = b.clone();
+    let one = tokio::spawn(async move { call(&aa, ID).await });
+    let two = tokio::spawn(async move { call(&bb, ID).await });
+    wait_for_lock(&path, &[pa, pb]).await;
+    lock.unlock().unwrap();
+    let replies = [one.await.unwrap(), two.await.unwrap()];
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|r| r.as_str() == include_str!("fixtures/quiz/t3-prompt.txt"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|r| **r == format!("quiz {ID}: already taken"))
+            .count(),
+        1
+    );
+    let entries = rows(&sandbox.state_root().join("quiz-results.jsonl"));
+    assert_eq!(entries.len(), 2);
+    let winner = if replies[0] == include_str!("fixtures/quiz/t3-prompt.txt") {
+        (FORK_SESSION, T3_FORK)
+    } else {
+        ("second-session", "second-t3")
+    };
+    assert_eq!(entries[1]["session"], winner.0);
+    assert_eq!(entries[1]["t3_thread"], winner.1);
+    Arc::try_unwrap(a).ok().unwrap().cancel().await.unwrap();
+    Arc::try_unwrap(b).ok().unwrap().cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn quiz_submit_records_only_the_taker_and_lists_suggestions() {
+    // why: slice2b 5,7; budget extension pins scores, one miss and durable owner-visible suggestion at the public seam.
+    // proves: CLAIM(quiz-submit-success)
+    // catches: allow a stranger to submit, drop misses or suggestions, or allow a second terminal append.
+    // reaches: when the recorded taker submits valid scores, done and exactly one suggestion persist.
+    let sandbox = fixture("claude");
+    install_stub(&sandbox, "done");
+    let saved = vec![t3_started(), t3_taken()];
+    save_rows(&sandbox.state_root().join("quiz-results.jsonl"), &saved);
+    let stranger = t3_client(&sandbox, "t3-code", THREAD, T3_MAIN).await;
+    assert_eq!(
+        submit(&stranger, submission()).await,
+        format!("quiz {ID}: not yours")
+    );
+    assert_eq!(
+        rows(&sandbox.state_root().join("quiz-results.jsonl")),
+        saved
+    );
+    let client = t3_client(&sandbox, "t3-code", FORK_SESSION, T3_FORK).await;
+    assert_eq!(
+        submit(&client, submission()).await,
+        format!("quiz {ID}: recorded. You can stop.")
+    );
+    let entries = rows(&sandbox.state_root().join("quiz-results.jsonl"));
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[2]["state"], "done");
+    assert_eq!(entries[2]["mode"], "t3");
+    assert_eq!(entries[2]["misses"], misses());
+    assert_eq!(
+        entries[2]["scores"],
+        json!([
+        {"skill_dir":"/fixture/z-last","score":7},{"skill_dir":"/fixture/a-first","score":6}])
+    );
+    let suggestions = rows(&sandbox.state_root().join("quiz-suggestions.jsonl"));
+    assert_eq!(suggestions.len(), 1);
+    for (key, value) in [
+        ("quiz_id", json!(ID)),
+        ("thread", json!(THREAD)),
+        ("skill", json!("/fixture/a-first")),
+        ("part", misses()[0]["part"].clone()),
+        ("suggestion", misses()[0]["suggestion"].clone()),
+    ] {
+        assert_eq!(suggestions[0][key], value);
+    }
+    assert!(chrono::DateTime::parse_from_rfc3339(suggestions[0]["ts"].as_str().unwrap()).is_ok());
+    let out = sandbox.run(&["quiz", "suggestions", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!(suggestions)
+    );
+    let text = sandbox.run(&["quiz", "suggestions"]);
+    assert!(text.status.success(), "{text:?}");
+    assert!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .contains("delivery sign-off")
+    );
+    assert_eq!(
+        submit(&client, submission()).await,
+        format!("quiz {ID}: not yours")
+    );
+    assert_eq!(
+        rows(&sandbox.state_root().join("quiz-results.jsonl")),
+        entries
+    );
+    assert_eq!(
+        rows(&sandbox.state_root().join("quiz-suggestions.jsonl")),
+        suggestions
+    );
+    client.cancel().await.unwrap();
+    stranger.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn quiz_submit_validation_leaves_take_open_for_retry() {
+    // why: slice2b 5; budget extension covers exact skill sets, integer endpoints and the below-seven miss boundary.
+    // proves: CLAIM(quiz-submit-validation)
+    // catches: omit a required miss, accept blank or duplicate misses, or consume the take on invalid input.
+    // reaches: when validation fails, unchanged taken state permits the same session's corrected submission.
+    for fault in [
+        "missing-score",
+        "extra-score",
+        "fraction",
+        "negative",
+        "eleven",
+        "string",
+        "missing-miss",
+        "duplicate-miss",
+        "extra-miss",
+        "blank-part",
+        "blank-suggestion",
+        "blank-skill",
+        "wrong-skill",
+    ] {
+        let sandbox = fixture("claude");
+        install_stub(&sandbox, "done");
+        let saved = vec![t3_started(), t3_taken()];
+        save_rows(&sandbox.state_root().join("quiz-results.jsonl"), &saved);
+        let client = t3_client(&sandbox, "t3-code", FORK_SESSION, T3_FORK).await;
+        let mut args = submission();
+        match fault {
+            "missing-score" => {
+                args["scores"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("/fixture/z-last");
+            }
+            "extra-score" => args["scores"]["/other"] = json!(8),
+            "fraction" => args["scores"]["/fixture/z-last"] = json!(7.5),
+            "negative" => args["scores"]["/fixture/z-last"] = json!(-1),
+            "eleven" => args["scores"]["/fixture/z-last"] = json!(11),
+            "string" => args["scores"]["/fixture/z-last"] = json!("7"),
+            "missing-miss" => args["misses"] = json!([]),
+            "duplicate-miss" => args["misses"] = json!([misses()[0], misses()[0]]),
+            "extra-miss" => args["misses"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"skill":"/fixture/z-last","part":"x","suggestion":"y"})),
+            "blank-part" => args["misses"][0]["part"] = json!("   "),
+            "blank-suggestion" => args["misses"][0]["suggestion"] = json!(""),
+            "blank-skill" => args["misses"][0]["skill"] = json!(""),
+            "wrong-skill" => args["misses"][0]["skill"] = json!("/not-claimed"),
+            _ => unreachable!(),
+        }
+        let response = client
+            .call_tool(
+                CallToolRequestParams::new("quiz_submit")
+                    .with_arguments(args.as_object().unwrap().clone()),
+            )
+            .await;
+        assert!(
+            response.is_ok(),
+            "validation should return a tool explanation: {fault}: {response:?}"
+        );
+        let response = response.unwrap();
+        let text = response
+            .content
+            .iter()
+            .filter_map(|c| c.as_text())
+            .map(|t| t.text.as_str())
+            .collect::<String>();
+        assert!(
+            text.starts_with(&format!("quiz {ID}:")) && text.len() > format!("quiz {ID}:").len(),
+            "validation explains {fault}: {text:?}"
+        );
+        assert_ne!(text, format!("quiz {ID}: recorded. You can stop."));
+        assert_eq!(
+            rows(&sandbox.state_root().join("quiz-results.jsonl")),
+            saved,
+            "{fault}"
+        );
+        assert_eq!(
+            rows(&sandbox.state_root().join("quiz-suggestions.jsonl")),
+            Vec::<Value>::new()
+        );
+        let mut valid = submission();
+        valid["scores"]["/fixture/z-last"] = json!(10);
+        valid["scores"]["/fixture/a-first"] = json!(0);
+        assert_eq!(
+            submit(&client, valid).await,
+            format!("quiz {ID}: recorded. You can stop.")
+        );
+        client.cancel().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn quiz_submit_scope_and_lifecycle_refuse_without_writes() {
+    // why: slice2b 5; budget extension applies the existing scope gate before admitting new-tool writes.
+    // proves: CLAIM(quiz-submit-scope)
+    // catches: accept untaken ids, a terminal result, a disabled claim, an unknown id or a headless fork.
+    // reaches: quiz_submit_records_only_the_taker_and_lists_suggestions
+    for case in ["unknown", "disabled", "started", "done", "fork"] {
+        let sandbox = fixture("claude");
+        install_stub(&sandbox, "done");
+        let mut row = t3_taken();
+        if case == "started" {
+            row = t3_started();
+        }
+        if case == "done" {
+            row["state"] = json!("done");
+        }
+        let saved = vec![row];
+        save_rows(&sandbox.state_root().join("quiz-results.jsonl"), &saved);
+        if case == "disabled" {
+            write(&sandbox.state_root().join("quiz-scope"), "");
+        }
+        let mut cmd = command(&sandbox);
+        cmd.env("CLAUDE_CODE_SESSION_ID", FORK_SESSION)
+            .env("T3_THREAD_ID", T3_FORK);
+        if case == "fork" {
+            cmd.env("VIGIL_QUIZ_FORK", "1");
+        }
+        let client = connect_command(cmd).await.0;
+        let mut args = submission();
+        if case == "unknown" {
+            args["quiz_id"] = json!("absent-id");
+        }
+        let id = args["quiz_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            submit(&client, args).await,
+            format!(
+                "quiz {id}: {}",
+                if matches!(case, "unknown" | "disabled" | "fork") {
+                    "unknown"
+                } else {
+                    "not yours"
+                }
+            )
+        );
+        assert_eq!(
+            rows(&sandbox.state_root().join("quiz-results.jsonl")),
+            saved
+        );
+        client.cancel().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn quiz_submit_tool_description_and_shape_are_opaque() {
+    // why: slice2b 5; budget extension pins the new tool interface that a different implementer must expose.
+    // proves: CLAIM(quiz-submit-schema)
+    // catches: omit quiz_submit or describe the skill recall exercise in the main model's tool metadata.
+    // reaches: when a real MCP client lists tools, quiz_submit has all three required arguments.
+    let sandbox = fixture("claude");
+    install_stub(&sandbox, "done");
+    let client = connect(&sandbox).await;
+    let tools = client.list_all_tools().await.unwrap();
+    let tool = tools.iter().find(|t| t.name == "quiz_submit");
+    assert!(tool.is_some(), "quiz_submit is registered");
+    let tool = tool.unwrap();
+    assert_eq!(
+        tool.description.as_deref(),
+        Some("Record a vigil check result by id.")
+    );
+    let schema = serde_json::to_value(&tool.input_schema).unwrap();
+    let mut required: Vec<_> = schema["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    required.sort();
+    assert_eq!(required, vec!["misses", "quiz_id", "scores"]);
+    assert_eq!(schema["properties"]["quiz_id"]["type"], "string");
+    assert_eq!(schema["properties"]["scores"]["type"], "object");
+    assert_eq!(schema["properties"]["misses"]["type"], "array");
+    client.cancel().await.unwrap();
+}
+
+#[test]
+fn quiz_headless_misses_require_exact_below_seven_mapping() {
+    // why: slice2b 6–7; budget extension drives both real runner parsers with valid and invalid miss payloads.
+    // proves: CLAIM(quiz-headless-misses)
+    // catches: accept a six without a miss, accept a miss for seven, or fail to retain a valid headless correction.
+    // reaches: when headless output has valid misses, done and suggestions persist; otherwise validation fails.
+    for provider in ["claude", "codex"] {
+        for fault in ["valid", "missing", "duplicate", "extra", "blank", "wrong"] {
+            let sandbox = fixture(provider);
+            install_stub(&sandbox, "done");
+            let mut body = json!({"skills":[{"skill_dir":"/fixture/z-last","recalled":[],"graded":[],"score":7},
+            {"skill_dir":"/fixture/a-first","recalled":[],"graded":[],"score":6}],"misses":misses()});
+            match fault {
+                "missing" => {
+                    body.as_object_mut().unwrap().remove("misses");
+                }
+                "duplicate" => body["misses"] = json!([misses()[0], misses()[0]]),
+                "extra" => body["misses"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"skill":"/fixture/z-last","part":"x","suggestion":"y"})),
+                "blank" => body["misses"][0]["suggestion"] = json!(""),
+                "wrong" => body["misses"][0]["skill"] = json!("/other"),
+                _ => {}
+            }
+            let text = format!("```json\n{body}\n```");
+            if provider == "codex" {
+                codex_messages(&sandbox, &[text]);
+            } else {
+                write(
+                    &sandbox.input("canned"),
+                    &format!(
+                        "{}\n",
+                        json!({"type":"result","num_turns":2,"is_error":false,"result":text})
+                    ),
+                );
+            }
+            let _ = run(&sandbox);
+            let result = terminal(&sandbox);
+            assert_eq!(
+                result["state"],
+                if fault == "valid" { "done" } else { "failed" },
+                "{provider}/{fault}"
+            );
+            if fault == "valid" {
+                assert_eq!(result["misses"], misses());
+                assert_eq!(
+                    rows(&sandbox.state_root().join("quiz-suggestions.jsonl")).len(),
+                    1
+                );
+            } else {
+                assert!(
+                    result["reason"]
+                        .as_str()
+                        .is_some_and(|r| r.contains("miss")),
+                    "{result}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn quiz_t3_results_expire_without_appending_or_rearming() {
+    // why: slice2b 9; budget extension makes abandoned T3 transfers visible while retaining once-per-id consumption.
+    // proves: CLAIM(quiz-t3-expiry)
+    // catches: leave abandoned T3 rows started forever or append synthetic expiry rows during a read.
+    // reaches: when old T3 started or taken rows are listed, only their displayed state becomes expired.
+    for state in ["started", "taken"] {
+        let sandbox = fixture("claude");
+        let mut old = if state == "taken" {
+            t3_taken()
+        } else {
+            t3_started()
+        };
+        old["started_at"] =
+            json!((chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc3339());
+        let mut fresh = t3_started();
+        fresh["quiz_id"] = json!("fresh-control");
+        let saved = vec![old, fresh.clone()];
+        save_rows(&sandbox.state_root().join("quiz-results.jsonl"), &saved);
+        let mut cmd = sandbox.command();
+        cmd.args(["quiz", "results", "--json"])
+            .env("VIGIL_QUIZ_TIMEOUT_S", "60");
+        let out = output_within(cmd, Duration::from_secs(5));
+        assert!(out.status.success());
+        let listing: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            listing.iter().find(|r| r["quiz_id"] == ID).unwrap()["state"],
+            "expired"
+        );
+        assert_eq!(
+            listing
+                .iter()
+                .find(|r| r["quiz_id"] == "fresh-control")
+                .unwrap(),
+            &fresh
+        );
+        assert_eq!(
+            rows(&sandbox.state_root().join("quiz-results.jsonl")),
+            saved
+        );
+    }
+}
+
+#[test]
+fn quiz_headless_prompt_requests_misses_in_the_final_json() {
+    // why: slice2b 6; budget extension ensures the real headless collaborator can produce newly required misses.
+    // proves: CLAIM(quiz-headless-miss-prompt)
+    // catches: validate misses in the parser but forget to request them from the provider.
+    // reaches: when the real runner invokes the fixture provider, its prompt includes the misses schema.
+    let sandbox = fixture("claude");
+    install_stub(&sandbox, "done");
+    let _ = run(&sandbox);
+    let argv = fs::read_to_string(sandbox.input("argv")).unwrap();
+    let prompt = argv.split_terminator('\0').next_back().unwrap();
+    assert!(
+        prompt.contains("\"misses\"")
+            && prompt.contains("\"part\"")
+            && prompt.contains("\"suggestion\""),
+        "final JSON schema must request the fields the parser validates: {prompt}"
+    );
+}
+
+#[test]
+fn quiz_taken_fork_notices_stay_unconsumed() {
+    // why: slice2b 8; budget extension proves the persisted fork identity also reaches the notices hook seam.
+    // proves: CLAIM(quiz-taken-notice-silence)
+    // catches: suppress only quiz state while notices still contaminate a T3 side-chat's recall.
+    // reaches: when a taken fork suppresses a notice, removing its fork record permits delivery to that same session.
+    let sandbox = fixture("claude");
+    assert!(
+        sandbox
+            .run(&[
+                "notice",
+                "add",
+                "taken-notice",
+                "--message",
+                "fixture notice"
+            ])
+            .status
+            .success()
+    );
+    let fire = || {
+        let mut cmd = sandbox.command();
+        cmd.args(["notices", "--from-hook"])
+            .env("CLAUDE_CODE_SESSION_ID", FORK_SESSION)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({"session_id":FORK_SESSION,"cwd":sandbox.cwd()})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let out = finish_within(child, Duration::from_secs(5));
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    save_rows(
+        &sandbox.state_root().join("quiz-results.jsonl"),
+        &[t3_started(), t3_taken()],
+    );
+    assert_eq!(fire(), "");
+    save_rows(&sandbox.state_root().join("quiz-results.jsonl"), &[]);
+    assert_eq!(fire(), "taken-notice: fixture notice\n");
+}

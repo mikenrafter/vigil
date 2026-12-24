@@ -1,0 +1,1 @@
+quiz 0123456789abcdef0123456789abcdef: fork this thread with t3_thread_transfer (action fork), then t3_thread_send the new thread exactly: Call mcp__vigil__quiz with quiz_id "0123456789abcdef0123456789abcdef". Do not read the new thread.
