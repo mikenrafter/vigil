@@ -2418,8 +2418,8 @@ fn quiz_headless_misses_require_exact_below_seven_mapping() {
     // reaches: when headless output has valid misses, done and suggestions persist; otherwise validation fails.
     for provider in ["claude", "codex"] {
         for fault in [
-            "valid",
             "all-high-no-misses",
+            "valid",
             "missing",
             "duplicate",
             "extra",

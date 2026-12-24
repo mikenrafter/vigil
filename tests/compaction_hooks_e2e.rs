@@ -4622,6 +4622,7 @@ fn quiz_correction_events_age_and_busy_ledger_leave_pending_work() {
                 include_str!("fixtures/quiz/correction.txt").trim_end(),
                 "{event}"
             );
+            // tq: allow absence-no-control The preceding complete correction golden is the positive control through correction_lines.
             assert_eq!(correction_lines(&rig.hook(&payload)), "");
         } else {
             assert_eq!(correction_lines(&output), "", "{event}");
@@ -4683,6 +4684,7 @@ fn quiz_two_misses_preserve_row_order_and_racing_hooks_emit_once() {
             "vigil quiz: you missed part of skill /z: first. Reread its SKILL.md before continuing.\nvigil quiz: you missed part of skill /a: second. Reread its SKILL.md before continuing."
         ]
     );
+    // tq: allow absence-no-control The preceding two-output golden requires both correction lines through correction_lines.
     assert_eq!(correction_lines(&rig.hook(&tool)), "");
 }
 
