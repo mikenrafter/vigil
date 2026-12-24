@@ -10,17 +10,22 @@ mod workq;
 
 pub use launch::{Slot, launch};
 pub use protocol::Provider;
-use protocol::{Event, FALLBACK, INPUT_LIMIT, Payload, RestartRecord, context_output};
+use protocol::{
+    Event, FALLBACK, INPUT_LIMIT, Payload, RestartRecord, context_output, is_session_id,
+};
 
 use crate::{
     Config, SystemClock, Vigil,
     cache::AgentEnv,
     judge::HttpJudge,
     peers::session_key_from_lookup,
+    quiz::{Tail, starts_check, timeout_seconds},
     store::state_root,
     usage::{context::HookBands, polling::Provider as QuotaProvider},
 };
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -34,6 +39,7 @@ const SUMMARY: &str = include_str!("hooks/copy/summary.txt");
 const LEDGER_LIMIT: u64 = 4 * 1024 * 1024;
 const MAX_SESSIONS: usize = 512;
 const RESUME_DAYS: i64 = 30;
+const MAX_CORRECTED: usize = 64;
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Claims {
@@ -43,10 +49,36 @@ struct Claims {
     skills: skills::History,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quiz: Option<quiz::Quiz>,
+    /// This session was sent to a check, so its hooks stay quiet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    side_chat: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    corrected: Vec<String>,
+}
+
+impl Claims {
+    /// Claim each correction once. An id is forgotten only when its result can no
+    /// longer be offered; a full list leaves the rest pending, never repeated.
+    fn correct(&mut self, results: &Tail, session: &str, now: DateTime<Utc>) -> Vec<String> {
+        let offered = results.corrections(session, now);
+        self.corrected
+            .retain(|id| offered.iter().any(|correction| correction.id == *id));
+        let mut lines = Vec::new();
+        for correction in offered {
+            if self.corrected.len() < MAX_CORRECTED && !self.corrected.contains(&correction.id) {
+                self.corrected.push(correction.id);
+                lines.extend(correction.lines);
+            }
+        }
+        lines
+    }
 }
 
 enum Claim {
-    Ready(Vec<String>),
+    Ready {
+        lines: Vec<String>,
+        corrections: Vec<String>,
+    },
     Duplicate,
     Busy,
     Unavailable,
@@ -63,7 +95,9 @@ fn session_entry<'a>(
             return None;
         }
     }
-    Some(ledger.entry(key.into()).or_default())
+    let entry = ledger.entry(key.into()).or_default();
+    entry.last_seen = now.div_euclid(86_400) * 86_400;
+    Some(entry)
 }
 
 fn read_claim(root: &Path, key: &str) -> Option<Claims> {
@@ -174,11 +208,25 @@ pub fn run(
         .filter_map(|name| Some((name, lookup(name)?)))
         .collect();
     let dirs = skills::Directories::new(home.as_deref(), &env);
-    let now = vigil.clock.now().0.timestamp();
+    let time = vigil.clock.now().0;
+    let now = time.timestamp();
     let key = format!("{}:{session}", provider.name());
-    let day = now.div_euclid(86_400) * 86_400;
-    let fork = lookup("VIGIL_QUIZ_FORK").as_deref() == Some("1");
+    let flagged = lookup("VIGIL_QUIZ_FORK").as_deref() == Some("1");
+    if event == Event::Start {
+        if flagged || payload.is_subagent() {
+            return "{}".into();
+        }
+        return context_output(event, &start_corrections(&vigil, &key, session).join("\n"));
+    }
     let mut quiz_error = None;
+    let sent = payload
+        .prompt
+        .as_deref()
+        .filter(|prompt| event == Event::Prompt && starts_check(prompt));
+    let mut results = sent
+        .filter(|_| provider == Provider::ClaudeCode && !flagged)
+        .and_then(|_| read_results(&vigil, &mut quiz_error));
+    let invited = is_invited(results.as_ref(), sent, session, time, &lookup);
     let outcome = vigil.store.update_ledger(
         CLAIMS_FILE,
         LEDGER_LIMIT,
@@ -187,7 +235,16 @@ pub fn run(
             let Some(claim) = session_entry(claims, &key, now) else {
                 return Claim::Unavailable;
             };
-            claim.last_seen = day;
+            claim.side_chat |= invited;
+            let mut fork = flagged || claim.side_chat;
+            if !fork {
+                if results.is_none() {
+                    results = read_results(&vigil, &mut quiz_error);
+                }
+                fork = results
+                    .as_ref()
+                    .is_some_and(|results| results.is_taken_by(session));
+            }
             if !fork {
                 claim.quiz.get_or_insert_with(quiz::Quiz::default);
             }
@@ -254,7 +311,13 @@ pub fn run(
                 }
             }
             lines.extend(skills);
-            Claim::Ready(lines)
+            let corrections = match &results {
+                Some(results) if !fork && !payload.is_subagent() => {
+                    claim.correct(results, session, time)
+                }
+                _ => Vec::new(),
+            };
+            Claim::Ready { lines, corrections }
         },
     );
 
@@ -266,8 +329,15 @@ pub fn run(
         Ok(None) => Claim::Busy,
         Err(_) => Claim::Unavailable,
     };
+    let mut corrections = Vec::new();
     let mut lines = match claim {
-        Claim::Ready(lines) => lines,
+        Claim::Ready {
+            lines,
+            corrections: claimed,
+        } => {
+            corrections = claimed;
+            lines
+        }
         Claim::Duplicate => return "{}".into(),
         Claim::Busy | Claim::Unavailable if event == Event::Restart => {
             let mut lines = vec![FALLBACK.trim_end().into()];
@@ -291,9 +361,115 @@ pub fn run(
     // tq-mutant M-1936 condition assumes=A-1936 killed-by=staged_claude_hooks_leave_workq_to_the_legacy_hook
     // | if provider == Provider::ClaudeCode {
     if provider == Provider::ClaudeCode && lookup("VIGIL_HOOK_WORKQ").as_deref() != Some("0") {
-        lines.extend(workq::context(&payload, event, thread.as_deref(), &env));
+        let machine_sent = sent.is_some() && (flagged || invited);
+        if !machine_sent {
+            lines.extend(workq::context(&payload, event, thread.as_deref(), &env));
+        }
     }
+    lines.extend(corrections);
     context_output(event, &lines.join("\n"))
+}
+
+/// Recognise the prompt that sends a side chat to its check. It arrives before
+/// the take, so no taken row names the session yet, and is read before the
+/// ledger, which may be busy.
+fn is_invited(
+    results: Option<&Tail>,
+    prompt: Option<&str>,
+    session: &str,
+    now: DateTime<Utc>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let timeout = timeout_seconds(lookup("VIGIL_QUIZ_TIMEOUT_S").as_deref());
+    results
+        .zip(prompt)
+        .is_some_and(|(results, prompt)| results.invites(prompt, session, now, timeout))
+}
+
+fn read_results(
+    vigil: &Vigil,
+    failed: &mut Option<(&'static str, std::io::Error)>,
+) -> Option<Tail> {
+    Tail::read(vigil.store.root()).unwrap_or_else(|error| {
+        *failed = Some(("results", error));
+        None
+    })
+}
+
+/// Corrections owed to a session as it starts or resumes. The ledger is opened
+/// only when the results hold one, so most starts read no session state.
+fn start_corrections(vigil: &Vigil, key: &str, session: &str) -> Vec<String> {
+    let now = vigil.clock.now().0;
+    let Ok(Some(results)) = Tail::read(vigil.store.root()) else {
+        return Vec::new();
+    };
+    if results.is_taken_by(session) || results.corrections(session, now).is_empty() {
+        return Vec::new();
+    }
+    vigil
+        .store
+        .update_ledger(
+            CLAIMS_FILE,
+            LEDGER_LIMIT,
+            Duration::ZERO,
+            |claims: &mut BTreeMap<String, Claims>| {
+                session_entry(claims, key, now.timestamp())
+                    .filter(|claim| !claim.side_chat)
+                    .map(|claim| claim.correct(&results, session, now))
+            },
+        )
+        .ok()
+        .flatten()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Whether a notices hook runs in a check's side chat, which must see nothing
+/// but its check. That hook runs beside `vigil hook`, so it recognises the
+/// prompt itself; whichever takes the ledger first leaves the mark
+/// [quiz_pretake_instruction_notices_stay_pending_and_unknown_id_delivers].
+pub fn is_side_chat(
+    vigil: &Vigil,
+    payload: &Value,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let Some(session) = payload["session_id"]
+        .as_str()
+        .filter(|id| is_session_id(id))
+    else {
+        return false;
+    };
+    let root = vigil.store.root();
+    let Ok(Some(results)) = Tail::read(root) else {
+        return false;
+    };
+    if results.is_taken_by(session) {
+        return true;
+    }
+    let key = format!("{}:{session}", Provider::ClaudeCode.name());
+    if read_claim(root, &key).is_some_and(|claim| claim.side_chat) {
+        return true;
+    }
+    // The payload shape does not say which client sent it; the environment does.
+    let set = |name| lookup(name).is_some_and(|id| !id.is_empty());
+    let codex =
+        !set("CLAUDE_CODE_SESSION_ID") && (set("CODEX_THREAD_ID") || set("CODEX_SESSION_ID"));
+    let now = vigil.clock.now().0;
+    let prompt = payload["prompt"].as_str().filter(|_| !codex);
+    let invited = is_invited(Some(&results), prompt, session, now, &lookup);
+    if invited {
+        let _ = vigil.store.update_ledger(
+            CLAIMS_FILE,
+            LEDGER_LIMIT,
+            Duration::ZERO,
+            |claims: &mut BTreeMap<String, Claims>| {
+                if let Some(claim) = session_entry(claims, &key, now.timestamp()) {
+                    claim.side_chat = true;
+                }
+            },
+        );
+    }
+    invited
 }
 
 fn session_owner(

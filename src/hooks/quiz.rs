@@ -322,7 +322,7 @@ impl Quiz {
         // ↳ CLAIM(quiz-log-first)
         self.epoch.band = band;
         self.remember_measurement();
-        Ok(id.map(|id| format!("Call mcp__vigil__quiz with quiz_id \"{id}\".")))
+        Ok(id.map(|id| crate::quiz::instruction(&id)))
     }
 }
 

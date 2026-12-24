@@ -649,6 +649,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                 if !payload.is_object() {
                     anyhow::bail!("hook payload on stdin is not a JSON object");
                 }
+                if vigil::hooks::is_side_chat(&vigil, &payload, |name| std::env::var(name).ok()) { return Ok(0); }
                 if session.is_none() {
                     let payload_ids = vigil::notice_ops::hook_session_ids(&payload);
                     let names = vigil::notice_ops::session_keys_from_lookup(|name| std::env::var(name).ok(), &payload_ids);

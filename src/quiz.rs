@@ -2,6 +2,9 @@
 mod fork;
 mod misses;
 mod side_chat;
+mod tail;
+
+pub(crate) use tail::Tail;
 
 use anyhow::Context;
 use serde_json::{Value, json};
@@ -139,10 +142,16 @@ fn prompt(template: &str, claim: &Value) -> anyhow::Result<String> {
         .replace("{files}", &files.join("\n")))
 }
 
-/// The one sentence that sends a side chat to its check. The main thread is told
-/// to send it verbatim.
-fn instruction(id: &str) -> String {
-    format!("Call mcp__vigil__quiz with quiz_id \"{id}\".")
+/// An agent sends this prompt, so it is never the owner's own work.
+pub(crate) fn starts_check(prompt: &str) -> bool {
+    prompt.contains(INSTRUCTION_PREFIX)
+}
+
+const INSTRUCTION_PREFIX: &str = "Call mcp__vigil__quiz with quiz_id \"";
+
+/// Hooks give this sentence to the main thread and recognise it in a side chat.
+pub(crate) fn instruction(id: &str) -> String {
+    format!("{INSTRUCTION_PREFIX}{id}\".")
 }
 
 /// Admit once under the results lock, durably recording before any spawn.

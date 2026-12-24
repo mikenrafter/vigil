@@ -36,6 +36,8 @@ impl Provider {
 pub enum Event {
     PreCompact,
     Restart,
+    /// A session start that follows no compaction.
+    Start,
     Prompt,
     Tool,
 }
@@ -44,7 +46,7 @@ impl Event {
     pub const fn carrier(self) -> &'static str {
         match self {
             Self::PreCompact => "PreCompact",
-            Self::Restart => "SessionStart",
+            Self::Restart | Self::Start => "SessionStart",
             Self::Prompt => "UserPromptSubmit",
             Self::Tool => "PostToolUse",
         }
@@ -75,6 +77,7 @@ pub(super) struct Payload {
 }
 
 impl Payload {
+    /// A subagent's hook names the parent session, which never sees its output.
     pub(super) fn is_subagent(&self) -> bool {
         self.is_sidechain || self.agent_id.is_some()
     }
@@ -85,6 +88,7 @@ impl Payload {
             // tq-mutant M-1900 wrong-argument assumes=A-1900 killed-by=claude_replays_summary_restart_and_model_visible_postcompact_diagnostic
             // | ("PostCompact", _) => Some(Event::Restart),
             ("SessionStart", Some("compact")) => Some(Event::Restart),
+            ("SessionStart", _) => Some(Event::Start),
             ("UserPromptSubmit", _) => Some(Event::Prompt),
             ("PostToolUse", _) => Some(Event::Tool),
             _ => None,
@@ -136,13 +140,15 @@ impl Payload {
     }
 
     pub fn session(&self) -> Option<&str> {
-        self.session_id.as_deref().filter(|id| {
-            (1..=128).contains(&id.len())
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-        })
+        self.session_id.as_deref().filter(|id| is_session_id(id))
     }
+}
+
+pub(super) fn is_session_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
 pub fn context_output(event: Event, text: &str) -> String {
