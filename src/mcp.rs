@@ -410,6 +410,16 @@ fn parse_id(raw: &str) -> Result<WatchId, VigilError> {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct QuizArgs { pub quiz_id: String }
 
+/// Grades stay loose so a wrong shape gets an explanation, not a protocol error.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct QuizSubmitArgs {
+    pub quiz_id: String,
+    #[serde(default)]
+    pub scores: Value,
+    #[serde(default)]
+    pub misses: Value,
+}
+
 #[tool_router]
 impl VigilServer {
     pub fn new(vigil: Arc<Vigil>) -> VigilServer {
@@ -423,6 +433,21 @@ impl VigilServer {
         let root = self.vigil.store.root().to_owned();
         let id = args.quiz_id;
         let text = tokio::task::spawn_blocking(move || crate::quiz::start(&root, &id)).await
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        Ok(text_result(false, text))
+    }
+
+    // The main model lists this tool too, so its schema names no recall fields
+    // [quiz_submit_tool_description_and_shape_are_opaque].
+    #[tool(description = "Record a vigil check result by id.", input_schema = std::sync::Arc::new(serde_json::json!({
+        "type":"object", "properties":{
+            "quiz_id":{"type":"string"}, "scores":{"type":"object"},
+            "misses":{"type":"array", "items":{"type":"object"}}
+        }, "required":["quiz_id", "scores", "misses"]
+    }).as_object().expect("quiz submit input schema").clone()))]
+    async fn quiz_submit(&self, Parameters(args): Parameters<QuizSubmitArgs>) -> Result<CallToolResult, ErrorData> {
+        let root = self.vigil.store.root().to_owned();
+        let text = tokio::task::spawn_blocking(move || crate::quiz::submit(&root, &args.quiz_id, &args.scores, &args.misses)).await
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         Ok(text_result(false, text))
     }

@@ -1,6 +1,7 @@
 //! Private fork admission, execution and owner-only result listing.
 mod fork;
 mod misses;
+mod side_chat;
 
 use anyhow::Context;
 use serde_json::{Value, json};
@@ -138,8 +139,15 @@ fn prompt(template: &str, claim: &Value) -> anyhow::Result<String> {
         .replace("{files}", &files.join("\n")))
 }
 
+/// The one sentence that sends a side chat to its check. The main thread is told
+/// to send it verbatim.
+fn instruction(id: &str) -> String {
+    format!("Call mcp__vigil__quiz with quiz_id \"{id}\".")
+}
+
 /// Admit once under the results lock, durably recording before any spawn.
 /// Failure replies stay opaque; a failed spawn leaves a terminal failure row.
+/// A claim made under T3 forks into a side chat instead of spawning.
 pub fn start(root: &Path, id: &str) -> String {
     let reply = |state| format!("quiz {id}: {state}");
     if is_fork() {
@@ -157,8 +165,13 @@ pub fn start(root: &Path, id: &str) -> String {
     let Ok(existing) = rows(&root.join(RESULTS)) else {
         return reply("not started");
     };
-    if existing.iter().any(|row| row["quiz_id"] == id) {
-        return reply("already started");
+    let caller = side_chat::Caller::from_env();
+    let history: Vec<_> = existing.iter().filter(|row| row["quiz_id"] == id).collect();
+    if !history.is_empty() {
+        return side_chat::call_again(root, id, &claim, &history, &caller);
+    }
+    if caller.is_t3_claimant(&claim) {
+        return side_chat::begin(root, id, &claim, &caller);
     }
     let mut row = result_row(&claim, "started");
     if append_result(root, &row).is_err() {
@@ -172,6 +185,42 @@ pub fn start(root: &Path, id: &str) -> String {
         return reply("not started");
     }
     reply("started")
+}
+
+/// Record the side chat's own grades. Only the session that took the check may
+/// submit, once; an invalid submission writes nothing and may be retried.
+pub fn submit(root: &Path, id: &str, scores: &Value, misses: &Value) -> String {
+    let reply = |text: &str| format!("quiz {id}: {text}");
+    if is_fork() {
+        return reply("unknown");
+    }
+    let Some(claim) = claim(root, id).filter(|claim| scope_enabled(root, claim)) else {
+        return reply("unknown");
+    };
+    let Ok(_lock) = lock(root) else {
+        return reply("not recorded, the results are busy; submit again");
+    };
+    let Ok(existing) = rows(&root.join(RESULTS)) else {
+        return reply("not recorded, the results cannot be read; submit again");
+    };
+    let caller = side_chat::Caller::from_env();
+    let Some(taken) = existing
+        .iter()
+        .rev()
+        .find(|row| row["quiz_id"] == id)
+        .filter(|row| row["state"] == "taken" && caller.is_taker(row))
+    else {
+        return reply("not yours");
+    };
+    let done = match side_chat::finish(&claim, taken, scores, misses) {
+        Ok(done) => done,
+        Err(error) => return reply(&format!("not recorded, {error}")),
+    };
+    if append_result(root, &done).is_err() {
+        return reply("not recorded, the result could not be saved; submit again");
+    }
+    misses::suggest(root, &done);
+    reply("recorded. You can stop.")
 }
 
 fn spawn(root: &Path, id: &str) -> anyhow::Result<()> {
@@ -194,12 +243,20 @@ fn spawn(root: &Path, id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Latest row per id, sorted by id; results are never read by hooks.
+/// Latest row per id, sorted by id. An abandoned T3 check shows as `expired`;
+/// nothing is written, and its id stays used.
 pub fn results(root: &Path) -> io::Result<Vec<Value>> {
     let mut latest = BTreeMap::new();
     for row in rows(&root.join(RESULTS))? {
         if let Some(id) = row["quiz_id"].as_str() {
             latest.insert(id.to_owned(), row);
+        }
+    }
+    let timeout = timeout_seconds(std::env::var("VIGIL_QUIZ_TIMEOUT_S").ok().as_deref());
+    let now = chrono::Utc::now();
+    for row in latest.values_mut() {
+        if side_chat::expired(row, now, timeout) {
+            row["state"] = json!("expired");
         }
     }
     Ok(latest.into_values().collect())
