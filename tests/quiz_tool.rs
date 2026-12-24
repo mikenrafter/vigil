@@ -2621,6 +2621,64 @@ fn quiz_taken_fork_notices_stay_unconsumed() {
     assert_eq!(fire(), "taken-notice: fixture notice\n");
 }
 
+#[test]
+fn quiz_pretake_instruction_notices_stay_pending_and_unknown_id_delivers() {
+    // why: Amendment 2 T3; budget extension covers the separate notices hook before the take.
+    // proves: CLAIM(quiz-pretake-notice-silence)
+    // catches: check only taken rows or the fork env flag, leaking a notice before the take.
+    // reaches: when a live instruction suppresses a notice, an unknown id in a fresh session delivers that pending notice.
+    let sandbox = fixture("claude");
+    assert!(
+        sandbox
+            .run(&[
+                "notice",
+                "add",
+                "pretake-notice",
+                "--message",
+                "fixture notice"
+            ])
+            .status
+            .success()
+    );
+    let fire = |session: &str, id: &str| {
+        let mut cmd = sandbox.command();
+        cmd.args(["notices", "--from-hook"])
+            .env("CLAUDE_CODE_SESSION_ID", session)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({"session_id":session,"cwd":sandbox.cwd(),"hook_event_name":"UserPromptSubmit",
+                    "prompt":format!("T3 header\nCall mcp__vigil__quiz with quiz_id \"{id}\".\nT3 trailer")})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let out = finish_within(child, Duration::from_secs(5));
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    save_rows(
+        &sandbox.state_root().join("quiz-results.jsonl"),
+        &[t3_started()],
+    );
+    assert_eq!(fire(FORK_SESSION, ID), "");
+    assert_eq!(
+        fire("unknown-id-control", "unknown-id"),
+        "pretake-notice: fixture notice\n"
+    );
+    assert_eq!(
+        fire(FORK_SESSION, "unknown-id"),
+        "",
+        "persisted fork mark suppresses later ordinary prompts"
+    );
+}
+
 fn real_claim_hook(sandbox: &Sandbox) -> String {
     let payload = json!({"session_id":THREAD,"transcript_path":recorded_transcript(sandbox),
         "cwd":sandbox.cwd2(),"hook_event_name":"PostToolUse"});

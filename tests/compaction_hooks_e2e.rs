@@ -4292,10 +4292,13 @@ fn quiz_fresh_fork_copied_transcript_creates_no_quiz_state_or_advice() {
 fn correction_result(rig: &HookRig, mode: &str) {
     let mut row = json!({
         "quiz_id":"correction-fixture","thread":SESSION,"provider":if rig.provider==CLAUDE {"claude"} else {"codex"},
-        "state":"done","finished_at":Utc::now().to_rfc3339(),"ended_at":Utc::now().to_rfc3339(),"scores":[{"skill_dir":"/fixture/a-first","score":6}],
+        "state":"done","scores":[{"skill_dir":"/fixture/a-first","score":6}],
         "misses":[{"skill":"/fixture/a-first","part":"delivery sign-off","suggestion":"State the delivery gate before the implementation steps."}]});
     if mode == "t3" {
         row["mode"] = json!("t3");
+        row["finished_at"] = json!(Utc::now().to_rfc3339());
+    } else {
+        row["ended_at"] = json!(Utc::now().to_rfc3339());
     }
     append(&rig.sandbox.state_root().join("quiz-results.jsonl"), row);
 }
@@ -4758,6 +4761,10 @@ fn quiz_pretake_mark_requires_live_started_t3_and_exact_instruction() {
         quiz_turn(&rig, 900_000);
         let mut row = json!({"quiz_id":"mark-gates","thread":SESSION,"provider":"claude","state":"started","mode":"t3","started_at":Utc::now().to_rfc3339()});
         if matches!(case, "done" | "taken") {
+            append(
+                &rig.sandbox.state_root().join("quiz-results.jsonl"),
+                row.clone(),
+            );
             row["state"] = json!(case);
         }
         if case == "expired" {
