@@ -194,7 +194,7 @@ esac
         &format!(
             "{}\n",
             json!({"type":"result","num_turns":2,"session_id":"fork-private-42",
-        "result":"Memory first.\n```json\n{\"skills\":[{\"skill_dir\":\"/fixture/z-last\",\"recalled\":[\"rule z\"],\"graded\":[{\"rule\":\"rule z\",\"verdict\":\"kept\"}],\"score\":9},{\"skill_dir\":\"/fixture/a-first\",\"recalled\":[],\"graded\":[{\"rule\":\"rule a\",\"verdict\":\"missed\"}],\"score\":3}]}\n```"})
+        "result":"Memory first.\n```json\n{\"skills\":[{\"skill_dir\":\"/fixture/z-last\",\"recalled\":[\"rule z\"],\"graded\":[{\"rule\":\"rule z\",\"verdict\":\"kept\"}],\"score\":9},{\"skill_dir\":\"/fixture/a-first\",\"recalled\":[],\"graded\":[{\"rule\":\"rule a\",\"verdict\":\"missed\"}],\"score\":3}],\"misses\":[{\"skill\":\"/fixture/a-first\",\"part\":\"rule a\",\"suggestion\":\"State rule a first.\"}]}\n```"})
         ),
     );
     write(&sandbox.input("mode"), mode);
@@ -1200,7 +1200,13 @@ fn quiz_scores_require_exact_skill_set_and_integer_zero_to_ten() {
         let provider_skills:Vec<Value> = skills.as_array().unwrap().iter().map(|score| json!({
             "skill_dir":score["skill_dir"], "score":score["score"], "recalled":[], "graded":[]
         })).collect();
-        let output = json!({"type":"result","num_turns":2,"is_error":false,"result":format!("```json\n{}\n```",json!({"skills":provider_skills}))});
+        // The valid row scores z-last 0, so its answer carries the one miss that score requires.
+        let misses = if fault == "valid" {
+            json!([{"skill":"/fixture/z-last","part":"rule z","suggestion":"State rule z first."}])
+        } else {
+            json!([])
+        };
+        let output = json!({"type":"result","num_turns":2,"is_error":false,"result":format!("```json\n{}\n```",json!({"skills":provider_skills,"misses":misses}))});
         write(&sandbox.input("canned"), &format!("{output}\n"));
         let _output = run(&sandbox);
         let result = terminal(&sandbox);
@@ -1346,6 +1352,10 @@ fn quiz_codex_final_without_json_cannot_fall_back_to_an_earlier_answer() {
             decoy
                 .replace("\"score\":9", "\"score\":4")
                 .replace("\"score\":3", "\"score\":8")
+                .replace(
+                    "\"skill\":\"/fixture/a-first\"",
+                    "\"skill\":\"/fixture/z-last\"",
+                )
         } else {
             "Final answer contains no JSON block.".into()
         };

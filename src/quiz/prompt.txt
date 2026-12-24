@@ -10,7 +10,8 @@ Then Read each file, in order:
 
 Grade each recalled rule kept | partial | missed | invented. Add the rules you missed.
 
+For each skill you score below 7, add one misses entry: the specific part you missed, and a one-sentence suggestion for changing the skill.
 End with one fenced JSON block matching this schema:
 ```json
-{"skills":[{"skill_dir":..., "recalled":[...], "graded":[{"rule":...,"verdict":...}], "score":0-10}]}
+{"skills":[{"skill_dir":..., "recalled":[...], "graded":[{"rule":...,"verdict":...}], "score":0-10}], "misses":[{"skill":<skill_dir>, "part":..., "suggestion":...}]}
 ```

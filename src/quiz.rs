@@ -1,6 +1,8 @@
 //! Private fork admission, execution and owner-only result listing.
 mod fork;
+mod misses;
 
+use anyhow::Context;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -11,6 +13,9 @@ use std::{
     sync::mpsc,
     time::Duration,
 };
+
+const RESULTS: &str = "quiz-results.jsonl";
+const SUGGESTIONS: &str = "quiz-suggestions.jsonl";
 
 /// Resolve the deadline shared by the CLI and its timeout tests.
 pub fn timeout_seconds(value: Option<&str>) -> u64 {
@@ -63,16 +68,23 @@ fn lock(root: &Path) -> io::Result<File> {
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "results lock timed out"))?
 }
 
-fn append(root: &Path, row: &Value) -> io::Result<()> {
+fn append(root: &Path, name: &str, rows: &[Value]) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(root.join("quiz-results.jsonl"))?;
-    let mut bytes = serde_json::to_vec(row)?;
-    bytes.push(b'\n');
+        .open(root.join(name))?;
+    let mut bytes = Vec::new();
+    for row in rows {
+        serde_json::to_writer(&mut bytes, row)?;
+        bytes.push(b'\n');
+    }
     file.write_all(&bytes)?;
     file.sync_all()?;
     File::open(root)?.sync_all()
+}
+
+fn append_result(root: &Path, row: &Value) -> io::Result<()> {
+    append(root, RESULTS, std::slice::from_ref(row))
 }
 
 fn result_row(claim: &Value, state: &str) -> Value {
@@ -86,7 +98,7 @@ fn result_row(claim: &Value, state: &str) -> Value {
 fn terminal(root: &Path, row: &Value) -> io::Result<()> {
     loop {
         match lock(root) {
-            Ok(_lock) => return append(root, row),
+            Ok(_lock) => return append_result(root, row),
             Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
             Err(error) => return Err(error),
         }
@@ -102,6 +114,28 @@ fn scope_enabled(root: &Path, claim: &Value) -> bool {
             !line.is_empty() && !line.starts_with('#') && (line == "*" || line == thread)
         })
     })
+}
+
+fn skill_dirs(claim: &Value) -> anyhow::Result<Vec<&str>> {
+    claim["eligible_skills"]
+        .as_array()
+        .context("missing skills")?
+        .iter()
+        .map(|skill| {
+            skill["skill_dir"]
+                .as_str()
+                .context("invalid skill directory")
+        })
+        .collect()
+}
+
+/// Fill a prompt template with the claim's skills, in claim order.
+fn prompt(template: &str, claim: &Value) -> anyhow::Result<String> {
+    let dirs = skill_dirs(claim)?;
+    let files: Vec<_> = dirs.iter().map(|dir| format!("{dir}/SKILL.md")).collect();
+    Ok(template
+        .replace("{directories}", &dirs.join("\n"))
+        .replace("{files}", &files.join("\n")))
 }
 
 /// Admit once under the results lock, durably recording before any spawn.
@@ -120,21 +154,21 @@ pub fn start(root: &Path, id: &str) -> String {
     let Ok(_lock) = lock(root) else {
         return reply("not started");
     };
-    let Ok(existing) = rows(&root.join("quiz-results.jsonl")) else {
+    let Ok(existing) = rows(&root.join(RESULTS)) else {
         return reply("not started");
     };
     if existing.iter().any(|row| row["quiz_id"] == id) {
         return reply("already started");
     }
     let mut row = result_row(&claim, "started");
-    if append(root, &row).is_err() {
+    if append_result(root, &row).is_err() {
         return reply("not started");
     }
     if let Err(error) = spawn(root, id) {
         row["state"] = json!("failed");
         row["reason"] = json!(error.to_string());
         row["ended_at"] = json!(chrono::Utc::now().to_rfc3339());
-        let _ = append(root, &row);
+        let _ = append_result(root, &row);
         return reply("not started");
     }
     reply("started")
@@ -163,12 +197,17 @@ fn spawn(root: &Path, id: &str) -> anyhow::Result<()> {
 /// Latest row per id, sorted by id; results are never read by hooks.
 pub fn results(root: &Path) -> io::Result<Vec<Value>> {
     let mut latest = BTreeMap::new();
-    for row in rows(&root.join("quiz-results.jsonl"))? {
+    for row in rows(&root.join(RESULTS))? {
         if let Some(id) = row["quiz_id"].as_str() {
             latest.insert(id.to_owned(), row);
         }
     }
     Ok(latest.into_values().collect())
+}
+
+/// Every filed skill-change suggestion, oldest first.
+pub fn suggestions(root: &Path) -> io::Result<Vec<Value>> {
+    rows(&root.join(SUGGESTIONS))
 }
 
 /// Run a known claim or finalize its unfinished admission after the claim is lost.
@@ -177,7 +216,7 @@ pub async fn run(root: &Path, id: &str) -> anyhow::Result<()> {
     let claim = claim(root, id);
     let fallback = json!({"quiz_id": id});
     let mut row = result_row(claim.as_ref().unwrap_or(&fallback), "failed");
-    let previous = rows(&root.join("quiz-results.jsonl"));
+    let previous = rows(&root.join(RESULTS));
     let mut admitted = false;
     if let Ok(previous) = &previous
         && let Some(started) = previous.iter().rev().find(|r| r["quiz_id"] == id)
@@ -209,5 +248,6 @@ pub async fn run(root: &Path, id: &str) -> anyhow::Result<()> {
     }
     row["ended_at"] = json!(chrono::Utc::now().to_rfc3339());
     terminal(root, &row)?;
+    misses::suggest(root, &row);
     Ok(())
 }

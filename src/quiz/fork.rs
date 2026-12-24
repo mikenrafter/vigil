@@ -96,26 +96,6 @@ fn session(root: &Path, claim: &Value) -> anyhow::Result<Session> {
     })
 }
 
-fn prompt(claim: &Value) -> anyhow::Result<String> {
-    let skills = claim["eligible_skills"]
-        .as_array()
-        .context("missing skills")?;
-    let dirs: Vec<&str> = skills
-        .iter()
-        .map(|s| s["skill_dir"].as_str().context("invalid skill directory"))
-        .collect::<anyhow::Result<_>>()?;
-    Ok(include_str!("prompt.txt")
-        .replace("{directories}", &dirs.join("\n"))
-        .replace(
-            "{files}",
-            &dirs
-                .iter()
-                .map(|dir| format!("{dir}/SKILL.md"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ))
-}
-
 fn command(claim: &Value, session: &Session) -> anyhow::Result<tokio::process::Command> {
     let thread = claim["thread"].as_str().context("missing thread")?;
     let claude = claim["provider"] == "claude";
@@ -178,7 +158,7 @@ fn command(claim: &Value, session: &Session) -> anyhow::Result<tokio::process::C
         command.arg("--json");
     }
     command
-        .arg(prompt(claim)?)
+        .arg(super::prompt(include_str!("prompt.txt"), claim)?)
         .current_dir(&session.cwd)
         .env("VIGIL_QUIZ_FORK", "1");
     for name in crate::notice_ops::NOTICE_SESSION_ENV_VARS
@@ -225,12 +205,15 @@ fn environment_names(command: &tokio::process::Command) -> Vec<String> {
         .collect()
 }
 
-fn scores(text: &str, claim: &Value) -> anyhow::Result<Value> {
+fn final_block(text: &str) -> anyhow::Result<Value> {
     let (_, tail) = text
         .rsplit_once("```json")
         .context("missing final JSON block")?;
     let (block, _) = tail.split_once("```").context("unterminated JSON block")?;
-    let parsed: Value = serde_json::from_str(block)?;
+    Ok(serde_json::from_str(block)?)
+}
+
+fn scores(parsed: &Value, claim: &Value) -> anyhow::Result<Value> {
     let skills = parsed["skills"].as_array().context("invalid scores")?;
     let expected: BTreeSet<_> = claim["eligible_skills"]
         .as_array()
@@ -298,7 +281,12 @@ fn parse_output(raw: &str, claim: &Value) -> anyhow::Result<Value> {
         }
         final_message.context("missing final message")?
     };
-    fields["scores"] = scores(&text, claim)?;
+    let parsed = final_block(&text)?;
+    let scores = scores(&parsed, claim)?;
+    // An answer with nothing below the pass mark may leave the key out.
+    let misses = parsed.get("misses").cloned().unwrap_or_else(|| json!([]));
+    fields["misses"] = super::misses::validate(&misses, &scores)?;
+    fields["scores"] = scores;
     Ok(fields)
 }
 

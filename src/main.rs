@@ -345,6 +345,8 @@ enum AdvisoryCommand {
 enum QuizCommand {
     Run { quiz_id: String },
     Results { #[arg(long)] json: bool },
+    /// Skill-change suggestions filed from missed checks, oldest first.
+    Suggestions { #[arg(long)] json: bool },
 }
 
 fn main() {
@@ -501,6 +503,17 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                                 _ => "-".into(),
                             };
                             println!("{} {} {} {} {}", row["quiz_id"].as_str().unwrap_or("-"), band, row["provider"].as_str().unwrap_or("-"), row["state"].as_str().unwrap_or("-"), mean);
+                        }
+                    }
+                }
+                QuizCommand::Suggestions { json } => {
+                    let rows = vigil::quiz::suggestions(vigil.store().root())?;
+                    if json { print_json(&rows)?; } else if rows.is_empty() {
+                        println!("no suggestions");
+                    } else {
+                        for row in rows {
+                            let text = |key: &str| row[key].as_str().unwrap_or("-");
+                            println!("{} {} {}: {} | {}", text("ts"), text("quiz_id"), text("skill"), text("part"), text("suggestion"));
                         }
                     }
                 }
