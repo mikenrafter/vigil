@@ -14,4 +14,5 @@ Grade each recalled rule kept | partial | missed | invented. Add the rules you m
 
 Do not edit files, run commands or message other threads.
 For each skill scored below 7, name the specific part missed and write a one-sentence suggestion for changing the skill.
-Finish by calling quiz_submit with quiz_id "0123456789abcdef0123456789abcdef", scores (an object mapping each skill directory to an integer 0–10), and misses (exactly one {skill, part, suggestion} per skill scored below 7, and none for other skills).
+Finish by calling mcp__vigil__quiz_submit with quiz_id "0123456789abcdef0123456789abcdef", scores (an object mapping each skill directory to an integer 0–10), and misses (exactly one {skill, part, suggestion} per skill scored below 7, and none for other skills).
+After quiz_submit, reply only: done

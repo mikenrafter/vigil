@@ -4180,10 +4180,10 @@ fn quiz_fork_hooks_preserve_other_output_without_observing_or_claiming_quizzes()
 }
 
 #[test]
-fn quiz_results_never_correct_or_disclose_grades_to_main_hooks() {
-    // why: Behaviour 9; owner-visible grades must not alter any main-session hook's output or claims.
-    // proves: CLAIM(quiz-no-correction)
-    // catches: append correction advice, scores, skill names, or fork-session identifiers to any hook response.
+fn quiz_scores_and_unknown_keys_never_reach_a_hook() {
+    // why: S12 control; scores and unknown keys never reach a hook; only validated misses may correct.
+    // proves: CLAIM(quiz-scores-opaque)
+    // catches: disclose scores or arbitrary unknown result keys when no misses are present.
     // reaches: when a stored done result exists, main hook output matches the same hook without results.
     for provider in [CLAUDE, CODEX] {
         for event in [
@@ -4292,7 +4292,7 @@ fn quiz_fresh_fork_copied_transcript_creates_no_quiz_state_or_advice() {
 fn correction_result(rig: &HookRig, mode: &str) {
     let mut row = json!({
         "quiz_id":"correction-fixture","thread":SESSION,"provider":if rig.provider==CLAUDE {"claude"} else {"codex"},
-        "state":"done","scores":[{"skill_dir":"/fixture/a-first","score":6}],
+        "state":"done","finished_at":Utc::now().to_rfc3339(),"ended_at":Utc::now().to_rfc3339(),"scores":[{"skill_dir":"/fixture/a-first","score":6}],
         "misses":[{"skill":"/fixture/a-first","part":"delivery sign-off","suggestion":"State the delivery gate before the implementation steps."}]});
     if mode == "t3" {
         row["mode"] = json!("t3");
@@ -4428,6 +4428,15 @@ fn quiz_correction_is_not_consumed_by_a_different_session() {
     quiz_turn(&rig, 10_000);
     quiz_prompt(&rig);
     correction_result(&rig, "t3");
+    let mut unrelated = rig.event("PostToolUse", None);
+    unrelated["session_id"] = json!("unrelated-not-a-fork");
+    let mut cmd = rig.command("unrelated-not-a-fork");
+    cmd.args(["hook", "--provider", CLAUDE]);
+    assert!(
+        !rig.complete_hook(start(cmd, &unrelated.to_string()), &unrelated)
+            .contains("vigil quiz:"),
+        "W1: a non-fork stranger must not receive or consume the correction"
+    );
     append(
         &rig.sandbox.state_root().join("quiz-results.jsonl"),
         json!({"quiz_id":"correction-fixture","state":"taken","session":FOREIGN,"t3_thread":"side-chat"}),
@@ -4545,4 +4554,306 @@ fn quiz_current_size_carries_bad_rows_but_read_ages_stay_strict() {
             assert_eq!(quiz_claims(&rig), rows, "no good size in the new epoch");
         }
     }
+}
+
+fn correction_lines(output: &str) -> String {
+    let value: Value = serde_json::from_str(output).unwrap();
+    value["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or("")
+        .lines()
+        .filter(|line| line.starts_with("vigil quiz:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn quiz_correction_events_age_and_busy_ledger_leave_pending_work() {
+    // why: W5/S4; budget extension separates the three allowed correction events from lifecycle events and stale rows.
+    // proves: CLAIM(quiz-correction-event-age-lock)
+    // catches: correct on PreCompact or Stop, deliver old rows or consume a correction while the ledger is busy.
+    // reaches: when forbidden events or a busy ledger run first, a subsequent allowed event still delivers once.
+    for event in [
+        "UserPromptSubmit",
+        "PostToolUse",
+        "SessionStart",
+        "PreCompact",
+        "PostCompact",
+        "Stop",
+        "busy",
+        "old",
+    ] {
+        let rig = quiz_rig(CLAUDE);
+        quiz_turn(&rig, 10_000);
+        quiz_prompt(&rig);
+        let actual_event = if matches!(event, "busy" | "old") {
+            "PostToolUse"
+        } else {
+            event
+        };
+        let mut payload = rig.event("PostToolUse", None);
+        payload["hook_event_name"] = json!(actual_event);
+        if actual_event == "SessionStart" {
+            payload["source"] = json!("startup");
+        }
+        let saved = fs::read(rig.sandbox.state_root().join("hook-claims.json")).unwrap();
+        let baseline = rig.hook(&payload);
+        fs::write(rig.sandbox.state_root().join("hook-claims.json"), saved).unwrap();
+        correction_result(&rig, "t3");
+        if event == "old" {
+            let path = rig.sandbox.state_root().join("quiz-results.jsonl");
+            let mut row: Value =
+                serde_json::from_str(fs::read_to_string(&path).unwrap().trim()).unwrap();
+            let stamp = (Utc::now() - TimeDelta::hours(25)).to_rfc3339();
+            row["finished_at"] = json!(stamp);
+            row["ended_at"] = json!(stamp);
+            fs::write(path, format!("{row}\n")).unwrap();
+        }
+        let locks = if event == "busy" {
+            hook_ledger_locks(&rig)
+        } else {
+            vec![]
+        };
+        let output = rig.hook(&payload);
+        drop(locks);
+        if matches!(event, "UserPromptSubmit" | "PostToolUse" | "SessionStart") {
+            assert_eq!(
+                correction_lines(&output),
+                include_str!("fixtures/quiz/correction.txt").trim_end(),
+                "{event}"
+            );
+            assert_eq!(correction_lines(&rig.hook(&payload)), "");
+        } else {
+            assert_eq!(correction_lines(&output), "", "{event}");
+            if !matches!(event, "busy" | "old") {
+                assert_eq!(
+                    output, baseline,
+                    "forbidden event output unchanged: {event}"
+                );
+            }
+            let next = rig.hook(&rig.event("PostToolUse", None));
+            if event == "old" {
+                assert_eq!(correction_lines(&next), "");
+                correction_result(&rig, "t3");
+                assert_eq!(
+                    correction_lines(&rig.hook(&rig.event("PostToolUse", None))),
+                    include_str!("fixtures/quiz/correction.txt").trim_end()
+                );
+            } else {
+                assert_eq!(
+                    correction_lines(&next),
+                    include_str!("fixtures/quiz/correction.txt").trim_end(),
+                    "pending after {event}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn quiz_two_misses_preserve_row_order_and_racing_hooks_emit_once() {
+    // why: W7/W8; budget extension uses two processes and an asymmetric two-miss row to expose duplicate and order errors.
+    // proves: CLAIM(quiz-correction-race-order)
+    // catches: emit only one miss, combine misses on one line, sort skills or emit in both racing hook processes.
+    // reaches: when prompt and tool race on a two-miss result, exactly one output holds the two ordered golden lines.
+    let rig = quiz_rig(CLAUDE);
+    quiz_turn(&rig, 10_000);
+    quiz_prompt(&rig);
+    append(
+        &rig.sandbox.state_root().join("quiz-results.jsonl"),
+        json!({
+        "quiz_id":"two-misses","thread":SESSION,"provider":"claude","state":"done","finished_at":Utc::now().to_rfc3339(),
+        "misses":[{"skill":"/z","part":"first","suggestion":"Change first."},{"skill":"/a","part":"second","suggestion":"Change second."}]}),
+    );
+    let prompt = rig.event("UserPromptSubmit", None);
+    let tool = rig.event("PostToolUse", None);
+    let locks = hook_ledger_locks(&rig);
+    let a = rig.spawn_hook(&prompt);
+    let b = rig.spawn_hook(&tool);
+    drop(locks);
+    let mut outputs = [
+        correction_lines(&rig.complete_hook(a, &prompt)),
+        correction_lines(&rig.complete_hook(b, &tool)),
+    ];
+    outputs.sort();
+    assert_eq!(
+        outputs,
+        [
+            "",
+            "vigil quiz: you missed part of skill /z: first. Reread its SKILL.md before continuing.\nvigil quiz: you missed part of skill /a: second. Reread its SKILL.md before continuing."
+        ]
+    );
+    assert_eq!(correction_lines(&rig.hook(&tool)), "");
+}
+
+#[test]
+fn quiz_instruction_prompt_marks_fork_before_take_and_survives_band_crossing() {
+    // why: S1/8a; budget extension exercises prefixed T3 text before the model can take or search for a tool.
+    // proves: CLAIM(quiz-pretake-fork-mark)
+    // catches: match only an exact prompt, wait for taken or forget the fork mark on the next PostToolUse.
+    // reaches: when a foreign prompt contains a live T3 instruction, its next cross-band tool hook remains silent.
+    let rig = quiz_rig(CLAUDE);
+    quiz_turn(&rig, 10_000);
+    quiz_skill(&rig, "pretake");
+    quiz_prompt(&rig);
+    let ledger_path = rig.sandbox.state_root().join("hook-claims.json");
+    let saved = fs::read(&ledger_path).unwrap();
+    quiz_turn(&rig, 900_000);
+    let id = "0123456789abcdef0123456789abcdef";
+    let row = json!({"quiz_id":id,"thread":SESSION,"provider":"claude","state":"started","mode":"t3","t3_thread":"main-thread","started_at":Utc::now().to_rfc3339()});
+    append(
+        &rig.sandbox.state_root().join("quiz-results.jsonl"),
+        row.clone(),
+    );
+    let mut payload = rig.event("UserPromptSubmit", None);
+    payload["session_id"] = json!(FOREIGN);
+    payload["prompt"] = json!(format!(
+        "[T3 Code: agent sent this]\nCall mcp__vigil__quiz with quiz_id \"{id}\".\nTrailing text."
+    ));
+    let expected = quiz_fork_hook(&rig, &payload);
+    fs::write(&ledger_path, &saved).unwrap();
+    fs::write(rig.sandbox.state_root().join("quiz-claims.jsonl"), "").unwrap();
+    assert_eq!(rig.hook(&payload), expected, "silence before take");
+    assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
+    let ledger: Value = serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+    assert!(
+        ledger[format!("{CLAUDE}:{FOREIGN}")]["quiz"].is_null(),
+        "fork marking must not observe quiz state"
+    );
+    quiz_turn(&rig, 950_000);
+    let mut tool = rig.event("PostToolUse", None);
+    tool["session_id"] = json!(FOREIGN);
+    assert_eq!(rig.hook(&tool), quiz_fork_hook(&rig, &tool));
+    assert_eq!(quiz_claims(&rig), Vec::<Value>::new());
+    // Parent instruction is a positive control: the copied high-context parent still emits ordinary advice.
+    fs::write(&ledger_path, &saved).unwrap();
+    payload["session_id"] = json!(SESSION);
+    assert_ne!(
+        rig.hook(&payload),
+        expected,
+        "claim thread must remain ordinary"
+    );
+}
+
+#[test]
+fn quiz_pretake_mark_requires_live_started_t3_and_exact_instruction() {
+    // why: S1/8a; budget extension proves similar prose, expired and terminal ids cannot silently disable ordinary hooks.
+    // proves: CLAIM(quiz-pretake-match-gates)
+    // catches: mark forks from an approximate prefix, any old row or a terminal/headless result.
+    // reaches: when the exact live instruction exists the hook is silent; each invalid variant retains ordinary advice.
+    for case in [
+        "live",
+        "expired",
+        "done",
+        "taken",
+        "headless",
+        "near-text",
+        "unknown",
+    ] {
+        let rig = quiz_rig(CLAUDE);
+        quiz_turn(&rig, 10_000);
+        quiz_prompt(&rig);
+        quiz_turn(&rig, 900_000);
+        let mut row = json!({"quiz_id":"mark-gates","thread":SESSION,"provider":"claude","state":"started","mode":"t3","started_at":Utc::now().to_rfc3339()});
+        if matches!(case, "done" | "taken") {
+            row["state"] = json!(case);
+        }
+        if case == "expired" {
+            row["started_at"] = json!((Utc::now() - TimeDelta::hours(2)).to_rfc3339());
+        }
+        if case == "headless" {
+            row.as_object_mut().unwrap().remove("mode");
+        }
+        append(&rig.sandbox.state_root().join("quiz-results.jsonl"), row);
+        let mut payload = rig.event("UserPromptSubmit", None);
+        payload["session_id"] = json!(FOREIGN);
+        payload["prompt"] = json!(match case {
+            "near-text" => "Call mcp__vigil__quiz with quiz_id \"mark-gates\"",
+            "unknown" => "Call mcp__vigil__quiz with quiz_id \"unknown\".",
+            _ => "Call mcp__vigil__quiz with quiz_id \"mark-gates\".",
+        });
+        let output = rig.hook(&payload);
+        if case == "live" {
+            assert_eq!(output, "{}");
+        } else {
+            assert_ne!(output, "{}", "{case} retains ordinary high-context output");
+        }
+    }
+}
+
+#[test]
+fn quiz_taken_scan_obeys_row_and_byte_bounds() {
+    // why: W9/S6; budget extension puts the only taken evidence on both sides of each explicit bounded-read limit.
+    // proves: CLAIM(quiz-hook-results-bound)
+    // catches: scan only three rows, scan all rows or read taken evidence beyond the last 256 KiB.
+    // reaches: when taken evidence is inside both bounds the hook is silent; outside either bound ordinary advice returns.
+    for case in ["inside", "rows-outside", "bytes-outside"] {
+        let rig = quiz_rig(CLAUDE);
+        quiz_turn(&rig, 10_000);
+        quiz_prompt(&rig);
+        quiz_turn(&rig, 900_000);
+        let path = rig.sandbox.state_root().join("quiz-results.jsonl");
+        append(
+            &path,
+            json!({"quiz_id":"bound-take","thread":SESSION,"state":"taken","mode":"t3","session":FOREIGN,"t3_thread":"fork"}),
+        );
+        let fillers = match case {
+            "rows-outside" => 256,
+            "bytes-outside" => 4,
+            _ => 255,
+        };
+        for i in 0..fillers {
+            append(
+                &path,
+                json!({"quiz_id":format!("filler-{i}"),"state":"done","thread":"unrelated"}),
+            );
+        }
+        if case == "bytes-outside" {
+            append(
+                &path,
+                json!({"quiz_id":"large","state":"done","padding":"x".repeat(256*1024)}),
+            );
+        }
+        let mut payload = rig.event("PostToolUse", None);
+        payload["session_id"] = json!(FOREIGN);
+        let output = rig.hook(&payload);
+        if case == "inside" {
+            assert_eq!(output, "{}");
+        } else {
+            assert_ne!(
+                output, "{}",
+                "{case}: taken evidence outside the bound is invisible"
+            );
+        }
+    }
+}
+
+#[test]
+fn quiz_no_prefix_and_no_correction_event_never_reads_results() {
+    // why: S6; budget extension uses a FIFO with no writer: opening results would block beyond the hook deadline.
+    // proves: CLAIM(quiz-hook-no-unneeded-results-read)
+    // catches: open the results log on every hook even without a fork prefix or a correction-capable event.
+    // reaches: when a FIFO makes the results file unreadable, a no-prefix Stop hook returns its exact baseline.
+    let rig = quiz_rig(CLAUDE);
+    quiz_turn(&rig, 10_000);
+    quiz_prompt(&rig);
+    let mut payload = rig.event("PostToolUse", None);
+    payload["hook_event_name"] = json!("Stop");
+    payload["prompt"] = json!("ordinary text with no quiz instruction");
+    let baseline = rig.hook(&payload);
+    let path = rig.sandbox.state_root().join("quiz-results.jsonl");
+    let status = Command::new("mkfifo").arg(&path).status().unwrap();
+    assert!(status.success());
+    assert_eq!(
+        rig.hook(&payload),
+        baseline,
+        "no results open on ineligible hook"
+    );
+    fs::remove_file(path).unwrap();
+    correction_result(&rig, "t3");
+    assert_eq!(
+        correction_lines(&rig.hook(&rig.event("PostToolUse", None))),
+        include_str!("fixtures/quiz/correction.txt").trim_end(),
+        "positive control: allowed hooks read pending results"
+    );
 }

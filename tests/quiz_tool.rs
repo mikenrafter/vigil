@@ -1931,6 +1931,11 @@ async fn quiz_t3_path_requires_every_identity_gate() {
     // reaches: when one T3 condition fails, the unchanged headless reply and real provider launch remain.
     for (provider, entry, session, thread) in [
         ("claude", "cli", THREAD, T3_MAIN),
+        ("claude", "sdk-ts", THREAD, T3_MAIN),
+        ("claude", "", THREAD, T3_MAIN),
+        ("claude", "<unset>", THREAD, T3_MAIN),
+        ("claude", "t3-code", "", T3_MAIN),
+        ("claude", "t3-code", "<unset>", T3_MAIN),
         ("claude", "t3-code", THREAD, ""),
         ("claude", "t3-code", FORK_SESSION, T3_MAIN),
         ("codex", "t3-code", THREAD, T3_MAIN),
@@ -1940,7 +1945,19 @@ async fn quiz_t3_path_requires_every_identity_gate() {
         if provider == "codex" {
             codex_messages(&sandbox, &[canned_message(&sandbox)]);
         }
-        let client = t3_client(&sandbox, entry, session, thread).await;
+        let mut cmd = command(&sandbox);
+        cmd.env("T3_THREAD_ID", thread);
+        if entry == "<unset>" {
+            cmd.env_remove("CLAUDE_CODE_ENTRYPOINT");
+        } else {
+            cmd.env("CLAUDE_CODE_ENTRYPOINT", entry);
+        }
+        if session == "<unset>" {
+            cmd.env_remove("CLAUDE_CODE_SESSION_ID");
+        } else {
+            cmd.env("CLAUDE_CODE_SESSION_ID", session);
+        }
+        let client = connect_command(cmd).await.0;
         assert_eq!(call(&client, ID).await, format!("quiz {ID}: started"));
         wait_for(&sandbox.input("ready")).await;
         assert_eq!(
@@ -1974,9 +1991,14 @@ async fn quiz_t3_take_pins_prompt_and_persisted_fork_identity() {
     );
     let entries = rows(&sandbox.state_root().join("quiz-results.jsonl"));
     assert_eq!(entries.len(), 2);
-    assert_eq!(entries[1]["state"], "taken");
-    assert_eq!(entries[1]["session"], FORK_SESSION);
-    assert_eq!(entries[1]["t3_thread"], T3_FORK);
+    let mut expected = entries[0].clone();
+    expected["state"] = json!("taken");
+    expected["session"] = json!(FORK_SESSION);
+    expected["t3_thread"] = json!(T3_FORK);
+    assert_eq!(
+        entries[1], expected,
+        "W3/S5: take copies the complete started row"
+    );
     assert_eq!(call(&client, ID).await, format!("quiz {ID}: already taken"));
     let other = t3_client(
         &sandbox,
@@ -2005,6 +2027,8 @@ async fn quiz_t3_take_refuses_parent_missing_thread_and_fork_flag() {
         (THREAD, T3_FORK, false),
         (FORK_SESSION, T3_MAIN, false),
         (FORK_SESSION, "", false),
+        ("", T3_FORK, false),
+        ("<unset>", T3_FORK, false),
         (FORK_SESSION, T3_FORK, true),
     ] {
         let sandbox = fixture("claude");
@@ -2015,6 +2039,9 @@ async fn quiz_t3_take_refuses_parent_missing_thread_and_fork_flag() {
         cmd.env("CLAUDE_CODE_ENTRYPOINT", "t3-code")
             .env("CLAUDE_CODE_SESSION_ID", session)
             .env("T3_THREAD_ID", thread);
+        if session == "<unset>" {
+            cmd.env_remove("CLAUDE_CODE_SESSION_ID");
+        }
         if fork {
             cmd.env("VIGIL_QUIZ_FORK", "1");
         }
@@ -2023,7 +2050,13 @@ async fn quiz_t3_take_refuses_parent_missing_thread_and_fork_flag() {
             call(&client, ID).await,
             format!(
                 "quiz {ID}: {}",
-                if fork { "unknown" } else { "already started" }
+                if fork {
+                    "unknown"
+                } else if session.is_empty() || session == "<unset>" || thread.is_empty() {
+                    "not started"
+                } else {
+                    "already started"
+                }
             )
         );
         assert_eq!(
@@ -2102,15 +2135,22 @@ async fn quiz_submit_records_only_the_taker_and_lists_suggestions() {
     install_stub(&sandbox, "done");
     let saved = vec![t3_started(), t3_taken()];
     save_rows(&sandbox.state_root().join("quiz-results.jsonl"), &saved);
-    let stranger = t3_client(&sandbox, "t3-code", THREAD, T3_MAIN).await;
-    assert_eq!(
-        submit(&stranger, submission()).await,
-        format!("quiz {ID}: not yours")
-    );
-    assert_eq!(
-        rows(&sandbox.state_root().join("quiz-results.jsonl")),
-        saved
-    );
+    for (session, thread) in [
+        (THREAD, T3_MAIN),
+        ("third-session", "third-thread"),
+        ("impostor-session", T3_FORK),
+    ] {
+        let stranger = t3_client(&sandbox, "t3-code", session, thread).await;
+        assert_eq!(
+            submit(&stranger, submission()).await,
+            format!("quiz {ID}: not yours")
+        );
+        assert_eq!(
+            rows(&sandbox.state_root().join("quiz-results.jsonl")),
+            saved
+        );
+        stranger.cancel().await.unwrap();
+    }
     let client = t3_client(&sandbox, "t3-code", FORK_SESSION, T3_FORK).await;
     assert_eq!(
         submit(&client, submission()).await,
@@ -2121,6 +2161,19 @@ async fn quiz_submit_records_only_the_taker_and_lists_suggestions() {
     assert_eq!(entries[2]["state"], "done");
     assert_eq!(entries[2]["mode"], "t3");
     assert_eq!(entries[2]["misses"], misses());
+    for key in [
+        "quiz_id",
+        "thread",
+        "provider",
+        "band",
+        "measured_tokens",
+        "started_at",
+    ] {
+        assert_eq!(entries[2][key], saved[1][key], "W2/S5: done retains {key}");
+    }
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(entries[2]["finished_at"].as_str().unwrap()).is_ok()
+    );
     assert_eq!(
         entries[2]["scores"],
         json!([
@@ -2146,10 +2199,12 @@ async fn quiz_submit_records_only_the_taker_and_lists_suggestions() {
     );
     let text = sandbox.run(&["quiz", "suggestions"]);
     assert!(text.status.success(), "{text:?}");
-    assert!(
-        String::from_utf8(text.stdout)
-            .unwrap()
-            .contains("delivery sign-off")
+    assert_eq!(
+        String::from_utf8(text.stdout).unwrap(),
+        format!(
+            "{} {ID} /fixture/a-first: delivery sign-off | State the delivery gate before the implementation steps.\n",
+            suggestions[0]["ts"].as_str().unwrap()
+        )
     );
     assert_eq!(
         submit(&client, submission()).await,
@@ -2164,7 +2219,6 @@ async fn quiz_submit_records_only_the_taker_and_lists_suggestions() {
         suggestions
     );
     client.cancel().await.unwrap();
-    stranger.cancel().await.unwrap();
 }
 
 #[tokio::test]
@@ -2187,6 +2241,13 @@ async fn quiz_submit_validation_leaves_take_open_for_retry() {
         "blank-suggestion",
         "blank-skill",
         "wrong-skill",
+        "duplicate-two-low",
+        "newline-part",
+        "newline-suggestion",
+        "control-part",
+        "control-suggestion",
+        "long-part",
+        "long-suggestion",
     ] {
         let sandbox = fixture("claude");
         install_stub(&sandbox, "done");
@@ -2213,9 +2274,19 @@ async fn quiz_submit_validation_leaves_take_open_for_retry() {
                 .unwrap()
                 .push(json!({"skill":"/fixture/z-last","part":"x","suggestion":"y"})),
             "blank-part" => args["misses"][0]["part"] = json!("   "),
-            "blank-suggestion" => args["misses"][0]["suggestion"] = json!(""),
-            "blank-skill" => args["misses"][0]["skill"] = json!(""),
+            "blank-suggestion" => args["misses"][0]["suggestion"] = json!("   "),
+            "blank-skill" => args["misses"][0]["skill"] = json!("   "),
             "wrong-skill" => args["misses"][0]["skill"] = json!("/not-claimed"),
+            "duplicate-two-low" => {
+                args["scores"]["/fixture/z-last"] = json!(3);
+                args["misses"] = json!([misses()[0], misses()[0]]);
+            }
+            "newline-part" => args["misses"][0]["part"] = json!("first\nsecond"),
+            "newline-suggestion" => args["misses"][0]["suggestion"] = json!("first\rsecond"),
+            "control-part" => args["misses"][0]["part"] = json!("first\tsecond"),
+            "control-suggestion" => args["misses"][0]["suggestion"] = json!("first\u{0007}second"),
+            "long-part" => args["misses"][0]["part"] = json!("x".repeat(201)),
+            "long-suggestion" => args["misses"][0]["suggestion"] = json!("x".repeat(401)),
             _ => unreachable!(),
         }
         let response = client
@@ -2326,21 +2397,16 @@ async fn quiz_submit_tool_description_and_shape_are_opaque() {
     assert!(tool.is_some(), "quiz_submit is registered");
     let tool = tool.unwrap();
     assert_eq!(
-        tool.description.as_deref(),
-        Some("Record a vigil check result by id.")
+        serde_json::to_value(tool).unwrap(),
+        json!({
+            "name":"quiz_submit", "description":"Record a vigil check result by id.",
+            "inputSchema":{"type":"object","properties":{
+                "quiz_id":{"type":"string"},"scores":{"type":"object"},
+                "misses":{"type":"array","items":{"type":"object"}}},
+                "required":["quiz_id","scores","misses"]}
+        }),
+        "W13: full opaque tool-list golden"
     );
-    let schema = serde_json::to_value(&tool.input_schema).unwrap();
-    let mut required: Vec<_> = schema["required"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|x| x.as_str().unwrap())
-        .collect();
-    required.sort();
-    assert_eq!(required, vec!["misses", "quiz_id", "scores"]);
-    assert_eq!(schema["properties"]["quiz_id"]["type"], "string");
-    assert_eq!(schema["properties"]["scores"]["type"], "object");
-    assert_eq!(schema["properties"]["misses"]["type"], "array");
     client.cancel().await.unwrap();
 }
 
@@ -2351,7 +2417,23 @@ fn quiz_headless_misses_require_exact_below_seven_mapping() {
     // catches: accept a six without a miss, accept a miss for seven, or fail to retain a valid headless correction.
     // reaches: when headless output has valid misses, done and suggestions persist; otherwise validation fails.
     for provider in ["claude", "codex"] {
-        for fault in ["valid", "missing", "duplicate", "extra", "blank", "wrong"] {
+        for fault in [
+            "valid",
+            "all-high-no-misses",
+            "missing",
+            "duplicate",
+            "extra",
+            "blank",
+            "blank-skill",
+            "wrong",
+            "duplicate-two-low",
+            "newline-part",
+            "newline-suggestion",
+            "control-part",
+            "control-suggestion",
+            "long-part",
+            "long-suggestion",
+        ] {
             let sandbox = fixture(provider);
             install_stub(&sandbox, "done");
             let mut body = json!({"skills":[{"skill_dir":"/fixture/z-last","recalled":[],"graded":[],"score":7},
@@ -2365,8 +2447,25 @@ fn quiz_headless_misses_require_exact_below_seven_mapping() {
                     .as_array_mut()
                     .unwrap()
                     .push(json!({"skill":"/fixture/z-last","part":"x","suggestion":"y"})),
-                "blank" => body["misses"][0]["suggestion"] = json!(""),
+                "blank" => body["misses"][0]["suggestion"] = json!("   "),
                 "wrong" => body["misses"][0]["skill"] = json!("/other"),
+                "blank-skill" => body["misses"][0]["skill"] = json!("   "),
+                "all-high-no-misses" => {
+                    body["skills"][1]["score"] = json!(7);
+                    body.as_object_mut().unwrap().remove("misses");
+                }
+                "duplicate-two-low" => {
+                    body["skills"][0]["score"] = json!(2);
+                    body["misses"] = json!([misses()[0], misses()[0]]);
+                }
+                "newline-part" => body["misses"][0]["part"] = json!("first\nsecond"),
+                "newline-suggestion" => body["misses"][0]["suggestion"] = json!("first\rsecond"),
+                "control-part" => body["misses"][0]["part"] = json!("first\tsecond"),
+                "control-suggestion" => {
+                    body["misses"][0]["suggestion"] = json!("first\u{0007}second")
+                }
+                "long-part" => body["misses"][0]["part"] = json!("x".repeat(201)),
+                "long-suggestion" => body["misses"][0]["suggestion"] = json!("x".repeat(401)),
                 _ => {}
             }
             let text = format!("```json\n{body}\n```");
@@ -2385,7 +2484,11 @@ fn quiz_headless_misses_require_exact_below_seven_mapping() {
             let result = terminal(&sandbox);
             assert_eq!(
                 result["state"],
-                if fault == "valid" { "done" } else { "failed" },
+                if matches!(fault, "valid" | "all-high-no-misses") {
+                    "done"
+                } else {
+                    "failed"
+                },
                 "{provider}/{fault}"
             );
             if fault == "valid" {
@@ -2393,6 +2496,11 @@ fn quiz_headless_misses_require_exact_below_seven_mapping() {
                 assert_eq!(
                     rows(&sandbox.state_root().join("quiz-suggestions.jsonl")).len(),
                     1
+                );
+            } else if fault == "all-high-no-misses" {
+                assert_eq!(
+                    rows(&sandbox.state_root().join("quiz-suggestions.jsonl")),
+                    Vec::<Value>::new()
                 );
             } else {
                 assert!(
@@ -2460,12 +2568,7 @@ fn quiz_headless_prompt_requests_misses_in_the_final_json() {
     let _ = run(&sandbox);
     let argv = fs::read_to_string(sandbox.input("argv")).unwrap();
     let prompt = argv.split_terminator('\0').next_back().unwrap();
-    assert!(
-        prompt.contains("\"misses\"")
-            && prompt.contains("\"part\"")
-            && prompt.contains("\"suggestion\""),
-        "final JSON schema must request the fields the parser validates: {prompt}"
-    );
+    assert_prompt(prompt);
 }
 
 #[test]
@@ -2516,4 +2619,278 @@ fn quiz_taken_fork_notices_stay_unconsumed() {
     assert_eq!(fire(), "");
     save_rows(&sandbox.state_root().join("quiz-results.jsonl"), &[]);
     assert_eq!(fire(), "taken-notice: fixture notice\n");
+}
+
+fn real_claim_hook(sandbox: &Sandbox) -> String {
+    let payload = json!({"session_id":THREAD,"transcript_path":recorded_transcript(sandbox),
+        "cwd":sandbox.cwd2(),"hook_event_name":"PostToolUse"});
+    let mut cmd = sandbox.command();
+    cmd.args(["hook", "--provider", "claude-code"])
+        .env("CLAUDE_CODE_SESSION_ID", THREAD)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let out = finish_within(child, Duration::from_secs(5));
+    assert!(out.status.success(), "{out:?}");
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    result["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned()
+}
+
+#[tokio::test]
+async fn quiz_t3_real_submit_reaches_the_claim_hook() {
+    // why: W2/S5; budget extension joins real main, take, submit and hook processes without hand-written done rows.
+    // proves: CLAIM(quiz-submit-hook-integration)
+    // catches: omit the claim thread or provider in done so accepted T3 submissions never correct the main session.
+    // reaches: when the real taker records a miss, the claim hook emits the complete correction exactly once.
+    let sandbox = fixture("claude");
+    install_stub(&sandbox, "done");
+    let baseline = real_claim_hook(&sandbox);
+    let main = t3_client(&sandbox, "t3-code", THREAD, T3_MAIN).await;
+    assert_eq!(
+        call(&main, ID).await,
+        include_str!("fixtures/quiz/t3-main.txt").trim_end()
+    );
+    let fork = t3_client(&sandbox, "t3-code", FORK_SESSION, T3_FORK).await;
+    assert_eq!(
+        call(&fork, ID).await,
+        include_str!("fixtures/quiz/t3-prompt.txt")
+    );
+    assert_eq!(
+        submit(&fork, submission()).await,
+        format!("quiz {ID}: recorded. You can stop.")
+    );
+    let context = real_claim_hook(&sandbox);
+    assert_eq!(
+        context
+            .strip_prefix(&baseline)
+            .unwrap_or(&context)
+            .trim_start_matches('\n'),
+        include_str!("fixtures/quiz/correction.txt").trim_end()
+    );
+    assert_eq!(real_claim_hook(&sandbox), baseline);
+    main.cancel().await.unwrap();
+    fork.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn quiz_take_scope_done_and_display_expiry_do_not_rearm() {
+    // why: W12/W14/S9; budget extension distinguishes display-only expiry from authorization and consumption.
+    // proves: CLAIM(quiz-expiry-lifecycle)
+    // catches: expire headless runs, rearm after listing, reject late work or expose a terminal prompt.
+    // reaches: when old rows display expired, late take and submit still progress through their real MCP entry points.
+    for case in ["late", "headless", "disabled", "done"] {
+        let sandbox = fixture("claude");
+        install_stub(&sandbox, "done");
+        let mut row = t3_started();
+        row["started_at"] = json!((chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339());
+        if case == "headless" {
+            row.as_object_mut().unwrap().remove("mode");
+        }
+        if case == "done" {
+            row["state"] = json!("done");
+        }
+        save_rows(
+            &sandbox.state_root().join("quiz-results.jsonl"),
+            &[row.clone()],
+        );
+        if case == "disabled" {
+            write(&sandbox.state_root().join("quiz-scope"), "");
+        }
+        let output = sandbox.run(&["quiz", "results", "--json"]);
+        assert!(output.status.success());
+        let listing: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            listing[0]["state"],
+            if case == "headless" {
+                "started"
+            } else if case == "done" {
+                "done"
+            } else {
+                "expired"
+            }
+        );
+        let main = t3_client(&sandbox, "t3-code", THREAD, T3_MAIN).await;
+        assert_eq!(
+            call(&main, ID).await,
+            format!(
+                "quiz {ID}: {}",
+                if case == "disabled" {
+                    "unknown"
+                } else {
+                    "already started"
+                }
+            )
+        );
+        let fork = t3_client(&sandbox, "t3-code", FORK_SESSION, T3_FORK).await;
+        if case == "late" {
+            assert_eq!(
+                call(&fork, ID).await,
+                include_str!("fixtures/quiz/t3-prompt.txt")
+            );
+            let out = sandbox.run(&["quiz", "results", "--json"]);
+            let listed: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(listed[0]["state"], "expired");
+            assert_eq!(
+                submit(&fork, submission()).await,
+                format!("quiz {ID}: recorded. You can stop.")
+            );
+            let out = sandbox.run(&["quiz", "results", "--json"]);
+            let listed: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(listed[0]["state"], "done");
+        } else {
+            assert_eq!(
+                call(&fork, ID).await,
+                format!(
+                    "quiz {ID}: {}",
+                    if case == "disabled" {
+                        "unknown"
+                    } else {
+                        "already started"
+                    }
+                )
+            );
+            assert_eq!(
+                rows(&sandbox.state_root().join("quiz-results.jsonl")),
+                vec![row]
+            );
+        }
+        main.cancel().await.unwrap();
+        fork.cancel().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn quiz_suggestion_write_failure_preserves_done_and_recorded_reply() {
+    // why: S8; budget extension injects failure at the final write after the durable result has committed.
+    // proves: CLAIM(quiz-suggestion-write-order)
+    // catches: append suggestions before done, roll back done or report failure after a successful durable submission.
+    // reaches: when the suggestions path is unwritable, the done row and recorded reply survive and a log explains it.
+    let sandbox = fixture("claude");
+    install_stub(&sandbox, "done");
+    save_rows(
+        &sandbox.state_root().join("quiz-results.jsonl"),
+        &[t3_started(), t3_taken()],
+    );
+    fs::create_dir(sandbox.state_root().join("quiz-suggestions.jsonl")).unwrap();
+    let fork = t3_client(&sandbox, "t3-code", FORK_SESSION, T3_FORK).await;
+    assert_eq!(
+        submit(&fork, submission()).await,
+        format!("quiz {ID}: recorded. You can stop.")
+    );
+    assert_eq!(
+        rows(&sandbox.state_root().join("quiz-results.jsonl"))
+            .last()
+            .unwrap()["state"],
+        "done"
+    );
+    let log = fs::read_to_string(sandbox.state_root().join(format!("quiz-runs/{ID}.log"))).unwrap();
+    assert!(
+        log.contains("suggest"),
+        "suggestion write failure is logged: {log}"
+    );
+    fork.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn quiz_free_text_caps_count_characters_and_accept_exact_limits() {
+    // why: S3; budget extension pins both accepted boundaries with multibyte input to distinguish chars from bytes.
+    // proves: CLAIM(quiz-miss-char-limits)
+    // catches: impose byte caps, reject exactly 200/400 characters or silently truncate accepted miss text.
+    // reaches: when a valid miss has 200 and 400 multibyte characters, it is recorded unchanged.
+    let sandbox = fixture("claude");
+    install_stub(&sandbox, "done");
+    save_rows(
+        &sandbox.state_root().join("quiz-results.jsonl"),
+        &[t3_started(), t3_taken()],
+    );
+    let fork = t3_client(&sandbox, "t3-code", FORK_SESSION, T3_FORK).await;
+    let mut args = submission();
+    args["misses"][0]["part"] = json!("é".repeat(200));
+    args["misses"][0]["suggestion"] = json!("é".repeat(400));
+    assert_eq!(
+        submit(&fork, args.clone()).await,
+        format!("quiz {ID}: recorded. You can stop.")
+    );
+    assert_eq!(
+        rows(&sandbox.state_root().join("quiz-results.jsonl"))
+            .last()
+            .unwrap()["misses"],
+        args["misses"]
+    );
+    fork.cancel().await.unwrap();
+}
+
+#[test]
+fn quiz_suggestions_text_pins_empty_and_oldest_first_rows() {
+    // why: S12; budget extension pins the complete text form independently of submit's timestamp and ordering.
+    // proves: CLAIM(quiz-suggestions-text)
+    // catches: JSON or substring output, newest-first order or a blank response when there are no suggestions.
+    // reaches: when two ordered suggestion rows are stored, both complete lines appear in oldest-first order.
+    let sandbox = fixture("claude");
+    let empty = sandbox.run(&["quiz", "suggestions"]);
+    assert!(empty.status.success());
+    assert_eq!(String::from_utf8(empty.stdout).unwrap(), "no suggestions\n");
+    let entries = vec![
+        json!({"ts":"2026-12-23T10:00:00Z","quiz_id":"z-old","thread":THREAD,"skill":"/z","part":"first","suggestion":"Revise the first rule."}),
+        json!({"ts":"2026-12-23T11:00:00Z","quiz_id":"a-new","thread":THREAD,"skill":"/a","part":"second","suggestion":"Revise the second rule."}),
+    ];
+    save_rows(
+        &sandbox.state_root().join("quiz-suggestions.jsonl"),
+        &entries,
+    );
+    let output = sandbox.run(&["quiz", "suggestions"]);
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "2026-12-23T10:00:00Z z-old /z: first | Revise the first rule.\n2026-12-23T11:00:00Z a-new /a: second | Revise the second rule.\n"
+    );
+    let output = sandbox.run(&["quiz", "suggestions", "--json"]);
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!(entries)
+    );
+}
+
+#[test]
+fn quiz_headless_free_text_accepts_exact_multibyte_character_limits() {
+    // why: S3; budget extension pins headless acceptance at both limits so a separate byte-based validator cannot pass.
+    // proves: CLAIM(quiz-headless-miss-char-limits)
+    // catches: reject valid 200/400-character multibyte text or truncate it only on the headless parser path.
+    // reaches: when either real provider runner returns boundary-sized miss text, done retains the complete text.
+    for provider in ["claude", "codex"] {
+        let sandbox = fixture(provider);
+        install_stub(&sandbox, "done");
+        let mut expected = misses();
+        expected[0]["part"] = json!("é".repeat(200));
+        expected[0]["suggestion"] = json!("é".repeat(400));
+        let body = json!({"skills":[{"skill_dir":"/fixture/z-last","recalled":[],"graded":[],"score":7},
+            {"skill_dir":"/fixture/a-first","recalled":[],"graded":[],"score":6}],"misses":expected});
+        let text = format!("```json\n{body}\n```");
+        if provider == "codex" {
+            codex_messages(&sandbox, &[text]);
+        } else {
+            write(
+                &sandbox.input("canned"),
+                &format!(
+                    "{}\n",
+                    json!({"type":"result","num_turns":2,"is_error":false,"result":text})
+                ),
+            );
+        }
+        let _ = run(&sandbox);
+        let result = terminal(&sandbox);
+        assert_eq!(result["state"], "done");
+        assert_eq!(result["misses"], expected);
+    }
 }
