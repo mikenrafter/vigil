@@ -269,3 +269,44 @@ pub fn caps_of(per_hold: &[Option<CapStatus>], limits: &CapLimits, error: Option
         error,
     }
 }
+
+/// Check CLI dispatch metadata before a hold item can be added.
+pub fn validate_estimate(meta: &mut BTreeMap<String, String>, no_estimate: Option<&str>) -> Result<(), String> {
+    if let Some(reason) = no_estimate {
+        if reason.trim().is_empty() {
+            return Err("--no-estimate needs a nonempty reason".into());
+        }
+        if meta.contains_key("p50") || meta.contains_key("p80") {
+            return Err("choose agentpace estimate metadata or --no-estimate, not both".into());
+        }
+        meta.insert("no_estimate".into(), reason.trim().into());
+        return Ok(());
+    }
+    let seconds = |key: &str| meta.get(key).and_then(|value| value.parse::<u64>().ok()).filter(|value| *value > 0);
+    match (seconds("p50"), seconds("p80")) {
+        (Some(p50), Some(p80)) if p80 >= p50 => Ok(()),
+        _ => Err("hold add requires agentpace P50/P80 metadata: use agentpace estimate-run --vigil-meta, or --no-estimate <reason>".into()),
+    }
+}
+
+#[cfg(test)]
+mod estimate_admission_tests {
+    use super::*;
+    #[test]
+    fn missing_or_invalid_estimates_are_refused() {
+        for values in [vec![], vec![("p50", "0"), ("p80", "2")], vec![("p50", "3"), ("p80", "2")]] {
+            let mut meta = values.into_iter().map(|(k,v)| (k.into(),v.into())).collect();
+            assert!(validate_estimate(&mut meta, None).unwrap_err().contains("agentpace estimate-run"));
+        }
+    }
+    #[test]
+    fn estimates_and_explicit_absence_are_distinct() {
+        let mut meta = BTreeMap::new();
+        assert!(validate_estimate(&mut meta, Some(" ")).is_err());
+        validate_estimate(&mut meta, Some("no reference history")).unwrap();
+        assert_eq!(meta["no_estimate"], "no reference history");
+        let mut meta = [("p50".into(), "2".into()), ("p80".into(), "3".into())].into_iter().collect();
+        assert!(validate_estimate(&mut meta, None).is_ok());
+        assert!(validate_estimate(&mut meta, Some("reason")).is_err());
+    }
+}

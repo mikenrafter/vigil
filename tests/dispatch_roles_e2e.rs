@@ -50,7 +50,7 @@ impl Rig {
     }
 
     fn add(&self, hold: &str, label: &str, meta: &[&str]) -> Value {
-        let mut args = vec!["hold", "add", hold, "--for", "none", "--label", label];
+        let mut args = vec!["hold", "add", "--no-estimate", "fixture: estimate outside this test", hold, "--for", "none", "--label", label];
         for entry in meta {
             args.extend(["--meta", *entry]);
         }

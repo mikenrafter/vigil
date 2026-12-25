@@ -282,6 +282,9 @@ enum HoldItemCommand {
         /// Opaque item metadata, repeatable.
         #[arg(long, value_name = "KEY=VALUE", value_parser = parse_meta)]
         meta: Vec<(String, String)>,
+        /// Proceed without an estimate, recording why for calibration.
+        #[arg(long, value_name = "REASON")]
+        no_estimate: Option<String>,
         id: String,
         /// The work: qex:JOB, pid:N, file:PATH, log:PATH?KEY=VALUE,
         /// until:RFC3339, idle:DIR, or none (a delegated run with no pid or file to watch; needs --label).
@@ -540,7 +543,10 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             print_json(&vigil.hold(vigil::HoldRequest { id, work, until_idle, deadline_s, expect_s, orchestrator, label, cap, confirm, meta: meta.into_iter().collect() }).await?)?;
             Ok(0)
         }
-        Command::Hold { item: Some(HoldItemCommand::Add { id, work, label, expect_s, cap, meta }), .. } => {
+        Command::Hold { item: Some(HoldItemCommand::Add { id, work, label, expect_s, cap, mut meta, no_estimate }), .. } => {
+            let mut estimate_meta: std::collections::BTreeMap<String, String> = meta.iter().cloned().collect();
+            vigil::board::validate_estimate(&mut estimate_meta, no_estimate.as_deref()).map_err(anyhow::Error::msg)?;
+            meta = estimate_meta.into_iter().collect();
             // ↳ CLAIM(dispatch-transport-parity)
             // tq-mutant M-191 drop-effect assumes=A-91 killed-by=dispatch_reserve_keeps_quota_visible_and_flags_nonfitting_cli_and_mcp_runs
             // | print_json(&vigil::ItemReport { advice: None, ..vigil.hold_add(&WatchId::parse(&id)?, vigil::HoldItemRequest { work, expect_s, label, cap, meta: meta.into_iter().collect() }).await? })?;

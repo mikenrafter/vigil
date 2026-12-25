@@ -317,7 +317,7 @@ fn a_research_run_without_a_p50_gets_the_forecast_only_below_the_reserve() {
     rig.hold("research");
     let add_research = |label| {
         rig.run(&[
-            "hold", "add", "research", "--for", "none", "--label", label,
+            "hold", "add", "--no-estimate", "fixture: estimate outside this test", "research", "--for", "none", "--label", label,
             "--meta", "kind=research", "--meta", "model=gpt-6-sol",
         ])
     };
@@ -336,7 +336,7 @@ fn a_research_run_without_a_p50_gets_the_forecast_only_below_the_reserve() {
 }
 
 fn wait_for_gate(rig: &ForecastRig, hold: &str, gate: &str) -> Value {
-    rig.run(&["hold", "add", hold, "--for", "until:2020-01-01T00:00:00Z", "--label", gate]);
+    rig.run(&["hold", "add", "--no-estimate", "fixture: estimate outside this test", hold, "--for", "until:2020-01-01T00:00:00Z", "--label", gate]);
     let path = rig.sandbox.state_root().join("watches").join(format!("{hold}.json"));
     let mut watch: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     // Advance sensing cadence without changing the age of the run itself.

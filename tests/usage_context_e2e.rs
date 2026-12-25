@@ -68,7 +68,7 @@ impl ContextRig {
         self.run(&["hold", "--id", "work", "--orchestrator", "false"]);
         self.run(&[
             "hold",
-            "add",
+            "add", "--no-estimate", "fixture: estimate outside this test",
             "work",
             "--for",
             "none",
@@ -80,7 +80,7 @@ impl ContextRig {
     fn add_run(&self, label: &str, run: &str) {
         self.run(&[
             "hold",
-            "add",
+            "add", "--no-estimate", "fixture: estimate outside this test",
             "work",
             "--for",
             "none",
@@ -1128,7 +1128,7 @@ fn caller_crossing_survives_a_hold_handoff_between_keepalive_processes() {
     rig.hold();
     rig.identity.1 = OTHER_CODEX;
     rig.run(&["hold", "--id", "replacement", "--orchestrator", "false"]);
-    rig.run(&["hold", "add", "replacement", "--for", "none", "--label", "work"]);
+    rig.run(&["hold", "add", "--no-estimate", "fixture: estimate outside this test", "replacement", "--for", "none", "--label", "work"]);
     rig.identity.1 = CLAUDE;
     rig.claude_turn(&rig.claude_path(), 501_000, 2, 0, 0);
     let first = rig.tick("first-crossing", "5");

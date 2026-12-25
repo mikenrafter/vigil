@@ -24,7 +24,7 @@ fn ok(sandbox: &Sandbox, args: &[&str]) -> std::process::Output {
 fn two_item_hold(sandbox: &Sandbox, id: &str) {
     let marker = sandbox.input("never-present.marker");
     ok(sandbox, &["hold", "--id", id, "--for", &format!("file:{}", marker.display()), "--label", "a", "--expect-s", "1", "--cap", "work"]);
-    ok(sandbox, &["hold", "add", id, "--for", "none", "--label", "delegate", "--expect-s", "3600"]);
+    ok(sandbox, &["hold", "add", "--no-estimate", "fixture: estimate outside this test", id, "--for", "none", "--label", "delegate", "--expect-s", "3600"]);
     std::thread::sleep(Duration::from_millis(2200));
 }
 

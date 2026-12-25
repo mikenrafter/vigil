@@ -150,7 +150,7 @@ async fn create_add_and_manual_done_publish_the_current_item_and_the_visible_boa
     let (added, panel) = stub
         .run(
             &sandbox,
-            &["hold", "add", "session-hold", "--for", "none", "--label", second],
+            &["hold", "add", "--no-estimate", "fixture: estimate outside this test", "session-hold", "--for", "none", "--label", second],
             Some("204 No Content"),
         )
         .await;
@@ -348,7 +348,7 @@ async fn unicode_panel_labels_use_utf16_and_ellipsis() {
     let (_, next) = stub
         .run(
             &sandbox,
-            &["hold", "add", "unicode", "--for", "none", "--label", &crosses_cut],
+            &["hold", "add", "--no-estimate", "fixture: estimate outside this test", "unicode", "--for", "none", "--label", &crosses_cut],
             Some("204 No Content"),
         )
         .await;

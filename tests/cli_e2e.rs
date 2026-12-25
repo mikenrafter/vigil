@@ -1864,13 +1864,13 @@ fn hold_add_and_hold_done_work_across_separate_processes_through_the_binary() {
     qex.set_job(J1, "running");
     let created = run_with_qex(&sandbox, &qex, &["hold", "--id", "h", "--for", J1_SPEC, "--label", "build", "--expect-s", "600"]);
     assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
-    let added = run_with_qex(&sandbox, &qex, &["hold", "add", "h", "--for", "none", "--label", "t3", "--expect-s", "600"]);
+    let added = run_with_qex(&sandbox, &qex, &["hold", "add", "--no-estimate", "fixture: estimate outside this test", "h", "--for", "none", "--label", "t3", "--expect-s", "600"]);
     assert!(added.status.success(), "hold add: {}", String::from_utf8_lossy(&added.stderr));
     let done = run_with_qex(&sandbox, &qex, &["hold", "done", "h", "t3"]);
     assert!(done.status.success(), "hold done: {}", String::from_utf8_lossy(&done.stderr));
 
     // A second unsensed item keeps the hold live after the sensed build ends.
-    assert!(run_with_qex(&sandbox, &qex, &["hold", "add", "h", "--for", "none", "--label", "anchor"]).status.success());
+    assert!(run_with_qex(&sandbox, &qex, &["hold", "add", "--no-estimate", "fixture: estimate outside this test", "h", "--for", "none", "--label", "anchor"]).status.success());
     qex.set_job(J1, "completed");
     let envelope = stdout_json(&run_with_qex(&sandbox, &qex, &["keepalive", "h", "--max-s", "30"]));
     assert_eq!((envelope["status"].as_str(), envelope["next"].as_str()), (Some("pending"), Some("act on events")), "{envelope}");
@@ -1896,7 +1896,7 @@ fn hold_add_to_an_ended_hold_and_hold_done_with_a_wrong_label_exit_1_and_say_why
     assert!(run_with_qex(&sandbox, &qex, &["hold", "--id", "h", "--for", J1_SPEC, "--label", "build"]).status.success());
     let released = stdout_json(&run_with_qex(&sandbox, &qex, &["keepalive", "h", "--max-s", "30"]));
     assert_eq!(released["status"], "fired", "setup: {released}");
-    let refused = run_with_qex(&sandbox, &qex, &["hold", "add", "h", "--for", "none", "--label", "t3"]);
+    let refused = run_with_qex(&sandbox, &qex, &["hold", "add", "--no-estimate", "fixture: estimate outside this test", "h", "--for", "none", "--label", "t3"]);
     assert_eq!(refused.status.code(), Some(1), "{}", String::from_utf8_lossy(&refused.stderr));
     assert!(String::from_utf8_lossy(&refused.stderr).contains("ended"), "{}", String::from_utf8_lossy(&refused.stderr));
 
@@ -1918,7 +1918,7 @@ fn an_until_item_in_the_past_ends_at_the_first_keepalive_with_an_item_event() {
     let marker = sandbox.input("done.marker");
     let created = sandbox.run(&["hold", "--id", "h", "--for", &format!("file:{}", marker.display()), "--label", "marker"]);
     assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
-    let added = sandbox.run(&["hold", "add", "h", "--for", "until:2020-01-01T00:00:00Z", "--label", "eta"]);
+    let added = sandbox.run(&["hold", "add", "--no-estimate", "fixture: estimate outside this test", "h", "--for", "until:2020-01-01T00:00:00Z", "--label", "eta"]);
     assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
     let envelope = stdout_json(&finish_within(piped({
         let mut command = sandbox.command();
@@ -2007,7 +2007,7 @@ fn hold_add_blocked_on_the_watch_lock_rechecks_the_hold_after_it_gets_the_lock()
     let guard = store.lock_watch(&vigil::WatchId::parse("h").unwrap()).unwrap();
     let mut child = piped({
         let mut command = sandbox.command();
-        command.args(["hold", "add", "h", "--for", "none", "--label", "t3"]).env("PATH", qex.path());
+        command.args(["hold", "add", "--no-estimate", "fixture: estimate outside this test", "h", "--for", "none", "--label", "t3"]).env("PATH", qex.path());
         command
     });
     wait_for_exec(&child);
@@ -2042,7 +2042,7 @@ fn a_duplicate_label_exits_1_naming_it_and_a_label_with_several_for_is_refused_w
     qex.set_job(J1, "running");
     assert!(run_with_qex(&sandbox, &qex, &["hold", "--id", "d", "--for", J1_SPEC, "--label", "build"]).status.success());
     let before = sandbox.watch_file("d").unwrap();
-    let duplicate = run_with_qex(&sandbox, &qex, &["hold", "add", "d", "--for", "none", "--label", "build"]);
+    let duplicate = run_with_qex(&sandbox, &qex, &["hold", "add", "--no-estimate", "fixture: estimate outside this test", "d", "--for", "none", "--label", "build"]);
     assert_eq!(duplicate.status.code(), Some(1), "{}", String::from_utf8_lossy(&duplicate.stderr));
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("build"), "{}", String::from_utf8_lossy(&duplicate.stderr));
     assert!(duplicate.stdout.is_empty());
@@ -2070,7 +2070,7 @@ fn expect_s_through_the_cli_raises_overdue_for_the_initial_item_and_every_item_o
     qex.set_job(J1, "running");
     let created = run_with_qex(&sandbox, &qex, &["hold", "--id", "h", "--for", J1_SPEC, "--for", "pid:1", "--expect-s", "2"]);
     assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
-    let added = run_with_qex(&sandbox, &qex, &["hold", "add", "h", "--for", "none", "--label", "t3", "--expect-s", "2"]);
+    let added = run_with_qex(&sandbox, &qex, &["hold", "add", "--no-estimate", "fixture: estimate outside this test", "h", "--for", "none", "--label", "t3", "--expect-s", "2"]);
     assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
     std::thread::sleep(Duration::from_secs(4));
     let envelope = stdout_json(&run_with_qex(&sandbox, &qex, &["keepalive", "h", "--max-s", "30", "--orchestrator"]));
@@ -2114,13 +2114,13 @@ fn hold_add_resolves_a_qex_name_to_the_full_id_and_refuses_an_ambiguous_name_thr
     qex.set_name("nightly", J1);
     qex.set_ambiguous("dupe");
     assert!(run_with_qex(&sandbox, &qex, &["hold", "--id", "h", "--for", "none", "--label", "first"]).status.success());
-    let added = run_with_qex(&sandbox, &qex, &["hold", "add", "h", "--for", "qex:nightly", "--label", "n"]);
+    let added = run_with_qex(&sandbox, &qex, &["hold", "add", "--no-estimate", "fixture: estimate outside this test", "h", "--for", "qex:nightly", "--label", "n"]);
     assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
     let stored = sandbox.watch_file("h").unwrap();
     assert!(stored.to_string().contains(J1), "the full id is stored: {stored}");
     assert!(!stored.to_string().contains("\"job\":\"nightly\""), "the name is not stored as the job: {stored}");
 
-    let refused = run_with_qex(&sandbox, &qex, &["hold", "add", "h", "--for", "qex:dupe", "--label", "d"]);
+    let refused = run_with_qex(&sandbox, &qex, &["hold", "add", "--no-estimate", "fixture: estimate outside this test", "h", "--for", "qex:dupe", "--label", "d"]);
     assert_eq!(refused.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("dupe") && stderr.contains("ambiguous"), "{stderr}");
@@ -2230,13 +2230,13 @@ fn w46_cli_cap_classes_are_stored_and_refusal_is_atomic_and_instructive() {
     let created = sandbox.run(&["hold", "--id", "h", "--for", "none", "--label", "first", "--cap", "work"]);
     assert!(created.status.success(), "{created:?}");
     assert_eq!(sandbox.watch_file("h").unwrap()["items"][0]["cap"], "work");
-    assert!(sandbox.run(&["hold", "add", "h", "--for", "none", "--label", "reviewer", "--cap", "review"]).status.success());
+    assert!(sandbox.run(&["hold", "add", "--no-estimate", "fixture: estimate outside this test", "h", "--for", "none", "--label", "reviewer", "--cap", "review"]).status.success());
     let before = sandbox.watch_bytes("h");
     for (class, expected) in [
         ("work", "agent cap reached: 1 working Claude runs (cap 1): first. Wait for one to end, or the owner raises it: vigil cap set --work 2 --until <time>"),
         ("review", "reviewer cap reached: 1 reviewing Claude runs (cap 1): reviewer. Wait for one to end, or the owner raises it: vigil cap set --work 1 --review 2 --until <time>"),
     ] {
-        let refused = sandbox.run(&["hold", "add", "h", "--for", "none", "--label", "blocked", "--cap", class]);
+        let refused = sandbox.run(&["hold", "add", "--no-estimate", "fixture: estimate outside this test", "h", "--for", "none", "--label", "blocked", "--cap", class]);
         assert_eq!(refused.status.code(), Some(1), "{refused:?}");
         assert!(String::from_utf8_lossy(&refused.stderr).contains(expected), "{refused:?}");
         assert_eq!(sandbox.watch_bytes("h"), before);
@@ -2262,7 +2262,7 @@ fn w46_two_racing_work_adds_have_exactly_one_winner_at_limit_one() {
     let right_gate = ProcessBarrier::new(&sandbox, "right-lock");
     let spawn_add = |label: &str, gate: &ProcessBarrier| piped({
         let mut command = sandbox.command();
-        command.args(["hold", "add", "h", "--for", "none", "--label", label, "--cap", "work"])
+        command.args(["hold", "add", "--no-estimate", "fixture: estimate outside this test", "h", "--for", "none", "--label", label, "--cap", "work"])
             .env("VIGIL_TEST_FAULT", format!("lock-wait:hold={}:1:h.lock", gate.0.display()));
         command
     });
@@ -2309,10 +2309,10 @@ fn w46_ended_items_free_slots_other_holds_and_uncounted_items_do_not_consume_the
         assert!(made.status.success(), "{made:?}");
     }
     for label in ["codex", "command", "qex"] {
-        assert!(sandbox.run(&["hold", "add", "h", "--for", "none", "--label", label]).status.success());
+        assert!(sandbox.run(&["hold", "add", "--no-estimate", "fixture: estimate outside this test", "h", "--for", "none", "--label", label]).status.success());
     }
     assert!(sandbox.run(&["hold", "done", "h", "first"]).status.success());
-    let next = sandbox.run(&["hold", "add", "h", "--for", "none", "--label", "replacement", "--cap", "work"]);
+    let next = sandbox.run(&["hold", "add", "--no-estimate", "fixture: estimate outside this test", "h", "--for", "none", "--label", "replacement", "--cap", "work"]);
     assert!(next.status.success(), "{next:?}");
     assert_eq!(stdout_json(&sandbox.run(&["status", "h"]))["cap"]["work"], 1);
 }

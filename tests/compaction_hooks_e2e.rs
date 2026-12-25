@@ -1632,6 +1632,7 @@ fn oversized_owned_hold_marks_the_restart_scan_incomplete() {
 fn unknown_codex_window_preserves_advice_claim() {
     // why: a missing context window does not establish a measured threshold drop.
     // catches: M-1921 clear advice claims on an unknown window.
+    // Codex uses its fixed 200k threshold, independently of the reported window.
     let rig = HookRig::new(CODEX);
     let measure = |window, tokens| {
         let mut info = json!({"last_token_usage":{"total_tokens":tokens}});
@@ -1649,11 +1650,11 @@ fn unknown_codex_window_preserves_advice_claim() {
         );
         for_event(&rig, &rig.event("UserPromptSubmit", None))
     };
-    assert!(measure(Some(100_000), 90_000).contains("compact or hand off"));
-    assert_eq!(measure(None::<u64>, 90_000), "");
-    assert_eq!(measure(Some(100_000), 90_000), "");
-    assert_eq!(measure(Some(100_000), 50_000), "");
-    assert!(measure(Some(100_000), 90_000).contains("compact or hand off"));
+    assert!(measure(Some(300_000), 250_000).contains("compact or hand off"));
+    assert_eq!(measure(None::<u64>, 250_000), "");
+    assert_eq!(measure(Some(300_000), 250_000), "");
+    assert_eq!(measure(Some(300_000), 50_000), "");
+    assert!(measure(Some(300_000), 250_000).contains("compact or hand off"));
 }
 
 #[test]

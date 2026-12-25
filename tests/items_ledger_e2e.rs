@@ -23,7 +23,7 @@ fn item_ledger_done_cancel_cold_are_once_and_keep_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     run(root, &["hold", "--id", "h", "--for", "none", "--label", "pilot", "--expect-s", "60", "--orchestrator", "false", "--meta", "model=opus", "--meta", "brief=/work/brief.md"]);
-    run(root, &["hold", "add", "h", "--for", "none", "--label", "other", "--meta", "items=3"]);
+    run(root, &["hold", "add", "--no-estimate", "fixture: estimate outside this test", "h", "--for", "none", "--label", "other", "--meta", "items=3"]);
     run(root, &["hold", "done", "h", "pilot"]);
     run(root, &["cancel", "h"]);
     run(root, &["cancel", "h"]);
@@ -45,7 +45,7 @@ fn item_ledger_done_cancel_cold_are_once_and_keep_metadata() {
     assert!(std::path::Path::new(done["cwd"].as_str().unwrap()).is_absolute());
     assert_eq!(entries[1]["outcome"], "cancelled");
     assert_eq!(entries[1]["expect_s"], Value::Null);
-    assert_eq!(entries[1]["meta"], json!({"items":"3"}));
+    assert_eq!(entries[1]["meta"], json!({"items":"3", "no_estimate":"fixture: estimate outside this test"}));
     run(root, &["hold", "--id", "c", "--for", "none", "--label", "cold", "--orchestrator", "false"]);
     run(root, &["cold", "c"]);
     assert_eq!(rows(root)[2]["outcome"], "cold");
